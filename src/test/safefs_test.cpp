@@ -104,12 +104,12 @@ static void test_resolvenames(Test *t)
     app->token.access = "test";
 
     Str cdn = "https://gog-cdn.example/token/setup_game_1.0.exe";
-    Str xml = R"(<file name="setup_game_1.0.exe" available="1" md5="0123456789abcdef0123456789abcdef" chunks="1" total_size="777"></file>)";
+    Str xml = fixxml(&a, "setup_game_1.0.exe", 777);
     expect(t, "resolve ok", fixresolve(app, &a, cdn, xml, 0), "setup_game_1.0.exe 777");
     expect(t, "resolve extra", fixresolve(app, &a, cdn, {}, 1), "setup_game_1.0.exe 1234");
     expect(t, "resolve no xml", fixresolve(app, &a, cdn, {}, 0), "setup_game_1.0.exe 1234");
 
-    Str other = R"(<file name="..\evil.exe" available="1" chunks="1" total_size="777"></file>)";
+    Str other = fixxml(&a, "evil.exe", 777);
     expect(t, "resolve xml names another", fixresolve(app, &a, cdn, other, 0),
            "err: the checksum XML names another file");
 
@@ -134,4 +134,70 @@ static void test_resolvenames(Test *t)
     fixfile(app, tmp, "/downloads/game/en1installer2", "1", "1 KB", "fine.exe", 5);
     r = loadresolved(app, &a, "/downloads/game/en1installer2", "1", "1 KB");
     expect(t, "loadresolved safe", istr(&a, r.ok), "1");
+}
+
+// Checksum XMLs while resolving: only a 404 means there is none, and
+// they're kept by MD5, never replaced
+static void test_resolvexml(Test *t)
+{
+    Arena a   = t->perm;
+    App  *app = newapp(&a);
+    Os   *os  = app->os;
+    app->token.access = "test";
+
+    Str cdn = "https://gog-cdn.example/token/setup_game_1.0.exe";
+    Str got = fixresolve(app, &a, cdn, {}, 0);  // no route: 404
+    expect(t, "xml 404", got, "setup_game_1.0.exe 1234");
+    Str rec = filecache(app, &a, "/downloads/game/en1installer0", ".json");
+    expect(t, "xml 404 cached", istr(&a, os_stat(os, a, rec).exists), "1");
+
+    os->files = 0;
+    vroute(os, "GET", concat(&a, cdn, ".xml"), 503, "busy");
+    VRoute *r = vroute(os, "GET", "https://embed.gog.com/downloads/game/en1installer0", 302, "");
+    r->location = cdn;
+    ResolveJob j = {};
+    j.url = "/downloads/game/en1installer0";
+    resolve(app, &a, a, &j, 1);
+    expect(t, "xml 503", j.r.err, "checksum XML: HTTP status 503");
+    expect(t, "xml 503 not ok", istr(&a, j.r.ok), "0");
+    expect(t, "xml 503 not cached", istr(&a, os->files!=0), "0");
+    os->routes = 0;
+
+    // Kept under its MD5; an existing one stays
+    Str xml = fixxml(&a, "setup_game_1.0.exe", 777);
+    Str kept = xmlpath(app, &a, "ffffffffffffffffffffffffffffffff");
+    vput(os, kept, "earlier");
+    got = fixresolve(app, &a, cdn, xml, 0);
+    expect(t, "xml resolved", got, "setup_game_1.0.exe 777");
+    expect(t, "xml not replaced", os_read(os, &a, kept, 1<<20), "earlier");
+    os->files = 0;
+    fixresolve(app, &a, cdn, xml, 0);
+    expect(t, "xml kept", os_read(os, &a, kept, 1<<20), xml);
+    Str old = filecache(app, &a, "/downloads/game/en1installer0", ".xml");
+    expect(t, "xml not by url", istr(&a, os_stat(os, a, old).exists), "0");
+
+    // The one-time import of XMLs kept the old way, skipping broken ones
+    os->files = 0;
+    Str x1 = fixxml(&a, "one.exe", 100);
+    Str x2 = swapstr(&a, fixxml(&a, "two.exe", 100), "ffffffffffffffffffffffffffffffff",
+                     "22222222222222222222222222222222");
+    vput(os, "/data/cache/files/_downloads_a_en1installer0.xml", x1);
+    vput(os, "/data/cache/files/_downloads_b_en1installer0.xml", x2);
+    vput(os, "/data/cache/files/_downloads_c_en1installer0.xml", "<file broken");
+    vput(os, "/data/cache/files/_downloads_c_en1installer0.json", "{}");
+    importxmls(app, a);
+    expect(t, "import 1", os_read(os, &a, kept, 1<<20), x1);
+    Str k2 = xmlpath(app, &a, "22222222222222222222222222222222");
+    expect(t, "import 2", os_read(os, &a, k2, 1<<20), x2);
+    iz n = 0;
+    for (Dirent *e = os_list(os, &a, "/data/cache/xml"); e; e = e->next) n++;
+    expect(t, "import count", istr(&a, n), "3");  // and the marker
+    expect(t, "import left originals", istr(&a, os_stat(os, a, "/data/cache/files/_downloads_a_en1installer0.xml").exists), "1");
+
+    // Only once
+    vput(os, "/data/cache/files/_downloads_d_en1installer0.xml",
+         swapstr(&a, x1, "ffffffffffffffffffffffffffffffff", "33333333333333333333333333333333"));
+    importxmls(app, a);
+    Str k3 = xmlpath(app, &a, "33333333333333333333333333333333");
+    expect(t, "import once", istr(&a, os_stat(os, a, k3).exists), "0");
 }

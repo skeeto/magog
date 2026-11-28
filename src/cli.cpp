@@ -159,6 +159,7 @@ static i32 cmdsync(App *app, Arena scratch, Opts *o)
     if (!loadtoken(app, &scratch, 1)) {
         return 1;
     }
+    importxmls(app, scratch);
     Arena   tmp = carve(&scratch, (iz)64<<20);
     Library lib = listgames(app, &scratch, tmp, maxage);
     if (!lib.ok) {

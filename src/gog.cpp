@@ -374,10 +374,10 @@ static Str xmlunescape(Arena *a, Str s)
     return finish(&b);
 }
 
-// An attribute of the first element of an XML document, or null.
-static Str xmlattr(Arena *a, Str xml, Str name)
+// An attribute of an element's start tag (the text between < and >),
+// or null.
+static Str tagattr(Arena *a, Str tag, Str name)
 {
-    Str tag = cut(cut(xml, '<').tail, '>').head;
     for (iz i = 0; i+name.len+2 <= tag.len; i++) {
         if ((i==0 || whitespace(tag[i-1])) &&
                 startswith(cuthead(tag, i), name) &&
@@ -387,6 +387,162 @@ static Str xmlattr(Arena *a, Str xml, Str name)
         }
     }
     return {};
+}
+
+// An attribute of the first element of an XML document, or null.
+static Str xmlattr(Arena *a, Str xml, Str name)
+{
+    return tagattr(a, cut(cut(xml, '<').tail, '>').head, name);
+}
+
+static b32 ishex32(Str s)
+{
+    if (s.len != 32) {
+        return 0;
+    }
+    for (iz i = 0; i < s.len; i++) {
+        u8 c = lowercase(s[i]);
+        if (!digit(c) && (c<'a' || c>'f')) return 0;
+    }
+    return 1;
+}
+
+
+// Checksum XML
+//
+// <file name= available="1" notavailablemsg= md5= chunks= timestamp=
+//       total_size=> then per chunk <chunk id= from= to= method="md5">
+// with its MD5 as content, "to" inclusive, then </file>. Every chunk is
+// 10 MiB except the last, and together they cover the file exactly.
+
+enum : i64 {
+    CHUNK_SIZE = 10<<20,
+};
+
+struct Chunk {
+    i64 from;
+    i64 to;    // inclusive
+    Str md5;
+};
+
+struct Checksum {
+    Str    name;
+    Str    md5;
+    Str    timestamp;  // when GOG built the file
+    i64    size;
+    Chunk *chunks;
+    i32    nchunks;
+    b32    offered;    // available="1"
+    Str    err;        // null when valid and offered
+};
+
+static Checksum parsexml(Arena *a, Str xml)
+{
+    Checksum r = {};
+    Str head = cut(cut(xml, '<').tail, '>').head;
+    if (!startswith(head, "file ")) {
+        r.err = "not a checksum XML";
+        return r;
+    }
+    r.name      = tagattr(a, head, "name");
+    r.md5       = tagattr(a, head, "md5");
+    r.timestamp = tagattr(a, head, "timestamp");
+    r.offered   = tagattr(a, head, "available") == "1";
+    Int size    = parseint(tagattr(a, head, "total_size"));
+    Int count   = parseint(tagattr(a, head, "chunks"));
+    if (!r.name.len || !ishex32(r.md5) || !size.ok || size.val<0 ||
+            !count.ok || count.val<0 || count.val>(size.val+CHUNK_SIZE-1)/CHUNK_SIZE+1) {
+        r.err = "malformed checksum XML";
+        return r;
+    }
+    r.size = size.val;
+    if (!endswith(trimright(xml), "</file>")) {
+        r.err = "truncated checksum XML";
+        return r;
+    }
+
+    r.chunks = alloc<Chunk>(a, count.val);
+    i64 next = 0;
+    Str rest = cut(cut(xml, '>').tail, '<').tail;  // after <file ...>
+    for (; startswith(rest, "chunk "); rest = cut(rest, '<').tail) {
+        Cut tag = cut(rest, '>');
+        Cut end = cut(tag.tail, '<');
+        if (r.nchunks == count.val) {
+            r.err = "more chunks than the checksum XML says";
+            return r;
+        }
+        Int id   = parseint(tagattr(a, tag.head, "id"));
+        Int from = parseint(tagattr(a, tag.head, "from"));
+        Int to   = parseint(tagattr(a, tag.head, "to"));
+        Str md5  = trim(end.head);
+        if (!id.ok || id.val!=r.nchunks || !from.ok || !to.ok ||
+                tagattr(a, tag.head, "method")!="md5" || !ishex32(md5) ||
+                !startswith(end.tail, "/chunk>")) {
+            r.err = "malformed chunk in checksum XML";
+            return r;
+        }
+        if (from.val!=next || to.val<from.val || to.val>=r.size) {
+            r.err = "chunks in checksum XML don't cover the file";
+            return r;
+        }
+        Chunk *c = r.chunks + r.nchunks++;
+        c->from = from.val;
+        c->to   = to.val;
+        c->md5  = md5;
+        next    = to.val + 1;
+        rest    = end.tail;
+    }
+    if (r.nchunks!=count.val || next!=r.size) {
+        r.err = "chunks in checksum XML don't cover the file";
+        return r;
+    }
+    for (i32 i = 0; i+1 < r.nchunks; i++) {
+        if (r.chunks[i].to-r.chunks[i].from+1 != CHUNK_SIZE) {
+            r.err = "unexpected chunk size in checksum XML";
+            return r;
+        }
+    }
+    if (r.nchunks && r.chunks[r.nchunks-1].to-r.chunks[r.nchunks-1].from+1 > CHUNK_SIZE) {
+        r.err = "unexpected chunk size in checksum XML";
+        return r;
+    }
+    if (!r.offered) {
+        r.err = "GOG no longer offers this file";
+    }
+    return r;
+}
+
+// Keep a checksum XML by the MD5 of its file, never replacing one.
+static void savexml(App *app, Arena scratch, Str md5, Str xml)
+{
+    Str path = xmlpath(app, &scratch, md5);
+    if (!os_stat(app->os, scratch, path).exists) {
+        savefile(app, scratch, path, xml);
+    }
+}
+
+// Earlier versions kept the checksum XMLs under cache/files/, named after
+// manualUrls and replaced on each resolve. Copy the valid ones into
+// cache/xml/ once, leaving the originals.
+static void importxmls(App *app, Arena scratch)
+{
+    Str done = concat(&scratch, app->datadir, "/cache/xml/imported");
+    if (os_stat(app->os, scratch, done).exists) {
+        return;
+    }
+    Str dir = concat(&scratch, app->datadir, "/cache/files");
+    for (Dirent *e = os_list(app->os, &scratch, dir); e; e = e->next) {
+        if (e->isdir || !endswith(e->name, ".xml")) {
+            continue;
+        }
+        Arena    tmp = scratch;
+        Str      xml = os_read(app->os, &tmp, join(&tmp, dir, e->name), 1<<22);
+        Checksum c   = parsexml(&tmp, xml);
+        if (xml.data && c.name.len && !c.err.data) {
+            savexml(app, tmp, c.md5, xml);
+        }
+    }
+    savefile(app, scratch, done, "");
 }
 
 // What resolving one manualUrl found.
@@ -490,17 +646,31 @@ static void resolve(App *app, Arena *perm, Arena scratch, ResolveJob *job, b32 f
         __atomic_fetch_add(&app->requests, 1, __ATOMIC_RELAXED);
         HttpResp x = os_http(app->os, &scratch, req);
         if (!x.err.data && x.status==200) {
-            Str name = xmlattr(&scratch, x.body, "name");
-            Int size = parseint(xmlattr(&scratch, x.body, "total_size"));
-            Int n    = parseint(xmlattr(&scratch, x.body, "chunks"));
-            if (name.len && name!=d->filename) {
+            Checksum c = parsexml(&scratch, x.body);
+            if (c.err.data) {
+                d->err = c.err;
+                return;
+            } else if (c.name != d->filename) {
                 d->err = "the checksum XML names another file";
                 return;
             }
-            if (size.ok)  d->bytes    = size.val;
-            if (n.ok)     d->chunks   = (i32)n.val;
-            d->md5 = clone(perm, xmlattr(&scratch, x.body, "md5"));
-            savefile(app, scratch, filecache(app, &scratch, job->url, ".xml"), x.body);
+            d->bytes  = c.size;
+            d->chunks = c.nchunks;
+            d->md5    = clone(perm, c.md5);
+            savexml(app, scratch, c.md5, x.body);
+        } else if (x.err.data || x.status!=404) {
+            // Only a 404 means GOG has no XML for it; anything else is
+            // worth trying again later, so nothing is cached
+            Buf e(perm);
+            print(&e, "checksum XML: ");
+            if (x.err.data) {
+                print(&e, x.err);
+            } else {
+                print(&e, "HTTP status ");
+                print(&e, (i64)x.status);
+            }
+            d->err = finish(&e);
+            return;
         }
     }
 

@@ -61,8 +61,20 @@ static Str cachepath(App *app, Arena *a, Str url)
     return finish(&b);
 }
 
+// A checksum XML, kept by the MD5 of its file (32 hex digits).
+static Str xmlpath(App *app, Arena *a, Str md5)
+{
+    Buf b(a);
+    print(&b, app->datadir);
+    print(&b, "/cache/xml/");
+    print(&b, md5);
+    print(&b, ".xml");
+    return finish(&b);
+}
+
 // The cache file of one download, named after its manualUrl: what
-// resolving it found (".json"), or its checksum XML (".xml").
+// resolving it found (".json"). Earlier versions also kept its checksum
+// XML there (".xml"), now kept by MD5 (xmlpath).
 static Str filecache(App *app, Arena *a, Str url, Str ext)
 {
     Buf b(a);
