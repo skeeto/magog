@@ -17,19 +17,77 @@
 #include "md5.cpp"
 
 
+// lint: off, for the platform API's declarations (cmake/lint.cmake)
 // Platform API
 //
 // The platform does raw OS work only. Arena* parameters receive results;
-// Arena by value is scratch the platform may use freely.
+// Arena by value is scratch the platform may use freely. Paths are UTF-8
+// with forward slashes; the platform may accept either separator.
+//
+// No primitive ever replaces or copies a file. The ones that change a
+// file system (os_mkdir, os_move, os_hardlink, os_remove, os_rmdir,
+// os_fopen with FOPEN_CREATE or FOPEN_UPDATE, os_logopen, os_lockfile,
+// and the data folder's os_write and os_mkdirs) are called only from
+// safefs.cpp and config.cpp, which the lint test enforces. With the
+// development guard compiled in (MAGOG_DEVGUARD), each of them refuses
+// any path outside the temporary folder and the default data folder, or
+// through a link below either.
+
+// On unless the build says otherwise: only the build used on real
+// libraries turns it off (cmake -DMAGOG_DEVGUARD=OFF).
+#ifndef MAGOG_DEVGUARD
+#  define MAGOG_DEVGUARD 1
+#endif
 
 struct Os;
+
+struct Lock {
+    alignas(8) u8 opaque[64];
+};
+
+// Auto-reset event: os_signal from any thread wakes one os_wait.
+struct Event {
+    iz h[2];
+};
+
+// Stops an HTTP request from another thread. The platform keeps its
+// in-flight request in handle, under the lock, and os_cancel closes it.
+// Initialize the lock with os_lockinit; clear stop, under the lock, to
+// reuse it for another request.
+struct Cancel {
+    Lock lock;
+    iz   handle;  // under lock: the platform's request, 0 when none
+    b32  stop;    // under lock
+};
+
+// Identity of a file: its volume and its index within it, as the file
+// system knows them, so a rename doesn't change it but a replacement
+// does. ok is 0 if the file couldn't be opened.
+struct FileId {
+    u64 volume;
+    u64 index;
+    i64 size;
+    i64 mtime;    // Unix epoch milliseconds
+    i32 links;    // hard links to it
+    b32 isdir;
+    b32 reparse;  // a reparse point: a link, or a dedup or cloud file
+    b32 sparse;
+    b32 ok;
+};
+
+static b32 sameid(FileId a, FileId b)
+{
+    return a.ok && b.ok && a.volume==b.volume && a.index==b.index;
+}
 
 struct Dirent {
     Dirent *next;
     Str     name;
     i64     size;
-    i64     mtime;  // Unix epoch milliseconds
+    i64     mtime;    // Unix epoch milliseconds
     b32     isdir;
+    b32     reparse;  // a reparse point (link, junction, cloud file)
+    b32     sparse;
 };
 
 struct Stat {
@@ -39,52 +97,152 @@ struct Stat {
     b32 isdir;
 };
 
+enum : i32 {
+    FOPEN_READ,        // existing file, shared with every other opener
+    FOPEN_UNBUFFERED,  // likewise, bypassing the cache: offsets, lengths
+                       //   and the buffer aligned to 4096 bytes
+    FOPEN_CREATE,      // a new file, never an existing one: read and
+                       //   write, other writers and deleters denied
+    FOPEN_UPDATE,      // an existing regular file, never a link: read
+                       //   and write, other writers and deleters denied
+};
+
 struct HttpReq {
     Str method;
     Str url;      // https only
     Str headers;  // "Name: value\r\n" lines
     Str body;
-    iz  maxbytes; // response limit
+    b32 raw;      // the bytes as sent: no compression is asked for
 };
 
-struct HttpResp {
-    Str headers;  // raw "Name: value\r\n" lines
-    Str location; // redirects are never followed, only reported
-    Str body;
-    Str err;      // null on success, including non-2xx statuses
+struct HttpHead {
+    Str headers;   // raw "Name: value\r\n" lines
+    Str location;  // redirects are never followed, only reported
     i32 status;
 };
 
+// Where a response goes, as it arrives, on the requesting thread. The
+// strings are valid only during the call. Returning 0 ends the request.
+struct HttpSink {
+    b32  (*head)(void *ctx, HttpHead);
+    b32  (*body)(void *ctx, Str data);
+    void  *ctx;
+};
+
+enum : i32 {
+    HTTP_OK,
+    HTTP_EINVALID,  // not a request this platform will make
+    HTTP_ECONNECT,  // no connection: DNS, refused, timed out
+    HTTP_EIO,       // the connection failed part way
+    HTTP_ETRUST,    // the server's certificate was refused
+    HTTP_ECANCEL,   // os_cancel
+    HTTP_EABORT,    // the sink returned 0
+};
+
+struct HttpResult {
+    Str msg;   // static text, null on success
+    i32 err;   // HTTP_*; a non-2xx status is still HTTP_OK
+    i32 code;  // the system's error code, if any
+};
+
 // Current time in Unix epoch milliseconds.
-static i64      os_time(Os *);
-static void     os_sleep(Os *, i32 ms);
+static i64        os_time(Os *);
+// A monotonic clock in microseconds, for intervals only.
+static i64        os_ticks(Os *);
+// Local time minus UTC, in milliseconds, at the given Unix epoch time.
+static i64        os_utcoffset(Os *, i64 ms);
+static void       os_sleep(Os *, i32 ms);
 // Read a regular file of at most max bytes. Null on failure.
-static Str      os_read(Os *, Arena *, Str path, iz max);
+static Str        os_read(Os *, Arena *, Str path, iz max);
 // Read up to len bytes of a file starting at off. Null on failure.
-static Str      os_readat(Os *, Arena *, Str path, i64 off, iz len);
+static Str        os_readat(Os *, Arena *, Str path, i64 off, iz len);
 // Replace a file atomically: write a temporary sibling, then rename it
-// over the target. Only for magog's own data directory.
-static b32      os_write(Os *, Arena, Str path, Str data);
-// Create a directory and all its parents.
-static b32      os_mkdirs(Os *, Arena, Str path);
+// over the target. Only for magog's own data directory (config.cpp).
+static b32        os_write(Os *, Arena, Str path, Str data);
+// Create a directory and all its parents. Only for the data directory.
+static b32        os_mkdirs(Os *, Arena, Str path);
 // List a directory, excluding "." and "..". Null when empty or missing.
-static Dirent  *os_list(Os *, Arena *, Str path);
-static Stat     os_stat(Os *, Arena, Str path);
+static Dirent    *os_list(Os *, Arena *, Str path);
+static Stat       os_stat(Os *, Arena, Str path);
+// The identity of a path itself, not following a final link.
+static FileId     os_fileid(Os *, Arena, Str path);
+// Bytes free to this user on the volume holding path, or -1.
+static i64        os_diskfree(Os *, Arena, Str path);
+// Whether any component of path past its first from bytes is a link,
+// or a reparse point that can't be told apart from one. A missing
+// component ends the walk: nothing exists past it.
+static b32        os_haslink(Os *, Arena, Str path, iz from);
+
+// File handles, -1 on failure. Reads and writes are at explicit offsets.
+static iz         os_fopen(Os *, Arena, Str path, i32 mode);
+// Bytes read, short only at the end of the file, or -1.
+static iz         os_fread(Os *, iz f, u8 *buf, iz len, i64 off);
+static b32        os_fwrite(Os *, iz f, Str data, i64 off);
+static b32        os_fsetsize(Os *, iz f, i64 size);
+static b32        os_fsparse(Os *, iz f);
+static b32        os_fflush(Os *, iz f);
+static FileId     os_ffileid(Os *, iz f);
+static void       os_fclose(Os *, iz f);
+
+// One level, and never replacing: each fails if the target exists, in
+// any letter case. With want.ok, os_move and os_remove act only on that
+// very file (sameid), checked on the handle they act through.
+static b32        os_mkdir(Os *, Arena, Str path);
+static b32        os_move(Os *, Arena, Str from, Str to, FileId want);
+static b32        os_hardlink(Os *, Arena, Str existing, Str link);
+static b32        os_remove(Os *, Arena, Str path, FileId want);
+// An empty directory only.
+static b32        os_rmdir(Os *, Arena, Str path);
+
+// Append-only logs: each record lands whole at the end. os_fclose
+// closes one; os_logsync puts what was written on the disk.
+static iz         os_logopen(Os *, Arena, Str path);
+static b32        os_logwrite(Os *, iz log, Str record);
+static b32        os_logsync(Os *, iz log);
+// An exclusive lock on a file, created if missing, held until os_fclose
+// or the process ends. -1 if another holder has it.
+static iz         os_lockfile(Os *, Arena, Str path);
+
 // Write to standard output (1) or standard error (2).
-static b32      os_print(Os *, i32 fd, Str);
+static b32        os_print(Os *, i32 fd, Str);
 // Where magog keeps its configuration, credentials, and cache, with
 // forward slashes and no trailing slash.
-static Str      os_datadir(Os *, Arena *);
+static Str        os_datadir(Os *, Arena *);
+// The user's temporary folder, likewise.
+static Str        os_tempdir(Os *, Arena *);
+// An environment variable, or null if unset.
+static Str        os_getenv(Os *, Arena *, Str name);
+// Whether a process with this executable name runs, in any letter case.
+static b32        os_running(Os *, Arena, Str exe);
 // Open a URL in the user's web browser.
-static b32      os_openurl(Os *, Arena, Str url);
+static b32        os_openurl(Os *, Arena, Str url);
 // Text on the clipboard, or null. Its sequence number changes whenever
 // the clipboard does, so polling is cheap.
-static u32      os_clipseq(Os *);
-static Str      os_clipboard(Os *, Arena *);
-// A synchronous HTTPS request, callable from any thread.
-static HttpResp os_http(Os *, Arena *, HttpReq);
+static u32        os_clipseq(Os *);
+static Str        os_clipboard(Os *, Arena *);
+
+// A synchronous HTTPS request, callable from any thread, delivered to
+// the sink as it arrives. With cancel, os_cancel stops it from another
+// thread. Unless raw, compressed responses are asked for and decoded.
+static HttpResult os_http(Os *, Arena, HttpReq, HttpSink *, Cancel *);
+static void       os_cancel(Os *, Cancel *);
+
+// Detached threads, locks, and events.
+static b32        os_thread(Os *, void (*fn)(void *), void *arg);
+static void       os_lockinit(Lock *);
+static void       os_lock(Lock *);
+static void       os_unlock(Lock *);
+static b32        os_eventinit(Event *);
+static void       os_signal(Event *);
+// Wait up to ms (forever if negative). 1 if signaled.
+static b32        os_wait(Event *, i32 ms);
+// For magog selftest only: a junction at link to the folder target, and
+// its removal, which refuses anything but a junction.
+static b32        os_mkjunction(Os *, Arena, Str link, Str target);
+static b32        os_rmjunction(Os *, Arena, Str link);
 // Run fn(arg, i) on n threads, i from 0 to n-1, and wait for them all.
-static void     os_parallel(Os *, i32 n, void (*fn)(void *, i32), void *arg);
+static void       os_parallel(Os *, i32 n, void (*fn)(void *, i32), void *arg);
+// lint: on
 
 
 // Output
@@ -199,12 +357,18 @@ struct App {
     Str    datadir;
     Token  token;
     i32    requests;  // made to GOG this run, for the report
+    iz     actlog;    // actions.log, when actlogok
+    b32    actlogok;
+    i64    actseq;    // records written to it this run
 };
 
 
-#include "safefs.cpp"
+#include "mailbox.cpp"
 #include "config.cpp"
+#include "safefs.cpp"
+#include "faults.cpp"
 #include "gog.cpp"
 #include "library.cpp"
 #include "scan.cpp"
+#include "selftest.cpp"
 #include "cli.cpp"

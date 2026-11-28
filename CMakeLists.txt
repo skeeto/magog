@@ -38,10 +38,17 @@ if(HAS_NOSTDLIBXX)
   add_link_options(-nostdlib++)
 endif()
 
+# The development guard confines every file system change to the
+# temporary and data folders. Only the build used on a real library
+# turns it off, and says so in "magog version".
+option(MAGOG_DEVGUARD "confine changes to the temporary and data folders" ON)
+
 if(WIN32)
   # CRT-free: system DLLs only. Static libgcc keeps its helpers from
   # adding a DLL dependency.
   add_executable(magog src/main_win32.cpp)
+  target_compile_definitions(magog PRIVATE
+    MAGOG_DEVGUARD=$<IF:$<BOOL:${MAGOG_DEVGUARD}>,1,0>)
   target_link_options(magog PRIVATE -nostartfiles -static-libgcc
     -Wl,--disable-auto-import)
   target_link_libraries(magog PRIVATE kernel32 winhttp user32 shell32)
@@ -54,3 +61,5 @@ endif()
 enable_testing()
 add_executable(magog_test src/main_test.cpp)
 add_test(NAME unit COMMAND magog_test)
+add_test(NAME lint COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/src
+  -P ${CMAKE_SOURCE_DIR}/cmake/lint.cmake)

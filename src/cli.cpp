@@ -9,6 +9,9 @@ static void usage(Out *o)
         "  get URL           print an authorized GOG API response\n"
         "  sync              fetch the library, details, and file names\n"
         "  scan DIR          compare DIR with the library (read-only)\n"
+        "  version           print the version and build\n"
+        "  selftest DIR      check the platform in DIR, in the temporary folder\n"
+        "  probe MANUALURL   how GOG's CDN answers ranged requests for a file\n"
         "options:\n"
         "  -f                ignore the cache (sync)\n"
         "  -o OS,...         only windows, mac, linux (default: all)\n"
@@ -16,6 +19,7 @@ static void usage(Out *o)
         "  -x                skip extras\n"
         "  -j N              parallel requests (default: 8)\n"
         "  -v                list every file, not only differences (scan)\n"
+        "  --datadir DIR     keep data in DIR, not in LOCALAPPDATA/magog\n"
     );
 }
 
@@ -361,6 +365,152 @@ static i32 cmdscan(App *app, Arena scratch, Opts *o)
     return 0;
 }
 
+static i32 cmdversion(App *app)
+{
+    print(app->out, "magog 0.1.0, development guard ");
+    print(app->out, MAGOG_DEVGUARD ? Str("on\n") : Str("off\n"));
+    return 0;
+}
+
+// What one ranged request saw, keeping no body.
+struct Probe {
+    HttpHead head;
+    Arena   *a;
+    i64      bytes;
+    b32      stop;  // end the request after the head
+};
+
+static b32 probehead(void *ctx, HttpHead h)
+{
+    Probe *p = (Probe *)ctx;
+    p->head          = h;
+    p->head.headers  = clone(p->a, h.headers);
+    p->head.location = {};
+    return !p->stop && h.status==206;  // never a whole file
+}
+
+static b32 probebody(void *ctx, Str data)
+{
+    Probe *p = (Probe *)ctx;
+    p->bytes += data.len;
+    return p->bytes <= 1<<16;
+}
+
+static Probe proberange(App *app, Arena *a, Str cdn, Str range, Str ifrange, b32 stop)
+{
+    Probe p = {};
+    p.a    = a;
+    p.stop = stop;
+    Buf h(a);
+    if (range.len) {
+        print(&h, "Range: bytes=");
+        print(&h, range);
+        print(&h, "\r\n");
+    }
+    if (ifrange.len) {
+        print(&h, "If-Range: ");
+        print(&h, ifrange);
+        print(&h, "\r\n");
+    }
+    HttpReq req = {};
+    req.method  = "GET";
+    req.url     = cdn;
+    req.headers = finish(&h);
+    req.raw     = 1;
+    HttpSink   sink = {probehead, probebody, &p};
+    HttpResult r    = os_http(app->os, *a, req, &sink, 0);
+    __atomic_fetch_add(&app->requests, 1, __ATOMIC_RELAXED);
+    if (r.err && r.err!=HTTP_EABORT) {
+        p.head.status = -1;
+    }
+    return p;
+}
+
+static void printprobe(App *app, Str name, Probe p)
+{
+    static Str keys[] = {
+        "Content-Range", "Content-Length", "Accept-Ranges", "ETag",
+        "Last-Modified", "Content-Encoding",
+    };
+    print(app->out, name);
+    print(app->out, ": HTTP ");
+    print(app->out, (i64)p.head.status);
+    print(app->out, ", ");
+    print(app->out, p.bytes);
+    print(app->out, " bytes of body\n");
+    for (iz i = 0; i < countof(keys); i++) {
+        Str v = header(p.head.headers, keys[i]);
+        if (v.data) {
+            print(app->out, "    ");
+            print(app->out, keys[i]);
+            print(app->out, ": ");
+            print(app->out, v);
+            putbyte(app->out, '\n');
+        }
+    }
+}
+
+// How GOG's CDN answers ranged requests for one download, by manualUrl
+// (/downloads/...): a range, the same range under its validator, and
+// under a stale one. Only the CDN's host is shown, never the signed URL.
+static i32 cmdprobe(App *app, Arena a, Slice<Str> args)
+{
+    if (args.len!=3 || !startswith(args[2], "/downloads/")) {
+        print(app->err, "usage: magog probe /downloads/GAME/ID\n");
+        return 1;
+    }
+    if (!loadtoken(app, &a, 1)) {
+        return 1;
+    }
+    HttpResp r = gogget(app, &a, concat(&a, "https://embed.gog.com", args[2]), 1<<16);
+    if (r.err.data || r.status/100!=3 || !startswith(r.location, "https://")) {
+        print(app->err, "magog: no redirect to the CDN\n");
+        return 1;
+    }
+    Str cdn = r.location;
+    print(app->out, "CDN host: ");
+    print(app->out, urlhost(cdn));
+    print(app->out, "\nfile: ");
+    print(app->out, urldecode(&a, urlbasename(cdn), 0));
+    putbyte(app->out, '\n');
+
+    Probe first = proberange(app, &a, cdn, "0-99", {}, 0);
+    printprobe(app, "bytes=0-99", first);
+    Str etag = header(first.head.headers, "ETag");
+    Str last = header(first.head.headers, "Last-Modified");
+    Str v    = etag.len ? etag : last;
+    if (v.len) {
+        printprobe(app, "bytes=100-199 If-Range current",
+                   proberange(app, &a, cdn, "100-199", v, 0));
+        Str stale = etag.len ? Str{"\"magog-stale\""} : Str{"Thu, 01 Jan 2004 00:00:00 GMT"};
+        printprobe(app, "bytes=100-199 If-Range stale",
+                   proberange(app, &a, cdn, "100-199", stale, 1));
+    } else {
+        print(app->out, "no validator (ETag or Last-Modified)\n");
+    }
+    printprobe(app, "bytes=99999999-", proberange(app, &a, cdn, "99999999-", {}, 1));
+    return first.head.status==206 ? 0 : 1;
+}
+
+// Take "--datadir DIR" out of the arguments, wherever it is.
+static Slice<Str> takedatadir(Arena *a, App *app, Slice<Str> args)
+{
+    Slice<Str> r = {};
+    for (iz i = 0; i < args.len; i++) {
+        if (args[i]=="--datadir" && i+1<args.len) {
+            Str d = args[++i];
+            for (iz k = 0; k < d.len; k++) {
+                d[k] = d[k]=='\\' ? '/' : d[k];
+            }
+            for (; d.len>1 && d[d.len-1]=='/'; d.len--) {}
+            app->datadir = d;
+        } else {
+            r = push(a, r, args[i]);
+        }
+    }
+    return r;
+}
+
 static i32 app_main(Os *os, Arena a, Slice<Str> args)
 {
     App app = {};
@@ -368,8 +518,14 @@ static i32 app_main(Os *os, Arena a, Slice<Str> args)
     app.out     = newout(&a, os, 1);
     app.err     = newout(&a, os, 2);
     app.datadir = os_datadir(os, &a);
-    if (!app.datadir.len) {
+    args = takedatadir(&a, &app, args);
+    Str d = app.datadir;
+    if (!d.len) {
         print(app.err, "magog: no place for its data (LOCALAPPDATA unset)\n");
+        flush(app.err);
+        return 1;
+    } else if (!(d.len>=3 && letter(d[0]) && d[1]==':' && d[2]=='/')) {
+        print(app.err, "magog: --datadir must be an absolute path\n");
         flush(app.err);
         return 1;
     }
@@ -387,6 +543,12 @@ static i32 app_main(Os *os, Arena a, Slice<Str> args)
         r = cmdsync(&app, a, &o);
     } else if (cmd == "scan") {
         r = cmdscan(&app, a, &o);
+    } else if (cmd == "version") {
+        r = cmdversion(&app);
+    } else if (cmd == "selftest") {
+        r = cmdselftest(&app, a, args);
+    } else if (cmd == "probe") {
+        r = cmdprobe(&app, a, args);
     } else {
         usage(app.err);
     }

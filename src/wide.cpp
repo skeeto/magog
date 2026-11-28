@@ -157,3 +157,75 @@ static iz rootlen(Str16 p)
     }
     return i;
 }
+
+
+// Links: magog refuses any path through one, which on Windows could also
+// reach off this computer (a link to \\host\share signs in there, and
+// one to a pipe or device connects to it).
+
+enum : i32 {
+    REPARSE_NOTLINK,  // not a name surrogate: dedup, cloud, app alias
+    REPARSE_LINK,     // a symlink or junction, with name
+    REPARSE_ODDLINK,  // another name surrogate, or one that does not parse
+};
+
+struct Reparse {
+    Str16 name;      // the substitute name, as \??\C:\x, or relative
+    i32   kind;      // REPARSE_*
+    b32   relative;  // a symlink's target from the link's folder
+};
+
+// What reparse data (REPARSE_DATA_BUFFER, from FSCTL_GET_REPARSE_POINT)
+// names. The name points into buf, which must be 2-byte aligned.
+static Reparse reparsedata(u8 *buf, iz len)
+{
+    Reparse r = {};
+    if (len < 4) {
+        r.kind = REPARSE_ODDLINK;
+        return r;
+    }
+    u32 tag = (u32)buf[0] | (u32)buf[1]<<8 | (u32)buf[2]<<16 | (u32)buf[3]<<24;
+    if (!(tag & 0x20000000)) {
+        return r;  // not a name surrogate
+    }
+    r.kind = REPARSE_ODDLINK;
+    iz head = tag==0xa000000c ? 20 :  // IO_REPARSE_TAG_SYMLINK
+              tag==0xa0000003 ? 16 :  // IO_REPARSE_TAG_MOUNT_POINT
+              0;
+    if (!head || len<head) {
+        return r;
+    }
+    iz off = buf[8]  | buf[9]<<8;
+    iz n   = buf[10] | buf[11]<<8;
+    if (!n || off&1 || n&1 || head+off+n>len) {
+        return r;
+    }
+    r.kind      = REPARSE_LINK;
+    r.relative  = head==20 && buf[16]&1;  // SYMLINK_FLAG_RELATIVE
+    r.name.data = (c16 *)(buf + head + off);
+    r.name.len  = n / 2;
+    return r;
+}
+
+// Is p an extended-length path on a disk here: \\?\C: or \\?\Volume{?
+static b32 diskpath(Str16 p)
+{
+    c16 *s = p.data;
+    if (p.len<6 || s[0]!='\\' || s[1]!='\\' || s[2]!='?' || s[3]!='\\') {
+        return 0;
+    }
+    c16 d = (c16)(s[4] | 0x20);
+    if (d>='a' && d<='z' && s[5]==':' && (p.len==6 || s[6]=='\\')) {
+        return 1;
+    }
+    c16 vol[] = {'V', 'o', 'l', 'u', 'm', 'e', '{'};
+    if (p.len < 4+countof(vol)) {
+        return 0;
+    }
+    for (iz i = 0; i < countof(vol); i++) {
+        if (s[4+i] != vol[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}

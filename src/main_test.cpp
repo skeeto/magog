@@ -1,17 +1,38 @@
 // Unit tests: a platform layer with an in-memory file system, canned
 // HTTP responses, and a fake clock. Threads run one after another.
 // $ cmake --build build && ./build/magog_test
+//
+// The file system is one volume, case-insensitive and case-preserving
+// like NTFS. Files are names (VFile) for contents (VNode), so hard links
+// share a node, and directories are explicit or implied by what is in
+// them. The mutating primitives count their calls, and one of them can
+// be made to fail (failat) without any effect, for fault tests, as can
+// writes, appends and syncs (failio). Open handles share as the Win32
+// layer's do: a writer or lock holder blocks other writers, moves,
+// removals and links of that file, and unbuffered reads must be aligned.
+//
 // This is free and unencumbered software released into the public domain.
 #include <stdio.h>
 #include <stdlib.h>
 #include "magog.cpp"
 
+struct VNode {
+    u8  *data;
+    iz   len;
+    iz   cap;
+    i64  mtime;   // os_time when last written
+    u64  id;
+    i32  links;
+    b32  sparse;
+};
+
 struct VFile {
     VFile *next;
-    Str    path;   // absolute, forward slashes
-    Str    data;
-    i64    mtime;  // os_time when last written
-    b32    isdir;  // an explicit, perhaps empty, directory
+    Str    path;     // absolute, forward slashes, as spelled when made
+    VNode *node;     // null for a directory
+    u64    dirid;    // an explicit directory's identity
+    b32    isdir;    // an explicit, perhaps empty, directory
+    b32    reparse;  // a link: os_haslink sees it, primitives refuse it
 };
 
 // A canned HTTP response, for a request with its method and URL.
@@ -23,19 +44,46 @@ struct VRoute {
     Str     headers;   // "Name: value\r\n" lines
     Str     location;
     Str     body;
-    Str     err;       // a failure before any response
+    Str     err;       // a failure before any response (HTTP_ECONNECT)
+    b32     ranges;    // answer "Range: bytes=A-B" with 206
+    Str     validator; // with ranges: If-Range must match it, or 200
     i32     hits;
 };
 
+struct VHandle {
+    VNode *node;
+    Str    lock;     // a lock file's path, released at close
+    i32    mode;
+    b32    open;
+};
+
+struct VEnv {
+    VEnv *next;
+    Str   name;
+    Str   value;
+};
+
 struct Os {
-    Arena   mem;       // file contents and names live here
-    VFile  *files;     // newest first
-    VRoute *routes;
-    i64     now;       // Unix epoch milliseconds, advanced by tests
-    i32     requests;  // os_http calls
-    Str     lastreq;   // headers of the latest request
-    Buf     out;       // what was printed to fd 1
-    Buf     err;       // and fd 2
+    Arena    mem;       // file contents and names live here
+    VFile   *files;     // newest first
+    VRoute  *routes;
+    VEnv    *env;
+    Str      running;   // a running process's name, if any
+    i64      now;       // Unix epoch milliseconds, advanced by tests
+    i64      utcoffset;
+    i64      diskfree;
+    u64      nextid;
+    i32      requests;  // os_http calls
+    iz       piece;     // body bytes per sink call, 0 for all at once
+    Str      lastreq;   // headers of the latest request
+    Buf      out;       // what was printed to fd 1
+    Buf      err;       // and fd 2
+    VHandle  handles[32];
+    i32      mutations; // calls to the mutating primitives
+    i32      failat;    // make this call (from 1) fail, 0 for none
+    i32      syncs;     // os_logsync calls
+    i32      ioops;     // writes, size changes, appends, syncs
+    i32      failio;    // make this one (from 1) fail, 0 for none
 };
 
 [[noreturn]] static void os_oom()
@@ -48,7 +96,7 @@ struct Os {
 static VFile *vfind(Os *os, Str path, b32 create)
 {
     for (VFile *f = os->files; f; f = f->next) {
-        if (f->path == path) {
+        if (equalfold(f->path, path)) {
             return f;
         }
     }
@@ -62,31 +110,150 @@ static VFile *vfind(Os *os, Str path, b32 create)
     return f;
 }
 
-// Write a file, implicitly creating its directories.
+static VNode *newnode(Os *os)
+{
+    VNode *n = alloc<VNode>(&os->mem);
+    n->id    = ++os->nextid;
+    n->links = 1;
+    n->mtime = os->now;
+    return n;
+}
+
+static void vsetdata(Os *os, VNode *n, Str data)
+{
+    n->data  = clone(&os->mem, data).data;
+    n->len   = data.len;
+    n->cap   = data.len;
+    n->mtime = os->now;
+}
+
+static Str vdata(VNode *n)
+{
+    return {n->data, n->len};
+}
+
+static void vmkdir(Os *os, Str path);
+static Str  vparent(Str path);
+
+// Write a file, creating its directories.
 static VFile *vput(Os *os, Str path, Str data)
 {
+    for (Str d = vparent(path); d != "/"; d = vparent(d)) {
+        VFile *p = vfind(os, d, 0);
+        if (!p) {
+            vmkdir(os, d);
+        } else if (!p->isdir) {
+            break;
+        }
+    }
     VFile *f = vfind(os, path, 1);
-    f->data  = clone(&os->mem, data);
-    f->mtime = os->now;
+    if (!f->node) {
+        f->node = newnode(os);
+    }
+    vsetdata(os, f->node, data);
     f->isdir = 0;
     return f;
 }
 
 static void vmkdir(Os *os, Str path)
 {
-    vfind(os, path, 1)->isdir = 1;
+    VFile *f = vfind(os, path, 1);
+    if (!f->isdir) {
+        f->dirid = ++os->nextid;
+    }
+    f->isdir = 1;
+    f->node  = 0;
 }
 
-static i64 os_time(Os *os) { return os->now; }
+static VEnv *vsetenv(Os *os, Str name, Str value)
+{
+    VEnv *e = alloc<VEnv>(&os->mem);
+    e->name  = name;
+    e->value = value;
+    e->next  = os->env;
+    os->env  = e;
+    return e;
+}
+
+// Whether path is a directory: explicit, or holding anything.
+static b32 visdir(Os *os, Str path)
+{
+    if (path == "/") {
+        return 1;
+    }
+    for (VFile *f = os->files; f; f = f->next) {
+        if (equalfold(f->path, path) && f->isdir) {
+            return 1;
+        }
+        if (f->path.len>path.len && equalfold(takehead(f->path, path.len), path) &&
+                (path[path.len-1]=='/' || f->path[path.len]=='/')) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static b32 vexists(Os *os, Str path)
+{
+    VFile *f = vfind(os, path, 0);
+    return (f && f->node) || visdir(os, path);
+}
+
+static Str vparent(Str path)
+{
+    iz i = path.len;
+    for (; i>0 && path[i-1]!='/'; i--) {}
+    return i>1 ? takehead(path, i-1) : Str{"/"};
+}
+
+// Count a call to a mutating primitive: 0 if it is the one to fail.
+static b32 vmutate(Os *os)
+{
+    return ++os->mutations != os->failat;
+}
+
+static b32 vio(Os *os)
+{
+    return ++os->ioops != os->failio;
+}
+
+// Whether an open handle keeps n from being opened for writing or
+// deletion: writers share only reading, and a lock shares nothing.
+static b32 vbusy(Os *os, VNode *n)
+{
+    for (iz i = 0; i < countof(os->handles); i++) {
+        VHandle *h = os->handles + i;
+        if (h->open && h->node==n &&
+                (h->mode==FOPEN_CREATE || h->mode==FOPEN_UPDATE || h->lock.data)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static b32 vlocked(Os *os, VNode *n)
+{
+    for (iz i = 0; i < countof(os->handles); i++) {
+        VHandle *h = os->handles + i;
+        if (h->open && h->node==n && h->lock.data) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static i64  os_time(Os *os) { return os->now; }
+static i64  os_ticks(Os *os) { return os->now * 1000; }
+static i64  os_utcoffset(Os *os, i64) { return os->utcoffset; }
 static void os_sleep(Os *os, i32 ms) { os->now += ms; }
 
 static Str os_read(Os *os, Arena *a, Str path, iz max)
 {
     VFile *f = vfind(os, path, 0);
-    if (!f || f->isdir || f->data.len>max) {
+    if (!f || !f->node || f->node->len>max) {
         return {};
     }
-    Str r = clone(a, f->data);
+    Str r = clone(a, vdata(f->node));
     if (!r.data) r.data = (u8 *)a->beg;  // empty, yet present
     return r;
 }
@@ -94,10 +261,10 @@ static Str os_read(Os *os, Arena *a, Str path, iz max)
 static Str os_readat(Os *os, Arena *a, Str path, i64 off, iz len)
 {
     VFile *f = vfind(os, path, 0);
-    if (!f || f->isdir || off<0 || off>f->data.len) {
+    if (!f || !f->node || off<0 || off>f->node->len) {
         return {};
     }
-    Str r = takehead(cuthead(f->data, (iz)off), len);
+    Str r = takehead(cuthead(vdata(f->node), (iz)off), len);
     r = clone(a, r);
     if (!r.data) r.data = (u8 *)a->beg;
     return r;
@@ -115,21 +282,6 @@ static b32 os_mkdirs(Os *os, Arena, Str path)
     return 1;
 }
 
-// Whether path is a directory: explicit, or holding anything.
-static b32 visdir(Os *os, Str path)
-{
-    for (VFile *f = os->files; f; f = f->next) {
-        if (f->path==path && f->isdir) {
-            return 1;
-        }
-        if (f->path.len>path.len && startswith(f->path, path) &&
-                (path[path.len-1]=='/' || f->path[path.len]=='/')) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
 static Dirent *os_list(Os *os, Arena *a, Str path)
 {
     Str prefix = endswith(path, "/") ? path : concat(a, path, "/");
@@ -137,20 +289,24 @@ static Dirent *os_list(Os *os, Arena *a, Str path)
     Dirent **tail = &head;
     Map<b32> *seen = 0;
     for (VFile *f = os->files; f; f = f->next) {
-        if (f->path.len<=prefix.len || !startswith(f->path, prefix)) {
+        if (f->path.len<=prefix.len || !equalfold(takehead(f->path, prefix.len), prefix)) {
             continue;
         }
-        Cut c = cut(cuthead(f->path, prefix.len), '/');
-        if (upsert(&seen, c.head, 0)) {
+        Cut c   = cut(cuthead(f->path, prefix.len), '/');
+        Str key = foldcase(a, c.head);
+        if (upsert(&seen, key, 0)) {
             continue;
         }
-        *upsert(&seen, c.head, a) = 1;
+        *upsert(&seen, key, a) = 1;
         Dirent *e = alloc<Dirent>(a);
-        e->name  = clone(a, c.head);
-        e->isdir = c.ok || f->isdir;
+        VFile *self = c.ok ? vfind(os, concat(a, prefix, c.head), 0) : f;
+        e->name    = clone(a, c.head);
+        e->isdir   = c.ok || f->isdir || !f->node;
+        e->reparse = self && self->reparse;
         if (!e->isdir) {
-            e->size  = f->data.len;
-            e->mtime = f->mtime;
+            e->size   = f->node->len;
+            e->mtime  = f->node->mtime;
+            e->sparse = f->node->sparse;
         }
         *tail = e;
         tail  = &e->next;
@@ -162,15 +318,336 @@ static Stat os_stat(Os *os, Arena, Str path)
 {
     Stat   r = {};
     VFile *f = vfind(os, path, 0);
-    if (f && !f->isdir) {
+    if (f && f->node) {
         r.exists = 1;
-        r.size   = f->data.len;
-        r.mtime  = f->mtime;
+        r.size   = f->node->len;
+        r.mtime  = f->node->mtime;
     } else if (visdir(os, path)) {
         r.exists = 1;
         r.isdir  = 1;
     }
     return r;
+}
+
+static FileId nodeid(VNode *n)
+{
+    FileId r = {};
+    r.volume = 1;
+    r.index  = n->id;
+    r.size   = n->len;
+    r.mtime  = n->mtime;
+    r.links  = n->links;
+    r.sparse = n->sparse;
+    r.ok     = 1;
+    return r;
+}
+
+static FileId os_fileid(Os *os, Arena, Str path)
+{
+    FileId r = {};
+    VFile *f = vfind(os, path, 0);
+    if (f && f->node) {
+        r = nodeid(f->node);
+        r.reparse = f->reparse;
+    } else if (f && f->isdir) {
+        r.volume  = 1;
+        r.index   = f->dirid;
+        r.links   = 1;
+        r.isdir   = 1;
+        r.reparse = f->reparse;
+        r.ok      = 1;
+    } else if (visdir(os, path)) {
+        r.volume  = 1;
+        r.index   = hash(path) | (u64)1<<63;  // apart from file nodes
+        r.links   = 1;
+        r.isdir   = 1;
+        r.reparse = f && f->reparse;
+        r.ok      = 1;
+    }
+    return r;
+}
+
+static i64 os_diskfree(Os *os, Arena, Str) { return os->diskfree; }
+
+static b32 os_haslink(Os *os, Arena, Str path, iz from)
+{
+    for (iz end = from+1; end <= path.len; end++) {
+        if (end<path.len && path[end]!='/') {
+            continue;
+        }
+        VFile *f = vfind(os, takehead(path, end), 0);
+        if (f && f->reparse) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static iz newhandle(Os *os, VNode *n, i32 mode)
+{
+    for (iz i = 0; i < countof(os->handles); i++) {
+        if (!os->handles[i].open) {
+            os->handles[i] = {};
+            os->handles[i].node = n;
+            os->handles[i].mode = mode;
+            os->handles[i].open = 1;
+            return i;
+        }
+    }
+    return -1;
+}
+
+static VHandle *vhandle(Os *os, iz f)
+{
+    assert(f>=0 && f<countof(os->handles) && os->handles[f].open);
+    return os->handles + f;
+}
+
+static iz os_fopen(Os *os, Arena, Str path, i32 mode)
+{
+    VFile *f = vfind(os, path, 0);
+    switch (mode) {
+    case FOPEN_READ:
+    case FOPEN_UNBUFFERED:
+        return f && f->node && !vlocked(os, f->node) ? newhandle(os, f->node, mode) : -1;
+    case FOPEN_CREATE:
+        if (!vmutate(os) || vexists(os, path) || !visdir(os, vparent(path))) {
+            return -1;
+        }
+        f = vput(os, path, "");
+        return newhandle(os, f->node, mode);
+    case FOPEN_UPDATE:
+        if (!vmutate(os) || !f || !f->node || f->reparse || vbusy(os, f->node)) {
+            return -1;
+        }
+        return newhandle(os, f->node, mode);
+    }
+    return -1;
+}
+
+static iz os_fread(Os *os, iz f, u8 *buf, iz len, i64 off)
+{
+    VHandle *h = vhandle(os, f);
+    VNode   *n = h->node;
+    if (h->mode==FOPEN_UNBUFFERED && (off%4096 || len%4096 || (uz)buf%4096)) {
+        return -1;
+    }
+    if (off<0 || off>=n->len) {
+        return 0;
+    }
+    iz got = n->len-off<len ? n->len-(iz)off : len;
+    copybytes(buf, n->data+off, got);
+    return got;
+}
+
+static b32 vreserve(Os *os, VNode *n, i64 size)
+{
+    if (size <= n->cap) {
+        return 1;
+    }
+    iz cap = n->cap*2>size ? n->cap*2 : (iz)size;
+    u8 *d  = allocbytes(&os->mem, cap);
+    copybytes(d, n->data, n->len);
+    n->data = d;
+    n->cap  = cap;
+    return 1;
+}
+
+static b32 os_fwrite(Os *os, iz f, Str data, i64 off)
+{
+    VHandle *h = vhandle(os, f);
+    if ((h->mode!=FOPEN_CREATE && h->mode!=FOPEN_UPDATE) || !vio(os)) {
+        return 0;
+    }
+    VNode *n   = h->node;
+    i64    end = off + data.len;
+    vreserve(os, n, end);
+    for (iz i = n->len; i < off; i++) {
+        n->data[i] = 0;
+    }
+    copybytes(n->data+off, data.data, data.len);
+    n->len   = end>n->len ? (iz)end : n->len;
+    n->mtime = os->now;
+    return 1;
+}
+
+static b32 os_fsetsize(Os *os, iz f, i64 size)
+{
+    VHandle *h = vhandle(os, f);
+    if ((h->mode!=FOPEN_CREATE && h->mode!=FOPEN_UPDATE) || !vio(os)) {
+        return 0;
+    }
+    VNode *n = h->node;
+    vreserve(os, n, size);
+    for (iz i = n->len; i < size; i++) {
+        n->data[i] = 0;
+    }
+    n->len   = (iz)size;
+    n->mtime = os->now;
+    return 1;
+}
+
+static b32 os_fsparse(Os *os, iz f)
+{
+    vhandle(os, f)->node->sparse = 1;
+    return 1;
+}
+
+static b32    os_fflush(Os *os, iz) { return vio(os); }
+static FileId os_ffileid(Os *os, iz f) { return nodeid(vhandle(os, f)->node); }
+
+static void os_fclose(Os *os, iz f)
+{
+    if (f != -1) {
+        vhandle(os, f)->open = 0;
+    }
+}
+
+static b32 os_mkdir(Os *os, Arena, Str path)
+{
+    if (!vmutate(os) || vexists(os, path) || !visdir(os, vparent(path))) {
+        return 0;
+    }
+    vmkdir(os, path);
+    return 1;
+}
+
+static b32 os_move(Os *os, Arena, Str from, Str to, FileId want)
+{
+    VFile *f = vfind(os, from, 0);
+    VFile *t = vfind(os, to, 0);
+    if (!vmutate(os) || !f || !f->node || f->reparse || vbusy(os, f->node) ||
+            (want.ok && !sameid(nodeid(f->node), want)) ||
+            (t && t!=f) || (!t && visdir(os, to)) || !visdir(os, vparent(to))) {
+        return 0;
+    }
+    f->path = clone(&os->mem, to);
+    return 1;
+}
+
+static b32 os_hardlink(Os *os, Arena, Str existing, Str link)
+{
+    VFile *f = vfind(os, existing, 0);
+    if (!vmutate(os) || !f || !f->node || f->reparse || vbusy(os, f->node) ||
+            vexists(os, link) || !visdir(os, vparent(link))) {
+        return 0;
+    }
+    VFile *l = vfind(os, link, 1);
+    l->node = f->node;
+    l->node->links++;
+    return 1;
+}
+
+static void vunlink(Os *os, VFile *f)
+{
+    for (VFile **p = &os->files; *p; p = &(*p)->next) {
+        if (*p == f) {
+            *p = f->next;
+            return;
+        }
+    }
+}
+
+static b32 os_remove(Os *os, Arena, Str path, FileId want)
+{
+    VFile *f = vfind(os, path, 0);
+    if (!vmutate(os) || !f || !f->node || f->reparse || vbusy(os, f->node) ||
+            (want.ok && !sameid(nodeid(f->node), want))) {
+        return 0;
+    }
+    f->node->links--;
+    vunlink(os, f);
+    return 1;
+}
+
+static b32 os_rmdir(Os *os, Arena, Str path)
+{
+    VFile *f = vfind(os, path, 0);
+    if (!vmutate(os) || !f || !f->isdir || f->reparse) {
+        return 0;
+    }
+    for (VFile *c = os->files; c; c = c->next) {
+        if (c->path.len>path.len+1 && c->path[path.len]=='/' &&
+                equalfold(takehead(c->path, path.len), path)) {
+            return 0;  // not empty
+        }
+    }
+    vunlink(os, f);
+    return 1;
+}
+
+static b32 os_mkjunction(Os *os, Arena, Str link, Str)
+{
+    if (vexists(os, link)) {
+        return 0;
+    }
+    vmkdir(os, link);
+    vfind(os, link, 0)->reparse = 1;
+    return 1;
+}
+
+static b32 os_rmjunction(Os *os, Arena, Str link)
+{
+    VFile *f = vfind(os, link, 0);
+    if (!f || !f->isdir || !f->reparse) {
+        return 0;
+    }
+    vunlink(os, f);
+    return 1;
+}
+
+// Like the Win32 layer, neither a log nor a lock makes its folder.
+static iz os_logopen(Os *os, Arena, Str path)
+{
+    VFile *f = vfind(os, path, 0);
+    if (!f) {
+        if (!visdir(os, vparent(path))) {
+            return -1;
+        }
+        f = vput(os, path, "");
+    } else if (!f->node || vbusy(os, f->node)) {
+        return -1;
+    }
+    return newhandle(os, f->node, FOPEN_UPDATE);
+}
+
+static b32 os_logwrite(Os *os, iz log, Str record)
+{
+    return os_fwrite(os, log, record, vhandle(os, log)->node->len);
+}
+
+static b32 os_logsync(Os *os, iz)
+{
+    os->syncs++;
+    return vio(os);
+}
+
+static iz os_lockfile(Os *os, Arena, Str path)
+{
+    for (iz i = 0; i < countof(os->handles); i++) {
+        if (os->handles[i].open && equalfold(os->handles[i].lock, path)) {
+            return -1;
+        }
+    }
+    VFile *f = vfind(os, path, 0);
+    if (!f) {
+        if (!visdir(os, vparent(path))) {
+            return -1;
+        }
+        f = vput(os, path, "");
+    } else if (!f->node) {
+        return -1;
+    }
+    for (iz i = 0; i < countof(os->handles); i++) {
+        if (os->handles[i].open && os->handles[i].node==f->node) {
+            return -1;  // no sharing at all
+        }
+    }
+    iz h = newhandle(os, f->node, FOPEN_READ);
+    if (h >= 0) {
+        os->handles[h].lock = f->path;
+    }
+    return h;
 }
 
 static b32 os_print(Os *os, i32 fd, Str s)
@@ -180,29 +657,131 @@ static b32 os_print(Os *os, i32 fd, Str s)
 }
 
 static Str os_datadir(Os *, Arena *a) { return clone(a, Str("/data")); }
+static Str os_tempdir(Os *, Arena *a) { return clone(a, Str("/tmp")); }
+
+static Str os_getenv(Os *os, Arena *a, Str name)
+{
+    for (VEnv *e = os->env; e; e = e->next) {
+        if (equalfold(e->name, name)) {
+            return clone(a, e->value);
+        }
+    }
+    return {};
+}
+
+static b32 os_running(Os *os, Arena, Str exe)
+{
+    return os->running.len && equalfold(os->running, exe);
+}
+
 static b32 os_openurl(Os *, Arena, Str) { return 0; }
 static u32 os_clipseq(Os *) { return 0; }
 static Str os_clipboard(Os *, Arena *) { return {}; }
 
-static HttpResp os_http(Os *os, Arena *a, HttpReq req)
+// "Range: bytes=A-B" from request headers, or ok clear.
+struct VRange {
+    i64 beg;
+    i64 end;  // inclusive
+    b32 ok;
+};
+
+static VRange vrange(Str headers)
+{
+    VRange r = {};
+    Str    v = header(headers, "Range");
+    if (!startswith(v, "bytes=")) {
+        return r;
+    }
+    Cut c = cut(cuthead(v, 6), '-');
+    Int a = parseint(c.head);
+    Int b = parseint(c.tail);
+    if (c.ok && a.ok && b.ok && a.val<=b.val) {
+        r.beg = a.val;
+        r.end = b.val;
+        r.ok  = 1;
+    }
+    return r;
+}
+
+static HttpResult os_http(Os *os, Arena scratch, HttpReq req, HttpSink *sink, Cancel *c)
 {
     __atomic_fetch_add(&os->requests, 1, __ATOMIC_RELAXED);
     os->lastreq = clone(&os->mem, req.headers);
-    for (VRoute *r = os->routes; r; r = r->next) {
-        if (r->url==req.url && r->method==req.method) {
-            r->hits++;
-            HttpResp h = {};
-            h.status   = r->status;
-            h.headers  = clone(a, r->headers);
-            h.location = clone(a, r->location);
-            h.body     = req.method=="HEAD" ? Str{} : clone(a, r->body);
-            h.err      = r->err;
-            return h;
+    HttpResult res = {};
+    if (c && c->stop) {
+        res.err = HTTP_ECANCEL;
+        res.msg = "cancelled";
+        return res;
+    }
+
+    VRoute *r = os->routes;
+    for (; r && (r->url!=req.url || r->method!=req.method); r = r->next) {}
+    HttpHead head = {};
+    Str      body = {};
+    if (!r) {
+        head.status = 404;
+    } else if (r->err.data) {
+        r->hits++;
+        res.err = HTTP_ECONNECT;
+        res.msg = r->err;
+        return res;
+    } else {
+        r->hits++;
+        head.status   = r->status;
+        head.headers  = r->headers;
+        head.location = r->location;
+        body          = r->body;
+
+        VRange rg = vrange(req.headers);
+        Str    ir = header(req.headers, "If-Range");
+        if (r->ranges && rg.ok && (!ir.len || ir==r->validator) && rg.beg<body.len) {
+            i64 end = rg.end<body.len ? rg.end : body.len-1;
+            Buf h(&scratch);
+            print(&h, r->headers);
+            print(&h, "Content-Range: bytes ");
+            print(&h, rg.beg);
+            putbyte(&h, '-');
+            print(&h, end);
+            putbyte(&h, '/');
+            print(&h, (i64)body.len);
+            print(&h, "\r\n");
+            head.status  = 206;
+            head.headers = finish(&h);
+            body = takehead(cuthead(body, (iz)rg.beg), (iz)(end-rg.beg+1));
         }
     }
-    HttpResp h = {};
-    h.status = 404;
-    return h;
+
+    if (!sink->head(sink->ctx, head)) {
+        res.err = HTTP_EABORT;
+        res.msg = "refused by the receiver";
+        return res;
+    }
+    if (req.method == "HEAD") {
+        return res;
+    }
+    iz piece = os->piece ? os->piece : body.len;
+    for (iz off = 0; off < body.len; off += piece) {
+        if (c && c->stop) {
+            res.err = HTTP_ECANCEL;
+            res.msg = "cancelled";
+            return res;
+        }
+        // A copy, as a platform's buffer would be
+        Arena t = scratch;
+        iz    n = body.len-off<piece ? body.len-off : piece;
+        Str   p = clone(&t, takehead(cuthead(body, off), n));
+        if (!sink->body(sink->ctx, p)) {
+            res.err = HTTP_EABORT;
+            res.msg = "refused by the receiver";
+            return res;
+        }
+    }
+    return res;
+}
+
+static void os_cancel(Os *, Cancel *c)
+{
+    c->stop = 1;
 }
 
 static VRoute *vroute(Os *os, Str method, Str url, i32 status, Str body)
@@ -214,6 +793,36 @@ static VRoute *vroute(Os *os, Str method, Str url, i32 status, Str body)
     r->body    = clone(&os->mem, body);
     r->next    = os->routes;
     os->routes = r;
+    return r;
+}
+
+// Threads run at once, to completion; locks do nothing; an event is a
+// flag that a wait takes.
+static b32 os_thread(Os *, void (*fn)(void *), void *arg)
+{
+    fn(arg);
+    return 1;
+}
+
+static void os_lockinit(Lock *) {}
+static void os_lock(Lock *) {}
+static void os_unlock(Lock *) {}
+
+static b32 os_eventinit(Event *e)
+{
+    e->h[0] = 0;
+    return 1;
+}
+
+static void os_signal(Event *e)
+{
+    e->h[0] = 1;
+}
+
+static b32 os_wait(Event *e, i32)
+{
+    b32 r = e->h[0] != 0;
+    e->h[0] = 0;
     return r;
 }
 
@@ -233,6 +842,7 @@ static Os *newos(Arena *a, iz cap)
     Arena e = carve(a, 1<<20);
     os->err = Buf(&e, 1<<12);
     os->now = (i64)1764000000 * 1000;  // late 2025
+    os->diskfree = (i64)1 << 40;
     return os;
 }
 
@@ -294,6 +904,10 @@ static Str istr(Arena *a, i64 v)
 #include "test/safefs_test.cpp"
 #include "test/state_test.cpp"
 #include "test/scan_test.cpp"
+#include "test/fsops_test.cpp"
+#include "test/mailbox_test.cpp"
+#include "test/faults_test.cpp"
+#include "test/http_test.cpp"
 
 int main()
 {
@@ -314,6 +928,11 @@ int main()
     test_names(&t);
     test_state(&t);
     test_scan(&t);
+    test_fsops(&t);
+    test_mailbox(&t);
+    test_faults(&t);
+    test_configjson(&t);
+    test_fetch(&t);
 
     fprintf(stderr, "%d tests, %d failed\n", t.run, t.failed);
     return t.failed ? 1 : 0;

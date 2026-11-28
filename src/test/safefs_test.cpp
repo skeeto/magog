@@ -11,6 +11,10 @@ static void test_safename(Test *t)
         {"caf\xc3\xa9.zip",                        1},  // é
         {"\xf0\x9f\x8e\xae.zip",                   1},  // U+1F3AE
         {".hidden",                                1},
+        {"SETUP_~1.EXE",                           0},  // an 8.3 alias
+        {"PROGRA~12",                              0},
+        {"tilde~x.zip",                            1},
+        {"end~",                                   1},
         {"con.txt.bak",                            0},
         {"console.exe",                            1},
         {"com10",                                  1},

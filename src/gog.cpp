@@ -110,6 +110,88 @@ static b32 goghost(Str url)
 // that page's address once signed in, and magog takes the code from the
 // clipboard (or from the command line).
 
+// Whole responses
+
+struct HttpResp {
+    Str headers;   // raw "Name: value\r\n" lines
+    Str location;  // redirects are never followed, only reported
+    Str body;
+    Str err;       // null on success, including non-2xx statuses
+    i32 status;
+    i32 kind;      // HTTP_*
+};
+
+struct FetchSink {
+    Arena    *a;
+    HttpResp *r;
+    Buf       body;
+    iz        max;
+    b32       big;
+};
+
+static b32 fetchhead(void *ctx, HttpHead h)
+{
+    FetchSink *s = (FetchSink *)ctx;
+    s->r->status   = h.status;
+    s->r->headers  = clone(s->a, h.headers);
+    s->r->location = clone(s->a, h.location);
+    s->body        = Buf(s->a, 0);
+    return 1;
+}
+
+static b32 fetchbody(void *ctx, Str data)
+{
+    FetchSink *s = (FetchSink *)ctx;
+    if (data.len > s->max-s->body.len) {
+        s->big = 1;
+        return 0;
+    }
+    // Grow in place, doubling while that fits, so a large body fails as
+    // too large rather than running the arena out
+    iz need = data.len - (s->body.cap - s->body.len);
+    if (need > 0) {
+        assert(s->body.data+s->body.cap == (u8 *)s->a->beg);
+        iz room = s->a->end - s->a->beg;
+        iz grow = s->body.cap>need ? s->body.cap : need;
+        if (need > room) {
+            s->big = 1;
+            return 0;
+        }
+        allocbytes(s->a, grow<=room ? grow : need);
+        s->body.cap += grow<=room ? grow : need;
+    }
+    print(&s->body, data);
+    return 1;
+}
+
+// A request with the whole response in the arena, at most max bytes of
+// body. The body is never null after a response, even when empty.
+static HttpResp fetch(Os *os, Arena *a, HttpReq req, iz max, Cancel *c)
+{
+    HttpResp  r = {};
+    FetchSink s = {};
+    s.a   = a;
+    s.r   = &r;
+    s.max = max;
+    HttpSink sink = {fetchhead, fetchbody, &s};
+    // The platform's scratch is the far half, apart from the response,
+    // which grows in place
+    byte *end     = a->end;
+    iz    half    = (end - a->beg) / 2;
+    Arena scratch = {end-half, end};
+    a->end = end - half;
+    HttpResult h = os_http(os, scratch, req, &sink, c);
+    a->end = end;
+    r.kind = h.err;
+    r.err  = s.big ? Str{"response too large"} : h.msg;
+    r.body = finish(&s.body);
+    if (!r.body.data && !h.err) {
+        r.body.data = (u8 *)a->beg;
+    }
+    return r;
+}
+
+
 static Str const CLIENT_ID     = "46899977096215655";
 static Str const CLIENT_SECRET =
     "9d85c43b1482497dbbce61f6e4aa173a433796eeae2ca8c5f6129f2dc4de46d9";
@@ -183,8 +265,7 @@ static b32 tokenrequest(App *app, Arena scratch, Str grant, Str value)
     HttpReq req = {};
     req.method   = "GET";
     req.url      = finish(&u);
-    req.maxbytes = 1<<16;
-    HttpResp r = os_http(app->os, &scratch, req);
+    HttpResp r = fetch(app->os, &scratch, req, 1<<16, 0);
     __atomic_fetch_add(&app->requests, 1, __ATOMIC_RELAXED);
     if (r.err.data || r.status!=200) {
         print(app->err, "magog: token request failed: ");
@@ -265,9 +346,8 @@ static HttpResp gogget(App *app, Arena *perm, Str url, iz maxbytes)
     req.method   = "GET";
     req.url      = url;
     req.headers  = finish(&h);
-    req.maxbytes = maxbytes;
     __atomic_fetch_add(&app->requests, 1, __ATOMIC_RELAXED);
-    return os_http(app->os, perm, req);
+    return fetch(app->os, perm, req, maxbytes, 0);
 }
 
 // A GOG API response, from the cache when fresh enough. Null on failure.
@@ -645,9 +725,8 @@ static void resolve(App *app, Arena *perm, Arena scratch, ResolveJob *job, b32 f
         HttpReq req  = {};
         req.method   = "GET";
         req.url      = concat(&scratch, cdn, ".xml");
-        req.maxbytes = 1<<22;
         __atomic_fetch_add(&app->requests, 1, __ATOMIC_RELAXED);
-        HttpResp x = os_http(app->os, &scratch, req);
+        HttpResp x = fetch(app->os, &scratch, req, 1<<22, 0);
         if (!x.err.data && x.status==200) {
             Checksum c = parsexml(&scratch, x.body);
             if (c.err.data) {
@@ -681,9 +760,9 @@ static void resolve(App *app, Arena *perm, Arena scratch, ResolveJob *job, b32 f
         HttpReq req  = {};
         req.method   = "HEAD";
         req.url      = cdn;
-        req.maxbytes = 1<<16;
+        req.raw      = 1;
         __atomic_fetch_add(&app->requests, 1, __ATOMIC_RELAXED);
-        HttpResp h = os_http(app->os, &scratch, req);
+        HttpResp h = fetch(app->os, &scratch, req, 1<<16, 0);
         if (!h.err.data && h.status==200) {
             Int n = parseint(header(h.headers, "Content-Length"));
             d->bytes = n.ok ? n.val : -1;

@@ -3,6 +3,7 @@
 // This is free and unencumbered software released into the public domain.
 
 using u8   = unsigned char;
+using u16  = unsigned short;
 using b32  = decltype(0);
 using i32  = decltype(0);
 using u32  = decltype(0u);

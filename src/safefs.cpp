@@ -2,11 +2,27 @@
 // change under a library folder, passes through here
 // This is free and unencumbered software released into the public domain.
 
+// For a message: control bytes escaped, since a name refused for holding
+// them mustn't drive the terminal it's reported to.
+static Str escaped(Arena *a, Str s)
+{
+    Buf b(a, s.len*4);
+    for (iz i = 0; i < s.len; i++) {
+        if (s[i]<0x20 || s[i]==0x7f) {
+            print(&b, "\\x");
+            printhex(&b, s[i], 2);
+        } else {
+            putbyte(&b, s[i]);
+        }
+    }
+    return finish(&b);
+}
+
 // Whether name is usable as one path component on every platform magog
 // supports, with no way to reach outside its directory: not empty, "."
 // or "..", none of <>:"/\|?* or control characters, no trailing dot or
 // space, not a Windows device name (with or without an extension),
-// valid UTF-8, and at most 255 UTF-16 units.
+// valid UTF-8, at most 255 UTF-16 units, and nothing like an 8.3 alias.
 static b32 safename(Str name)
 {
     if (!name.len || name=="." || name=="..") {
@@ -26,6 +42,10 @@ static b32 safename(Str name)
         switch (c) {
         case '<': case '>': case ':': case '"': case '/':
         case '\\': case '|': case '?': case '*':
+            return 0;
+        }
+        // Like an 8.3 alias (PROGRA~1), which may name another file
+        if (c=='~' && i+1<name.len && name[i+1]>='0' && name[i+1]<='9') {
             return 0;
         }
         // utf8decode passes invalid bytes through, so check strictly:
@@ -63,4 +83,523 @@ static b32 safename(Str name)
         return 0;
     }
     return 1;
+}
+
+
+// Changes under a library folder
+//
+// Every change magog makes in a library goes through one of the fs*
+// functions below, each a single primitive that never replaces a file.
+// Each checks, in order, before any change: that the folder allows
+// changes (and the game folder is on the allowlist, if there is one);
+// that each path stays inside the root, one safe name per component,
+// short enough to stay usable; that no component is a link and the root
+// is still the folder changes were allowed on; and the operation's own
+// rule about which paths it may touch. Then a "begin" record goes to
+// actions.log, synced to disk, the primitive runs, and its outcome is
+// logged. A refusal is logged too, and makes no call that changes
+// anything. Called from one thread at a time.
+
+enum : iz {
+    FS_MAXPATH = 240,  // UTF-16 units of anything magog creates, so an
+                       // installer in old/<date>/ stays runnable
+};
+
+struct Fs {
+    App      *app;
+    Arena    *perm;      // for created
+    Str       root;      // absolute, forward slashes, no trailing slash
+    FileId    rootid;    // the root's identity when changes were allowed
+    b32       writable;  // changes allowed at all
+    b32       limited;   // only the game folders in only may change
+    Map<b32> *only;      // folded game folder names
+    Map<b32> *newdirs;   // game folders magog may create (folded names)
+    Map<b32> *created;   // directories this plan created, which alone
+                         //   may be removed (folded relative paths)
+};
+
+// The path's components, or none if any is unsafe.
+static Slice<Str> fssplit(Arena *a, Str rel)
+{
+    Slice<Str> r = {};
+    if (!rel.len) {
+        return r;
+    }
+    for (Str s = rel;;) {
+        Cut c = cut(s, '/');
+        if (!safename(c.head)) {
+            return {};
+        }
+        r = push(a, r, c.head);
+        if (!c.ok) {
+            return r;
+        }
+        s = c.tail;
+    }
+}
+
+static iz utf16len(Str s)
+{
+    iz n = 0;
+    for (iz i = 0; i < s.len;) {
+        n += utf8decode(s, &i)>0xffff ? 2 : 1;
+    }
+    return n;
+}
+
+// An old/ subfolder: YYYY-MM-DD, perhaps with -N after it.
+static b32 olddate(Str s)
+{
+    if (s.len < 10) {
+        return 0;
+    }
+    for (iz i = 0; i < 10; i++) {
+        b32 dash = i==4 || i==7;
+        if (dash ? s[i]!='-' : !digit(s[i])) {
+            return 0;
+        }
+    }
+    Str n = cuthead(s, 10);
+    if (!n.len) {
+        return 1;
+    }
+    Int v = parseint(cuthead(n, 1));
+    return n[0]=='-' && n.len>1 && digit(n[1]) && v.ok && v.val>1;
+}
+
+// magog's own name for a partial before it becomes <file>.download.
+static b32 owntemp(Str name)
+{
+    Cut c = {};
+    for (iz i = name.len-1; i >= 0; i--) {
+        if (name[i] == '.') {
+            c.head = takehead(name, i);
+            c.tail = cuthead(name, i+1);
+            c.ok   = 1;
+            break;
+        }
+    }
+    if (!c.ok || !c.head.len || !startswith(c.tail, "magog-") || c.tail.len==6) {
+        return 0;
+    }
+    for (iz i = 6; i < c.tail.len; i++) {
+        if (!alnum(c.tail[i])) return 0;
+    }
+    return 1;
+}
+
+static Str ownbase(Str name)  // <file> of <file>.magog-<id>
+{
+    iz i = name.len - 1;
+    for (; i>=0 && name[i]!='.'; i--) {}
+    return takehead(name, i);
+}
+
+static b32 istemp(Str s)
+{
+    return equalfold(s, "!Temp");
+}
+
+// Inside !Temp/<slug>/: a partial's names.
+static b32 partialname(Str n)
+{
+    return owntemp(n) || (endswith(n, ".download") && n.len>9) ||
+           (endswith(n, ".state") && n.len>6);
+}
+
+enum : i32 {
+    FS_MKDIR, FS_CREATE, FS_UPDATE, FS_STAGE, FS_PLACE, FS_ARCHIVE,
+    FS_LINK, FS_REMOVE, FS_RMDIR,
+};
+
+static Str fsopname(i32 op)
+{
+    static Str names[] = {
+        "mkdir", "create", "update", "stage", "place", "archive",
+        "link", "remove", "rmdir",
+    };
+    return names[op];
+}
+
+// Whether the operation's rule allows it, on paths already split into
+// safe components. to is empty for one-path operations.
+static Str fsrule(Fs *fs, Arena *a, i32 op, Slice<Str> p, Slice<Str> to, b32 hasid)
+{
+    iz n = p.len;
+    switch (op) {
+    case FS_MKDIR:
+    case FS_RMDIR:
+        if (n == 1) {
+            if (op==FS_MKDIR && !upsert(&fs->newdirs, foldcase(a, p[0]), 0)) {
+                return "not a game folder magog may create";
+            }
+            return {};
+        } else if (n==2 && (istemp(p[1]) || p[1]=="old")) {
+            return {};
+        } else if (n==3 && istemp(p[1])) {
+            return {};
+        } else if (n==3 && p[1]=="old" && olddate(p[2])) {
+            return {};
+        }
+        return "not a folder magog makes";
+    case FS_CREATE:
+        if (n==4 && istemp(p[1]) && (owntemp(p[3]) || endswith(p[3], ".state"))) {
+            return {};
+        }
+        return "not a new partial";
+    case FS_UPDATE:
+    case FS_REMOVE:
+        if (!hasid) {
+            return "not a file magog recorded";
+        } else if (n==4 && istemp(p[1]) && partialname(p[3])) {
+            return {};
+        }
+        return "not a partial";
+    case FS_STAGE:
+        if (!hasid) {
+            return "not a file magog recorded";
+        } else if (n!=4 || to.len!=4 || !istemp(p[1]) || p[0]!=to[0] ||
+                   p[1]!=to[1] || p[2]!=to[2]) {
+            return "not a rename inside !Temp";
+        } else if (owntemp(p[3]) && to[3]==concat(a, ownbase(p[3]), ".download")) {
+            return {};
+        } else if (endswith(p[3], ".download") && to[3]==cuttail(p[3], 9) &&
+                   !partialname(to[3])) {
+            return {};
+        }
+        return "not a step from partial to finished";
+    case FS_PLACE:
+        if (!hasid) {
+            return "not a file magog recorded";
+        } else if (n==4 && to.len==2 && istemp(p[1]) && p[0]==to[0] &&
+                   p[3]==to[1] && !partialname(to[1])) {
+            return {};
+        }
+        return "not a finished download going into its folder";
+    case FS_ARCHIVE:
+    case FS_LINK:
+        if (!hasid) {
+            return "not a file magog recorded";
+        } else if (n==2 && to.len==4 && p[0]==to[0] && to[1]=="old" &&
+                   olddate(to[2]) && p[1]==to[3]) {
+            return {};
+        }
+        return "not a file going into old/<date>/";
+    }
+    return "unknown operation";
+}
+
+static void fslogid(JsonOut *w, Str key, FileId id)
+{
+    if (id.ok) {
+        Buf *b = w->b;
+        putkey(w, key);
+        putsep(w);
+        putbyte(b, '"');
+        print(b, (i64)id.volume);
+        putbyte(b, ':');
+        print(b, (i64)id.index);
+        putbyte(b, '"');
+    }
+}
+
+// Append one record to actions.log and sync it. 0 if it could not be
+// written, in which case nothing may be done.
+static b32 actlog(App *app, Arena scratch, Str record)
+{
+    if (!app->actlogok) {
+        Str path = concat(&scratch, app->datadir, "/actions.log");
+        if (!indatadir(app, path) || !makedatadir(app, scratch)) {
+            return 0;
+        }
+        app->actlog   = os_logopen(app->os, scratch, path);
+        app->actlogok = app->actlog != -1;
+        if (!app->actlogok) {
+            return 0;
+        }
+    }
+    return os_logwrite(app->os, app->actlog, record) &&
+           os_logsync(app->os, app->actlog);
+}
+
+struct FsAct {
+    Str        rel;
+    Str        to;
+    Slice<Str> p;
+    Slice<Str> q;
+    i64        seq;
+    b32        ok;  // checked and logged: go ahead
+};
+
+static Str fsrecord(Arena *a, Fs *fs, i32 op, i64 seq, Str state, Str rel, Str to, FileId id, Str why)
+{
+    Buf     b(a);
+    JsonOut w = {&b};
+    putobject(&w);
+    putintkey(&w, "seq", seq);
+    putintkey(&w, "t", os_time(fs->app->os));
+    putstrkey(&w, "op", fsopname(op));
+    putstrkey(&w, "state", state);
+    putstrkey(&w, "root", fs->root);
+    putstrkey(&w, "path", rel);
+    if (to.data) {
+        putstrkey(&w, "to", to);
+    }
+    fslogid(&w, "id", id);
+    if (why.data) {
+        putstrkey(&w, "why", why);
+    }
+    putend(&w);
+    putbyte(&b, '\n');
+    return finish(&b);
+}
+
+// Run every check, then log the beginning. On a refusal, log it and
+// report it on standard error.
+static FsAct fsbegin(Fs *fs, Arena *a, i32 op, Str rel, Str to, FileId id)
+{
+    FsAct r   = {};
+    App  *app = fs->app;
+    r.rel = rel;
+    r.to  = to;
+    r.p   = fssplit(a, rel);
+    r.q   = to.data ? fssplit(a, to) : Slice<Str>{};
+    r.seq = ++app->actseq;
+
+    Str why = {};
+    if (!fs->writable) {
+        why = "read-only";
+    } else if (!r.p.len || (to.data && !r.q.len)) {
+        why = "not a safe path inside the folder";
+    } else if (fs->limited && !upsert(&fs->only, foldcase(a, r.p[0]), 0)) {
+        why = "not on the allowlist";
+    } else if (fs->limited && r.q.len && !upsert(&fs->only, foldcase(a, r.q[0]), 0)) {
+        why = "not on the allowlist";
+    }
+
+    Str full = {};
+    Str dest = {};
+    if (!why.data) {
+        full = concat(a, concat(a, fs->root, "/"), rel);
+        dest = to.data ? concat(a, concat(a, fs->root, "/"), to) : Str{};
+        b32 creates = op==FS_MKDIR || op==FS_CREATE || dest.data;
+        Str made    = dest.data ? dest : full;
+        if (creates && utf16len(made)>FS_MAXPATH) {
+            why = "path too long";
+        }
+    }
+    if (!why.data) {
+        why = fsrule(fs, a, op, r.p, r.q, id.ok);
+    }
+    if (!why.data && op==FS_RMDIR && !upsert(&fs->created, foldcase(a, rel), 0)) {
+        why = "not a folder this plan created";
+    }
+    if (!why.data) {
+        FileId now = os_fileid(app->os, *a, fs->root);
+        if (!sameid(now, fs->rootid) || now.reparse || !now.isdir) {
+            why = "the folder is no longer the one changes were allowed on";
+        } else if (os_haslink(app->os, *a, full, fs->root.len) ||
+                   (dest.data && os_haslink(app->os, *a, dest, fs->root.len))) {
+            why = "a link is in the way";
+        }
+    }
+
+    if (why.data) {
+        Str rec = fsrecord(a, fs, op, r.seq, "refused", rel, to, id, why);
+        actlog(app, *a, rec);
+        print(app->err, "magog: refused to ");
+        print(app->err, fsopname(op));
+        print(app->err, " ");
+        print(app->err, escaped(a, rel));
+        print(app->err, ": ");
+        print(app->err, why);
+        putbyte(app->err, '\n');
+        return r;
+    }
+    r.rel = full;
+    r.to  = dest;
+    Str rec = fsrecord(a, fs, op, r.seq, "begin", rel, to, id, {});
+    r.ok = actlog(app, *a, rec);
+    if (!r.ok) {
+        print(app->err, "magog: could not write actions.log, so changed nothing\n");
+    }
+    return r;
+}
+
+// Whether some folder from path up to its drive (or /) is the folder
+// with identity id.
+static b32 hasancestor(App *app, Arena scratch, Str path, FileId id)
+{
+    if (!id.ok) {
+        return 0;
+    }
+    for (iz end = path.len; end > 0; end--) {
+        if (end<path.len && path[end]!='/') {
+            continue;
+        }
+        Str    dir = takehead(path, end);
+        b32    top = dir.len==2 && dir[1]==':';
+        FileId now = os_fileid(app->os, scratch, top ? concat(&scratch, dir, "/") : dir);
+        if (sameid(now, id)) {
+            return 1;
+        }
+    }
+    FileId top = os_fileid(app->os, scratch, "/");
+    return path.len && path[0]=='/' && sameid(top, id);
+}
+
+// What magog may change in a library folder, by its config. A folder
+// holding the data folder or inside it, by identity, is always
+// read-only, as is a relative one or one with . or .. or an 8.3 name.
+static Fs *libfs(App *app, Arena *perm, LibConfig *c)
+{
+    Fs *fs = alloc<Fs>(perm);
+    fs->app      = app;
+    fs->perm     = perm;
+    fs->root     = c->root;
+    for (; fs->root.len>1 && fs->root[fs->root.len-1]=='/'; fs->root.len--) {}
+    if (fs->root.len==2 && fs->root[1]==':') {
+        fs->root.len++;  // F:/ is the drive, F: is wherever F: is now
+    }
+    fs->rootid   = c->rootid;
+    fs->writable = c->writable && c->rootid.ok;
+    fs->limited  = c->limited || c->allow.len;
+    for (iz i = 0; i < c->allow.len; i++) {
+        *upsert(&fs->only, foldcase(perm, c->allow[i]), perm) = 1;
+    }
+
+    Str  r        = fs->root;
+    b32  absolute = (r.len>=3 && letter(r[0]) && r[1]==':' && r[2]=='/') ||
+                    (r.len>=1 && r[0]=='/');
+    b32  plain    = 1;
+    for (Cut p = {{}, r, 1}; p.ok;) {
+        p = cut(p.tail, '/');
+        plain &= p.head!="." && p.head!=".." && !cut(p.head, '~').ok &&
+                 !cut(p.head, '\\').ok;
+    }
+    FileId data   = os_fileid(app->os, *perm, app->datadir);
+    FileId here   = os_fileid(app->os, *perm, r);
+    Str    why    = {};
+    if (!absolute) {
+        why = "it is not an absolute path";
+    } else if (!plain) {
+        why = "it has a ., .., 8.3 or backslashed name in it";
+    } else if (equalfold(app->datadir, r) || belowdir(app->datadir, r) ||
+               belowdir(r, app->datadir) ||
+               hasancestor(app, *perm, app->datadir, here) ||
+               hasancestor(app, *perm, r, data)) {
+        why = "it holds magog's data folder, or is inside it";
+    }
+    if (why.data && fs->writable) {
+        print(app->err, "magog: won't change ");
+        print(app->err, r);
+        print(app->err, ", since ");
+        print(app->err, why);
+        putbyte(app->err, '\n');
+    }
+    fs->writable &= !why.data;
+    return fs;
+}
+
+static b32 fsend(Fs *fs, Arena a, i32 op, FsAct *act, b32 ok)
+{
+    Str rec = fsrecord(&a, fs, op, act->seq, ok ? Str{"ok"} : Str{"fail"},
+                       {}, {}, {}, {});
+    actlog(fs->app, a, rec);
+    return ok;
+}
+
+static b32 fsmkdir(Fs *fs, Arena scratch, Str rel)
+{
+    FsAct act = fsbegin(fs, &scratch, FS_MKDIR, rel, {}, {});
+    if (!act.ok) return 0;
+    b32 ok = os_mkdir(fs->app->os, scratch, act.rel);
+    if (ok) {
+        *upsert(&fs->created, foldcase(fs->perm, rel), fs->perm) = 1;
+    }
+    return fsend(fs, scratch, FS_MKDIR, &act, ok);
+}
+
+// A new file for a partial, open for writing, or -1.
+static iz fscreate(Fs *fs, Arena scratch, Str rel)
+{
+    FsAct act = fsbegin(fs, &scratch, FS_CREATE, rel, {}, {});
+    if (!act.ok) return -1;
+    iz f = os_fopen(fs->app->os, scratch, act.rel, FOPEN_CREATE);
+    fsend(fs, scratch, FS_CREATE, &act, f != -1);
+    return f;
+}
+
+// One of magog's partials, open for writing, or -1 if it is not the
+// file want names.
+static iz fsupdate(Fs *fs, Arena scratch, Str rel, FileId want)
+{
+    FsAct act = fsbegin(fs, &scratch, FS_UPDATE, rel, {}, want);
+    if (!act.ok) return -1;
+    Os *os = fs->app->os;
+    iz  f  = os_fopen(os, scratch, act.rel, FOPEN_UPDATE);
+    if (f!=-1 && !sameid(os_ffileid(os, f), want)) {
+        os_fclose(os, f);
+        f = -1;
+    }
+    fsend(fs, scratch, FS_UPDATE, &act, f != -1);
+    return f;
+}
+
+static b32 fsrename(Fs *fs, Arena scratch, i32 op, Str from, Str to, FileId want)
+{
+    FsAct act = fsbegin(fs, &scratch, op, from, to, want);
+    if (!act.ok) return 0;
+    b32 ok = os_move(fs->app->os, scratch, act.rel, act.to, want);
+    return fsend(fs, scratch, op, &act, ok);
+}
+
+// <file>.magog-<id> to <file>.download, or <file>.download to <file>,
+// inside !Temp/<slug>/.
+static b32 fsstage(Fs *fs, Arena scratch, Str from, Str to, FileId want)
+{
+    return fsrename(fs, scratch, FS_STAGE, from, to, want);
+}
+
+// A finished file from !Temp/<slug>/ into its game folder.
+static b32 fsplace(Fs *fs, Arena scratch, Str from, Str to, FileId want)
+{
+    return fsrename(fs, scratch, FS_PLACE, from, to, want);
+}
+
+// A file of the game folder into old/<date>/.
+static b32 fsarchive(Fs *fs, Arena scratch, Str from, Str to, FileId want)
+{
+    return fsrename(fs, scratch, FS_ARCHIVE, from, to, want);
+}
+
+// A hard link in old/<date>/ to a file of the game folder, which must be
+// the file want names, as the new link must be too.
+static b32 fslink(Fs *fs, Arena scratch, Str existing, Str link, FileId want)
+{
+    FsAct act = fsbegin(fs, &scratch, FS_LINK, existing, link, want);
+    if (!act.ok) return 0;
+    Os *os = fs->app->os;
+    b32 ok = sameid(os_fileid(os, scratch, act.rel), want) &&
+             os_hardlink(os, scratch, act.rel, act.to);
+    ok = ok && sameid(os_fileid(os, scratch, act.to), want);
+    return fsend(fs, scratch, FS_LINK, &act, ok);
+}
+
+// One of magog's own partials, which must be the file want names.
+static b32 fsremove(Fs *fs, Arena scratch, Str rel, FileId want)
+{
+    FsAct act = fsbegin(fs, &scratch, FS_REMOVE, rel, {}, want);
+    if (!act.ok) return 0;
+    b32 ok = os_remove(fs->app->os, scratch, act.rel, want);
+    return fsend(fs, scratch, FS_REMOVE, &act, ok);
+}
+
+// An empty directory this plan created.
+static b32 fsrmdir(Fs *fs, Arena scratch, Str rel)
+{
+    FsAct act = fsbegin(fs, &scratch, FS_RMDIR, rel, {}, {});
+    if (!act.ok) return 0;
+    b32 ok = os_rmdir(fs->app->os, scratch, act.rel);
+    return fsend(fs, scratch, FS_RMDIR, &act, ok);
 }

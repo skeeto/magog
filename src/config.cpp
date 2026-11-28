@@ -41,6 +41,12 @@ static b32 savefile(App *app, Arena scratch, Str path, Str data)
     return os_write(app->os, scratch, path, data);
 }
 
+// The data folder itself, for the logs and locks kept in it.
+static b32 makedatadir(App *app, Arena scratch)
+{
+    return app->datadir.len && os_mkdirs(app->os, scratch, app->datadir);
+}
+
 static Str tokenpath(App *app, Arena *a)
 {
     return concat(a, app->datadir, "/token.json");
@@ -86,4 +92,167 @@ static Str filecache(App *app, Arena *a, Str url, Str ext)
     }
     print(&b, ext);
     return finish(&b);
+}
+
+
+// Whether path is strictly below dir, both absolute, in any letter case
+// and with either separator, with no "." or ".." on the way. A relative
+// path is never below an absolute folder.
+static b32 belowdir(Str path, Str dir)
+{
+    iz given = dir.len;  // "/" strips to nothing, yet holds everything
+    for (; dir.len && (dir[dir.len-1]=='/' || dir[dir.len-1]=='\\'); dir.len--) {}
+    if (!given || path.len<=dir.len+1) {
+        return 0;
+    }
+    for (iz i = 0; i < dir.len; i++) {
+        u8 a = path[i]=='\\' ? '/' : lowercase(path[i]);
+        u8 b = dir[i]=='\\'  ? '/' : lowercase(dir[i]);
+        if (a != b) return 0;
+    }
+    u8 sep = path[dir.len];
+    if (sep!='/' && sep!='\\') {
+        return 0;
+    }
+    for (Str rest = cuthead(path, dir.len+1); rest.len;) {
+        iz i = 0;
+        for (; i<rest.len && rest[i]!='/' && rest[i]!='\\'; i++) {}
+        Str c = takehead(rest, i);
+        if (c=="." || c=="..") return 0;
+        rest = cuthead(rest, i<rest.len ? i+1 : i);
+    }
+    return 1;
+}
+
+
+// config.json: the library folders and what magog may do in them
+//
+// {"libraries": [{"root": "F:/gog", "writable": false,
+//                 "volume": 1234, "index": 5678, "allow": ["slug"]}]}
+//
+// A folder is read-only unless writable is true, and even then only
+// while its volume and file index are the ones recorded when changes
+// were allowed. An allow list, even an empty one, limits changes to
+// those game folders. A config that can't be read makes every folder read-only.
+
+struct LibConfig {
+    Str        root;
+    FileId     rootid;
+    Slice<Str> allow;
+    b32        limited;   // allow was given: only those, maybe none
+    b32        writable;
+};
+
+struct Config {
+    Slice<LibConfig> libs;
+    Str              err;  // why it couldn't be read, null if it could
+};
+
+static Str configpath(App *app, Arena *a)
+{
+    return concat(a, app->datadir, "/config.json");
+}
+
+static Config parseconfig(Arena *perm, Str src)
+{
+    Config  r   = {};
+    JsonDoc doc = jsonparse(perm, src);
+    if (!doc.ok) {
+        r.err = "config.json is not valid JSON";
+        return r;
+    }
+    Json *libs = jsonget(doc.root, "libraries");
+    for (iz i = 0; i < jsonlen(libs); i++) {
+        Json     *j = jsonat(libs, i);
+        LibConfig c = {};
+        c.root      = jsonstr(jsonget(j, "root"));
+        c.writable  = jsonbool(jsonget(j, "writable"), 0);
+        i64 vol     = jsonint(jsonget(j, "volume"), -1);
+        i64 idx     = jsonint(jsonget(j, "index"), -1);
+        if (!c.root.len) {
+            r = {};
+            r.err = "config.json lists a library without a root";
+            return r;
+        }
+        if (vol>=0 && idx>=0) {
+            c.rootid.volume = (u64)vol;
+            c.rootid.index  = (u64)idx;
+            c.rootid.ok     = 1;
+        }
+        c.writable &= c.rootid.ok;
+        // Present but malformed must not mean "everything"
+        Json *allow = jsonget(j, "allow");
+        if (allow->type != JSON_MISSING) {
+            if (allow->type != JSON_ARRAY) {
+                r = {};
+                r.err = "config.json has an allow that isn't a list";
+                return r;
+            }
+            c.limited = 1;
+            for (iz k = 0; k < jsonlen(allow); k++) {
+                Json *e = jsonat(allow, k);
+                if (e->type!=JSON_STRING || !e->str.len) {
+                    r = {};
+                    r.err = "config.json has an allow entry that isn't a name";
+                    return r;
+                }
+                c.allow = push(perm, c.allow, e->str);
+            }
+        }
+        r.libs = push(perm, r.libs, c);
+    }
+    return r;
+}
+
+static Str renderconfig(Arena *a, Config c)
+{
+    Buf     b(a);
+    JsonOut w = {&b};
+    putobject(&w);
+    putkey(&w, "libraries");
+    putarray(&w);
+    for (iz i = 0; i < c.libs.len; i++) {
+        LibConfig *l = &c.libs[i];
+        putobject(&w);
+        putstrkey(&w, "root", l->root);
+        putkey(&w, "writable");
+        putbool(&w, l->writable && l->rootid.ok);
+        if (l->rootid.ok) {
+            putintkey(&w, "volume", (i64)l->rootid.volume);
+            putintkey(&w, "index", (i64)l->rootid.index);
+        }
+        if (l->limited || l->allow.len) {
+            putkey(&w, "allow");
+            putarray(&w);
+            for (iz k = 0; k < l->allow.len; k++) {
+                putstr(&w, l->allow[k]);
+            }
+            putend(&w);
+        }
+        putend(&w);
+    }
+    putend(&w);
+    putend(&w);
+    putbyte(&b, '\n');
+    return finish(&b);
+}
+
+// The saved config, empty if there is none yet.
+static Config loadconfig(App *app, Arena *perm)
+{
+    Str src = os_read(app->os, perm, configpath(app, perm), 1<<20);
+    if (!src.data) {
+        Stat st = os_stat(app->os, *perm, configpath(app, perm));
+        Config r = {};
+        if (st.exists) {
+            r.err = "config.json could not be read";
+        }
+        return r;
+    }
+    return parseconfig(perm, src);
+}
+
+static b32 saveconfig(App *app, Arena scratch, Config c)
+{
+    return savefile(app, scratch, configpath(app, &scratch), renderconfig(&scratch, c));
 }

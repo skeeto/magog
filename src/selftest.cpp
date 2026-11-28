@@ -1,0 +1,386 @@
+// magog selftest DIR: the platform's primitives against the real file
+// system, in a fresh folder inside DIR, which must be in the temporary
+// folder. Each check prints a line; everything made is removed after.
+// The one place outside safefs.cpp that calls the mutating primitives
+// directly, since they are what it tests.
+// This is free and unencumbered software released into the public domain.
+
+struct Selftest {
+    App   *app;
+    Os    *os;
+    Str    work;    // the fresh folder
+    i32    run;
+    i32    failed;
+};
+
+static void check(Selftest *s, Str name, b32 ok)
+{
+    s->run++;
+    s->failed += !ok;
+    print(s->app->out, ok ? Str("ok    ") : Str("FAIL  "));
+    print(s->app->out, name);
+    putbyte(s->app->out, '\n');
+    flush(s->app->out);
+}
+
+static Str stpath(Selftest *s, Arena *a, Str rel)
+{
+    return concat(a, concat(a, s->work, "/"), rel);
+}
+
+static Str stread(Selftest *s, Arena *a, Str rel)
+{
+    Str r = os_read(s->os, a, stpath(s, a, rel), 1<<20);
+    return r.data ? r : Str{"(missing)"};
+}
+
+// Create a file with these contents. Its identity, or none on failure.
+static FileId stcreate(Selftest *s, Arena a, Str rel, Str data)
+{
+    iz f = os_fopen(s->os, a, stpath(s, &a, rel), FOPEN_CREATE);
+    if (f == -1) {
+        return {};
+    }
+    b32    ok = os_fwrite(s->os, f, data, 0);
+    FileId id = os_ffileid(s->os, f);
+    os_fclose(s->os, f);
+    id.ok &= ok;
+    return id;
+}
+
+struct StMail {
+    Mailbox *m;
+    i32      id;
+    i32      count;
+};
+
+static void stproducer(void *arg)
+{
+    StMail *p = (StMail *)arg;
+    for (i32 i = 0; i < p->count; i++) {
+        u8 rec[8];
+        copybytes(rec, &i, 4);
+        copybytes(rec+4, &p->id, 4);
+        mailpost(p->m, 1, (u64)p->id, {rec, 8}, 1);
+    }
+}
+
+static void stfiles(Selftest *s, Arena a)
+{
+    Os    *os   = s->os;
+    FileId none = {};
+
+    check(s, "mkdir", os_mkdir(os, a, stpath(s, &a, "d")));
+    check(s, "mkdir refuses an existing folder", !os_mkdir(os, a, stpath(s, &a, "d")));
+    check(s, "mkdir refuses it in another case", !os_mkdir(os, a, stpath(s, &a, "D")));
+    check(s, "mkdir one level only", !os_mkdir(os, a, stpath(s, &a, "x/y")));
+
+    FileId ida = stcreate(s, a, "a", "alpha");
+    check(s, "create", ida.ok && stread(s, &a, "a")=="alpha");
+    check(s, "create refuses an existing file", !stcreate(s, a, "a", "x").ok);
+    check(s, "create refuses it in another case", !stcreate(s, a, "A", "x").ok);
+    check(s, "create left it alone", stread(s, &a, "a") == "alpha");
+
+    iz f = os_fopen(os, a, stpath(s, &a, "a"), FOPEN_UPDATE);
+    check(s, "update", f != -1);
+    if (f != -1) {
+        u8 buf[16] = {};
+        check(s, "update writes at an offset", os_fwrite(os, f, "!", 5));
+        check(s, "update reads at an offset", os_fread(os, f, buf, 16, 2)==4 &&
+              Str{buf, 4}==Str("pha!"));
+        iz g = os_fopen(os, a, stpath(s, &a, "a"), FOPEN_UPDATE);
+        check(s, "update denies a second writer", g == -1);
+        os_fclose(os, g);
+        check(s, "update shares with readers", os_read(os, &a, stpath(s, &a, "a"), 99).len == 6);
+        check(s, "set size", os_fsetsize(os, f, 3) && os_ffileid(os, f).size==3);
+        os_fwrite(os, f, "pha", 2);
+        os_fclose(os, f);
+    }
+    check(s, "update kept the identity", sameid(os_fileid(os, a, stpath(s, &a, "a")), ida));
+    check(s, "update result", stread(s, &a, "a") == "alpha");
+    check(s, "update refuses a folder", os_fopen(os, a, stpath(s, &a, "d"), FOPEN_UPDATE) == -1);
+
+    FileId idb = stcreate(s, a, "b", "beta");
+    Str    pa  = stpath(s, &a, "a");
+    check(s, "move refuses to replace", !os_move(os, a, pa, stpath(s, &a, "b"), none));
+    check(s, "move refuses to replace in another case", !os_move(os, a, pa, stpath(s, &a, "B"), none));
+    check(s, "move left both alone", stread(s, &a, "a")=="alpha" && stread(s, &a, "b")=="beta");
+    check(s, "move refuses another file", !os_move(os, a, pa, stpath(s, &a, "c"), idb));
+    check(s, "move", os_move(os, a, pa, stpath(s, &a, "c"), ida));
+    check(s, "move kept the identity", sameid(os_fileid(os, a, stpath(s, &a, "c")), ida));
+    check(s, "move changes only case", os_move(os, a, stpath(s, &a, "c"), stpath(s, &a, "C"), ida));
+    b32 cased = 0;
+    for (Dirent *e = os_list(os, &a, s->work); e; e = e->next) {
+        cased |= e->name == "C";
+    }
+    check(s, "move made the new case", cased);
+    check(s, "move into a folder", os_move(os, a, stpath(s, &a, "C"), stpath(s, &a, "d/a"), ida));
+    check(s, "move refuses a folder", !os_move(os, a, stpath(s, &a, "d"), stpath(s, &a, "e"), none));
+    check(s, "move back", os_move(os, a, stpath(s, &a, "d/a"), pa, ida));
+
+    check(s, "hard link", os_hardlink(os, a, pa, stpath(s, &a, "d/a")));
+    FileId l1 = os_fileid(os, a, pa);
+    FileId l2 = os_fileid(os, a, stpath(s, &a, "d/a"));
+    check(s, "hard link shares the file", sameid(l1, l2) && l1.links==2 && l2.links==2);
+    check(s, "hard link refuses to replace", !os_hardlink(os, a, stpath(s, &a, "b"), stpath(s, &a, "d/a")));
+    check(s, "remove refuses another file", !os_remove(os, a, stpath(s, &a, "d/a"), idb));
+    check(s, "remove", os_remove(os, a, stpath(s, &a, "d/a"), ida));
+    check(s, "remove left the other link", os_fileid(os, a, pa).links == 1);
+    check(s, "remove refuses a folder", !os_remove(os, a, stpath(s, &a, "d"), none));
+    check(s, "rmdir refuses a file", !os_rmdir(os, a, pa));
+
+    // Links: a junction is seen, and nothing goes through it
+    Str j = stpath(s, &a, "j");
+    check(s, "junction", os_mkjunction(os, a, j, stpath(s, &a, "d")));
+    check(s, "junction is a link", os_haslink(os, a, concat(&a, j, "/x"), s->work.len) &&
+          os_fileid(os, a, j).reparse);
+    check(s, "plain folder is no link", !os_haslink(os, a, stpath(s, &a, "d/x"), s->work.len));
+    // With the guard on, it refuses these first: only a build without it
+    // shows the primitives refusing on their own
+#if MAGOG_DEVGUARD
+    Str by = " (by the guard)";
+#else
+    Str by = " (by the primitive)";
+#endif
+    check(s, concat(&a, "rmdir refuses a junction", by), !os_rmdir(os, a, j));
+    check(s, concat(&a, "remove refuses a junction", by), !os_remove(os, a, j, none));
+    check(s, concat(&a, "move refuses a junction", by),
+          !os_move(os, a, j, stpath(s, &a, "j2"), none) && os_fileid(os, a, j).reparse);
+#if MAGOG_DEVGUARD
+    check(s, "guard refuses a path through a junction", !os_mkdir(os, a, concat(&a, j, "/x")) &&
+          !os_stat(os, a, stpath(s, &a, "d/x")).exists);
+#endif
+    check(s, "junction removed", os_rmjunction(os, a, j) && !os_stat(os, a, j).exists);
+
+    // Past MAX_PATH
+    Str deep = s->work;
+    Slice<Str> made = {};
+    while (deep.len < 300) {
+        deep = concat(&a, deep, "/0123456789012345678901234567890123456789");
+        if (!os_mkdir(os, a, deep)) break;
+        made = push(&a, made, deep);
+    }
+    Str   lf  = concat(&a, deep, "/f.bin");
+    iz    h   = deep.len>=300 ? os_fopen(os, a, lf, FOPEN_CREATE) : -1;
+    b32   ok  = h != -1;
+    FileId lid = {};
+    if (ok) {
+        ok &= os_fwrite(os, h, "long", 0);
+        lid = os_ffileid(os, h);
+        os_fclose(os, h);
+    }
+    check(s, "long path", ok && os_read(os, &a, lf, 9)=="long" &&
+          os_stat(os, a, lf).size==4 && os_list(os, &a, deep));
+    ok = os_remove(os, a, lf, lid);
+    for (iz i = made.len-1; i >= 0; i--) {
+        ok &= os_rmdir(os, a, made[i]);
+    }
+    check(s, "long path removed", ok);
+
+    // Sparse files
+    iz sp = os_fopen(os, a, stpath(s, &a, "sparse"), FOPEN_CREATE);
+    ok = sp!=-1 && os_fsparse(os, sp) && os_fsetsize(os, sp, (i64)1<<30);
+    FileId sid = sp!=-1 ? os_ffileid(os, sp) : FileId{};
+    os_fclose(os, sp);
+    b32 listed = 0;
+    for (Dirent *e = os_list(os, &a, s->work); e; e = e->next) {
+        listed |= e->name=="sparse" && e->sparse && e->size==(i64)1<<30;
+    }
+    check(s, "sparse file", ok && sid.sparse && listed);
+    check(s, "sparse file removed", os_remove(os, a, stpath(s, &a, "sparse"), sid));
+
+    // Unbuffered reads: aligned buffer, offset and length
+    {
+        Arena t   = a;
+        Str   pat = {allocbytes(&t, 8192), 8192};
+        for (iz i = 0; i < pat.len; i++) pat[i] = (u8)(i*7 + i/4096);
+        FileId uid = stcreate(s, t, "u", pat);
+        u8 *buf = allocbytes(&t, 3*4096);
+        buf += -(uz)buf & 4095;
+        iz  u   = os_fopen(os, t, stpath(s, &t, "u"), FOPEN_UNBUFFERED);
+        iz  got = u!=-1 ? os_fread(os, u, buf, 8192, 4096) : -1;
+        check(s, "unbuffered read", got==4096 && Str{buf, 4096}==cuthead(pat, 4096));
+        os_fclose(os, u);
+        os_remove(os, t, stpath(s, &t, "u"), uid);
+    }
+
+    // Logs and locks
+    iz log = os_logopen(os, a, stpath(s, &a, "log"));
+    ok = log!=-1 && os_logwrite(os, log, "one\n") && os_logwrite(os, log, "two\n") &&
+         os_logsync(os, log);
+    os_fclose(os, log);
+    log = os_logopen(os, a, stpath(s, &a, "log"));
+    ok &= log!=-1 && os_logwrite(os, log, "three\n");
+    os_fclose(os, log);
+    check(s, "log appends", ok && stread(s, &a, "log")=="one\ntwo\nthree\n");
+    os_remove(os, a, stpath(s, &a, "log"), none);
+
+    iz l = os_lockfile(os, a, stpath(s, &a, "lock"));
+    check(s, "lock", l != -1);
+    check(s, "lock is exclusive", os_lockfile(os, a, stpath(s, &a, "lock")) == -1);
+    os_fclose(os, l);
+    l = os_lockfile(os, a, stpath(s, &a, "lock"));
+    check(s, "lock again once released", l != -1);
+    os_fclose(os, l);
+    os_remove(os, a, stpath(s, &a, "lock"), none);
+
+    os_remove(os, a, pa, ida);
+    os_remove(os, a, stpath(s, &a, "b"), idb);
+    os_rmdir(os, a, stpath(s, &a, "d"));
+}
+
+// exe is this program, a file outside both folders that exists: were
+// the guard to fail, a link to it in the work folder would be harmless,
+// and Windows keeps a running program from being changed or removed.
+static void stguard(Selftest *s, Arena a, Str exe)
+{
+#if MAGOG_DEVGUARD
+    Os    *os   = s->os;
+    FileId none = {};
+    // Next to the temporary and data folders, so outside both, in
+    // folders that exist: only the guard can refuse these
+    Str outside[] = {
+        concat(&a, os_tempdir(os, &a), "/../magog-guard-test"),
+        concat(&a, s->app->datadir, "/../magog-guard-test"),
+    };
+    FileId mine = stcreate(s, a, "g", "guard");
+    Str    g    = stpath(s, &a, "g");
+    for (iz i = 0; i < countof(outside); i++) {
+        Str p = outside[i];
+        b32 refused = !os_mkdir(os, a, p) &&
+                      os_fopen(os, a, p, FOPEN_CREATE)==-1 &&
+                      os_logopen(os, a, p)==-1 &&
+                      os_lockfile(os, a, p)==-1 &&
+                      !os_write(os, a, p, "x") &&
+                      !os_mkdirs(os, a, p) &&
+                      !os_move(os, a, g, p, mine) &&
+                      !os_hardlink(os, a, g, p);
+        check(s, concat(&a, "guard refuses ", p), refused && !os_stat(os, a, p).exists);
+    }
+    check(s, "guard kept the file it refused to move", sameid(os_fileid(os, a, g), mine));
+
+    Str link = stpath(s, &a, "exe");
+    check(s, "guard refuses a link from outside",
+          !os_hardlink(os, a, exe, link) && !os_stat(os, a, link).exists);
+    check(s, "guard refuses changing a file outside",
+          os_fopen(os, a, exe, FOPEN_UPDATE)==-1 &&
+          !os_remove(os, a, exe, none) &&
+          !os_move(os, a, exe, stpath(s, &a, "moved"), none) &&
+          os_stat(os, a, exe).exists);
+    check(s, "guard refuses removing a folder outside",
+          !os_rmdir(os, a, concat(&a, os_tempdir(os, &a), "/..")));
+    os_remove(os, a, link, none);  // only if the check failed
+    os_remove(os, a, g, mine);
+#else
+    (void)exe;
+    print(s->app->out, "skip  the development guard is off in this build\n");
+#endif
+}
+
+static void stmisc(Selftest *s, Arena a, Str self)
+{
+    Os *os = s->os;
+    check(s, "disk free", os_diskfree(os, a, s->work) > 0);
+    i64 t0 = os_ticks(os);
+    os_sleep(os, 20);
+    i64 dt = os_ticks(os) - t0;
+    check(s, "ticks", dt>=15000 && dt<2000000);
+    i64 off = os_utcoffset(os, os_time(os));
+    check(s, "UTC offset", off>=-14*3600*1000 && off<=14*3600*1000 && off%(15*60*1000)==0);
+    check(s, "running finds this program", os_running(os, a, self));
+    check(s, "running finds no other", !os_running(os, a, "magog-no-such-program.exe"));
+
+    // Producers on threads, blocking for room in a small mailbox
+    Mailbox *m = newmailbox(&a, 1<<10, 0, 0);
+    StMail   p[4] = {};
+    i32      want = 4 * 2000;
+    b32      ok   = m != 0;
+    for (i32 i = 0; ok && i < countof(p); i++) {
+        p[i] = {m, i, want/(i32)countof(p)};
+        ok &= os_thread(os, stproducer, p+i);
+    }
+    i32 next[4] = {};
+    i32 got     = 0;
+    for (i32 idle = 0; ok && got<want && idle<100;) {
+        Mail mail = mailtake(m);
+        if (!mail.len && !mailwait(m, 50)) {
+            idle++;
+            continue;
+        }
+        idle = 0;
+        ok &= !mail.overflow;
+        for (Record r = mailnext(&mail); r.ok; r = mailnext(&mail)) {
+            i32 n = 0, id = 0;
+            copybytes(&n, r.data.data, 4);
+            copybytes(&id, r.data.data+4, 4);
+            ok &= id>=0 && id<4 && next[id]==n;
+            next[id] = n + 1;
+            got++;
+        }
+    }
+    check(s, "mailbox across threads", ok && got==want);
+}
+
+static i32 cmdselftest(App *app, Arena a, Slice<Str> args)
+{
+    if (args.len != 3) {
+        print(app->err, "usage: magog selftest DIR (a folder in the temporary folder)\n");
+        return 1;
+    }
+    Os *os  = app->os;
+    Str dir = args[2];
+    for (iz i = 0; i < dir.len; i++) {
+        dir[i] = dir[i]=='\\' ? '/' : dir[i];
+    }
+    for (; dir.len>1 && dir[dir.len-1]=='/'; dir.len--) {}
+    Str tmp = os_tempdir(os, &a);
+    if (!belowdir(dir, tmp) && !equalfold(dir, tmp)) {
+        print(app->err, "magog: selftest runs only in the temporary folder, ");
+        print(app->err, tmp);
+        putbyte(app->err, '\n');
+        return 1;
+    } else if (os_haslink(os, a, dir, tmp.len)) {
+        print(app->err, "magog: a link is on the way to ");
+        print(app->err, dir);
+        putbyte(app->err, '\n');
+        return 1;
+    }
+
+    Selftest s = {};
+    s.app  = app;
+    s.os   = os;
+    Buf w(&a);
+    print(&w, dir);
+    print(&w, "/magog-selftest-");
+    printhex(&w, (u64)os_time(os), 12);
+    s.work = finish(&w);
+    if (!os_mkdir(os, a, s.work)) {
+        print(app->err, "magog: could not make ");
+        print(app->err, s.work);
+        putbyte(app->err, '\n');
+        return 1;
+    }
+
+    Str exe  = endswithfold(args[0], ".exe") ? args[0] : concat(&a, args[0], ".exe");
+    Str self = args[0];
+    for (iz i = self.len; i > 0; i--) {
+        if (self[i-1]=='/' || self[i-1]=='\\') {
+            self = cuthead(self, i);
+            break;
+        }
+    }
+    if (!endswithfold(self, ".exe")) {
+        self = concat(&a, self, ".exe");
+    }
+
+    stfiles(&s, a);
+    stguard(&s, a, exe);
+    stmisc(&s, a, self);
+    check(&s, "nothing left behind", !os_list(os, &a, s.work) && os_rmdir(os, a, s.work));
+
+    print(app->out, (i64)s.run);
+    print(app->out, " checks, ");
+    print(app->out, (i64)s.failed);
+    print(app->out, " failed\n");
+    return s.failed ? 1 : 0;
+}

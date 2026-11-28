@@ -46,6 +46,23 @@ watches the clipboard for the address of the page GOG lands on, taking
 - About 1.8 requests per file. 3,217 files resolve in about 3 minutes
   with 8 workers.
 
+### Ranged requests (checked 2026-11-28, `magog probe`)
+
+Probed on one extra (`deus_ex_avatar.zip`, 23,728 bytes) served by
+`gog-cdn-fastly.gog.com`:
+
+- `Range: bytes=0-99` gives 206 with exactly `Content-Range: bytes
+  0-99/23728` and `Content-Length: 100`, plus `Accept-Ranges: bytes`.
+- Validators: a strong `ETag` and a `Last-Modified`. The ETag, 32 hex
+  digits, is the file's MD5: it matched a local copy. So an extra
+  without a checksum XML still has an MD5 to check against.
+- **`If-Range` is ignored.** A stale ETag in `If-Range` still gets 206
+  with the range, where HTTP says it should get 200 and the whole file.
+  A resumed download can't rely on it to notice a reissue. magog must
+  compare each response's ETag (or Last-Modified) and the total in
+  `Content-Range` with what it saved, and restart when either changed.
+- A range past the end gives 416.
+
 ## Galaxy's download folder
 
 - Folder per game, named after the slug. Some older folders use other
