@@ -224,6 +224,7 @@ static i32 cmdscan(App *app, Arena scratch, Opts *o)
     iz  counts[5] = {};
     i64 needbytes = 0;
     iz  nold      = 0;
+    iz  nlisted   = 0;
     i64 oldbytes  = 0;
     iz  nofolder  = 0;
     iz  current   = 0;
@@ -295,6 +296,16 @@ static i32 cmdscan(App *app, Arena scratch, Opts *o)
             putbyte(&report, '\n');
         }
 
+        for (iz k = 0; k < gs->elsewhere.len; k++) {
+            OldFile *e = &gs->elsewhere[k];
+            nlisted++;
+            print(&report, "    listed   ");
+            print(&report, e->name);
+            print(&report, "  (by ");
+            print(&report, lib.games[e->lister].title);
+            print(&report, e->samesize ? Str(")\n") : Str(", another build)\n"));
+        }
+
         current += gs->complete;
         if (report.len) {
             print(app->out, g->title);
@@ -337,6 +348,16 @@ static i32 cmdscan(App *app, Arena scratch, Opts *o)
     print(app->out, "), ");
     print(app->out, (i64)s.strays.len);
     print(app->out, " stray folders\n");
+    if (nlisted) {
+        print(app->out, (i64)nlisted);
+        print(app->out, " installer files listed by other games\n");
+    }
+    if (lib.unnamed) {
+        // An unnamed file of another game might be any local file, so
+        // no verdict of "old" is final until every file has a name
+        print(app->out, (i64)lib.unnamed);
+        print(app->out, " files in the library have no name yet, so \"old\" is provisional\n");
+    }
     return 0;
 }
 

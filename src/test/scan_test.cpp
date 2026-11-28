@@ -43,6 +43,14 @@ static Str renderscan(Arena *a, Scan *s, i32 game)
         print(&b, gs->old[k].name);
         putbyte(&b, '\n');
     }
+    for (iz k = 0; k < gs->elsewhere.len; k++) {
+        OldFile *e = &gs->elsewhere[k];
+        print(&b, "listed ");
+        print(&b, e->name);
+        print(&b, " by ");
+        print(&b, (i64)e->lister);
+        print(&b, e->samesize ? Str(" same\n") : Str(" other\n"));
+    }
     return finish(&b);
 }
 
@@ -109,6 +117,8 @@ static void test_scan(Test *t)
     vput(os, "/lib/alpha/readme.txt", nbytes(&a, 9));
     vput(os, "/lib/alpha/ALPHA_MANUAL.PDF", nbytes(&a, 50));
     vput(os, "/lib/alpha/OLDER.EXE", nbytes(&a, 5));
+    vput(os, "/lib/alpha/Setup_Gamma.exe", nbytes(&a, 10));
+    vput(os, "/lib/alpha/setup_gamma-1.bin", nbytes(&a, 31));
     vput(os, "/lib/Delta/SETUP_DELTA.EXE", nbytes(&a, 5));
     vmkdir(os, "/lib/alpha/!Temp");
     vput(os, "/lib/stray/whatever.exe", nbytes(&a, 1));
@@ -143,6 +153,8 @@ static void test_scan(Test *t)
         "alpha_manual.pdf ok\n"
         "old OLDER.EXE\n"
         "old setup_alpha_1.0.exe\n"
+        "listed setup_gamma-1.bin by 2 other\n"
+        "listed Setup_Gamma.exe by 2 same\n"
     );
     expect(t, "scan beta", renderscan(&a, &s, 1),
         "nofolder named\n"

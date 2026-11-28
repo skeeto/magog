@@ -89,6 +89,7 @@ struct Library {
     Map<i32>        *byslug;   // game slug to games index
     Map<Slice<i32>> *byname;   // case-folded file name to files indexes
     iz               missing;  // games whose details could not be loaded
+    iz               unnamed;  // files not resolved to a name
     b32              ok;       // the whole listing was loaded
 };
 
@@ -554,6 +555,7 @@ static void loaddetails(App *app, Arena *perm, Arena scratch, Library *lib, i64 
         LibFile *f   = &lib->files[i];
         Arena    tmp = scratch;
         setresolved(perm, f, loadresolved(app, &tmp, f->url, f->version, f->size));
+        lib->unnamed += !f->resolved;
     }
 
     groupsets(perm, scratch, lib);

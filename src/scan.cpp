@@ -148,6 +148,8 @@ struct FileState {
 };
 
 struct OldFile {
+    i32 lister;    // a game listing this name, or -1 if none does
+    b32 samesize;  // with lister: one of its files has this size
     Str name;
     i64 size;
     i64 mtime;
@@ -160,6 +162,8 @@ struct GameScan {
     b32            allnamed;  // every file's name is known
     Slice<OldFile> old;       // installer-looking files GOG doesn't list,
                               //   in folder listing order
+    Slice<OldFile> elsewhere; // installer-looking files another game
+                              //   lists, so never old
 };
 
 struct Scan {
@@ -280,10 +284,25 @@ static Scan scanfolder(Os *os, Arena *perm, Arena scratch, Library *lib, Filter 
                 continue;
             }
             OldFile o = {};
-            o.name  = f->name;
-            o.size  = f->size;
-            o.mtime = f->mtime;
-            gs->old = push(perm, gs->old, o);
+            o.lister = -1;
+            o.name   = f->name;
+            o.size   = f->size;
+            o.mtime  = f->mtime;
+            // Any product of any game listing the name makes it current
+            // somewhere, perhaps at another size: never old
+            Slice<i32> hits = lookupname(lib, tmp, f->name);
+            for (iz h = 0; h < hits.len; h++) {
+                LibFile *lf = &lib->files[hits[h]];
+                if (o.lister<0 || (!o.samesize && lf->bytes==f->size)) {
+                    o.lister   = lf->game;
+                    o.samesize = lf->bytes == f->size;
+                }
+            }
+            if (o.lister < 0) {
+                gs->old = push(perm, gs->old, o);
+            } else {
+                gs->elsewhere = push(perm, gs->elsewhere, o);
+            }
         }
     }
 
