@@ -2,12 +2,39 @@
 // place it writes so far
 // This is free and unencumbered software released into the public domain.
 
+// Whether path names something strictly inside the data directory:
+// below it, with no empty, ".", or ".." components and no backslash or
+// colon that could lead elsewhere.
+static b32 indatadir(App *app, Str path)
+{
+    Str dir = app->datadir;
+    if (!dir.len || path.len<=dir.len+1 || !startswith(path, dir) || path[dir.len]!='/') {
+        return 0;
+    }
+    for (Str rest = cuthead(path, dir.len+1); rest.len;) {
+        Cut c = cut(rest, '/');
+        if (!c.head.len || c.head=="." || c.head==".." ||
+                cut(c.head, '\\').ok || cut(c.head, ':').ok) {
+            return 0;
+        }
+        if (c.ok && !c.tail.len) {
+            return 0;  // trailing slash
+        }
+        rest = c.tail;
+    }
+    return 1;
+}
+
 // Write a file under the data directory, which is the only place magog
-// ever writes in this version.
+// ever writes in this version. Refuses, at run time, any other path.
 static b32 savefile(App *app, Arena scratch, Str path, Str data)
 {
-    assert(startswith(path, app->datadir) && path.len>app->datadir.len &&
-           path[app->datadir.len]=='/');
+    if (!indatadir(app, path)) {
+        print(app->err, "magog: refusing to write outside the data folder: ");
+        print(app->err, path);
+        putbyte(app->err, '\n');
+        return 0;
+    }
     Str dir = path;
     for (; dir.len && dir[dir.len-1]!='/'; dir.len--) {}
     os_mkdirs(app->os, scratch, cuttail(dir, 1));
