@@ -62,8 +62,15 @@ static void test_scan(Test *t)
     fixlisting(app,
         R"({"id":1,"slug":"alpha","title":"Alpha"},)"
         R"({"id":2,"slug":"beta","title":"Beta"},)"
-        R"({"id":3,"slug":"gamma","title":"Gamma"})"
+        R"({"id":3,"slug":"gamma","title":"Gamma"},)"
+        R"({"id":4,"slug":"delta","title":"Delta"})"
     );
+    fixdetails(app, 4,
+        R"({"downloads":[["English",{"windows":[)"
+        R"({"manualUrl":"/downloads/delta/en1installer0","name":"Delta","version":"1","size":"1 MB"}]}]],)"
+        R"("extras":[],"dlcs":[]})"
+    );
+    fixfile(app, tmp, "/downloads/delta/en1installer0", "1", "1 MB", "setup_delta.exe", -1);
     fixdetails(app, 1,
         R"({"downloads":[["English",{"windows":[)"
         R"({"manualUrl":"/downloads/alpha/en1installer0","name":"Alpha","version":"1","size":"1 MB"},)"
@@ -100,6 +107,9 @@ static void test_scan(Test *t)
     vput(os, "/lib/alpha/setup_alpha-1.bin", nbytes(&a, 150));
     vput(os, "/lib/alpha/setup_alpha_1.0.exe", nbytes(&a, 99));
     vput(os, "/lib/alpha/readme.txt", nbytes(&a, 9));
+    vput(os, "/lib/alpha/ALPHA_MANUAL.PDF", nbytes(&a, 50));
+    vput(os, "/lib/alpha/OLDER.EXE", nbytes(&a, 5));
+    vput(os, "/lib/Delta/SETUP_DELTA.EXE", nbytes(&a, 5));
     vmkdir(os, "/lib/alpha/!Temp");
     vput(os, "/lib/stray/whatever.exe", nbytes(&a, 1));
 
@@ -130,7 +140,8 @@ static void test_scan(Test *t)
         "/downloads/alpha/en1installer2 unknown\n"
         "alpha.sh missing unwanted\n"
         "setup_alpha_de.exe missing unwanted\n"
-        "alpha_manual.pdf missing\n"
+        "alpha_manual.pdf ok\n"
+        "old OLDER.EXE\n"
         "old setup_alpha_1.0.exe\n"
     );
     expect(t, "scan beta", renderscan(&a, &s, 1),
@@ -142,6 +153,10 @@ static void test_scan(Test *t)
         "setup_gamma.exe ok\n"
         "setup_gamma-1.bin partial 1/3\n"
         "setup_gamma-2.bin partial staged\n"
+    );
+    expect(t, "scan delta", renderscan(&a, &s, 3),
+        "folder named\n"
+        "setup_delta.exe unknown\n"
     );
     Buf strays(&a);
     for (iz i = 0; i < s.strays.len; i++) {

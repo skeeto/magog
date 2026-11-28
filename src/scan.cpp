@@ -111,9 +111,22 @@ static Partial parsestate(Arena scratch, Str state, i64 size)
 // Installer-looking file names, for spotting older versions.
 static b32 installerlike(Str name)
 {
-    return endswith(name, ".exe") || endswith(name, ".bin") ||
-           endswith(name, ".sh")  || endswith(name, ".pkg") ||
-           endswith(name, ".dmg");
+    return endswithfold(name, ".exe") || endswithfold(name, ".bin") ||
+           endswithfold(name, ".sh")  || endswithfold(name, ".pkg") ||
+           endswithfold(name, ".dmg");
+}
+
+// Directory entries by case-folded name, since Windows and macOS file
+// systems ignore case: a recased file is the same file.
+static void addentry(Map<Dirent *> **m, Arena *a, Dirent *e)
+{
+    *upsert(m, foldcase(a, e->name), a) = e;
+}
+
+static Dirent *findentry(Map<Dirent *> **m, Arena scratch, Str name)
+{
+    Dirent **e = upsert(m, foldcase(&scratch, name), 0);
+    return e ? *e : 0;
 }
 
 // What became of one expected file in the folder.
@@ -122,7 +135,7 @@ enum : i32 {
     FILE_MISSING,
     FILE_SIZE,      // present with another size
     FILE_PARTIAL,   // a Galaxy partial download exists
-    FILE_UNKNOWN,   // could not be resolved, so can't tell
+    FILE_UNKNOWN,   // unresolved or of unknown size, so can't tell
 };
 
 struct FileState {
@@ -183,15 +196,16 @@ static Scan scanfolder(Os *os, Arena *perm, Arena scratch, Library *lib, Filter 
     r.listed = list != 0;
     Map<Dirent *> *folders = 0;
     for (Dirent *e = list; e; e = e->next) {
-        if (e->isdir) *upsert(&folders, e->name, perm) = e;
+        if (e->isdir) addentry(&folders, perm, e);
     }
 
     for (iz gi = 0; gi < lib->games.len; gi++) {
         Game     *g   = &lib->games[gi];
         GameScan *gs  = r.games + gi;
         Arena     tmp = scratch;
-        Str       dir = join(&tmp, root, g->slug);
-        gs->folder = upsert(&folders, g->slug, 0) != 0;
+        Dirent   *fe  = findentry(&folders, tmp, g->slug);
+        Str       dir = join(&tmp, root, fe ? fe->name : g->slug);
+        gs->folder = fe != 0;
 
         Dirent        *entries = 0;
         Map<Dirent *> *local   = 0;
@@ -200,10 +214,10 @@ static Scan scanfolder(Os *os, Arena *perm, Arena scratch, Library *lib, Filter 
         if (gs->folder) {
             entries = os_list(os, perm, dir);
             for (Dirent *f = entries; f; f = f->next) {
-                if (!f->isdir) *upsert(&local, f->name, &tmp) = f;
+                if (!f->isdir) addentry(&local, &tmp, f);
             }
             for (Dirent *f = os_list(os, &tmp, tempdir); f; f = f->next) {
-                if (!f->isdir) *upsert(&parts, f->name, &tmp) = f;
+                if (!f->isdir) addentry(&parts, &tmp, f);
             }
         }
 
@@ -212,7 +226,7 @@ static Scan scanfolder(Os *os, Arena *perm, Arena scratch, Library *lib, Filter 
         for (i32 k = 0; k < g->nfile; k++) {
             LibFile *d = &lib->files[g->file+k];
             if (d->resolved) {
-                *upsert(&known, d->filename, &tmp) = 1;
+                *upsert(&known, foldcase(&tmp, d->filename), &tmp) = 1;
             } else {
                 gs->allnamed = 0;
             }
@@ -226,15 +240,19 @@ static Scan scanfolder(Os *os, Arena *perm, Arena scratch, Library *lib, Filter 
             gs->nwanted += fs->wanted;
             fs->status  = FILE_UNKNOWN;
             if (d->resolved) {
-                Dirent **f = upsert(&local, d->filename, 0);
-                Dirent **p = upsert(&parts, d->filename, 0);
-                Str      dl = concat(&tmp, d->filename, ".download");
-                Dirent **q = upsert(&parts, dl, 0);
+                Dirent *f  = findentry(&local, tmp, d->filename);
+                Dirent *p  = findentry(&parts, tmp, d->filename);
+                Str     dl = concat(&tmp, d->filename, ".download");
+                Dirent *q  = findentry(&parts, tmp, dl);
+                Str     sn = concat(&tmp, d->filename, ".state");
+                Dirent *qs = findentry(&parts, tmp, sn);
                 if (f) {
-                    fs->size  = (*f)->size;
-                    fs->mtime = (*f)->mtime;
+                    fs->size  = f->size;
+                    fs->mtime = f->mtime;
                 }
-                if (f && (d->bytes<0 || (*f)->size==d->bytes)) {
+                if (f && d->bytes<0) {
+                    fs->status = FILE_UNKNOWN;
+                } else if (f && f->size==d->bytes) {
                     fs->status = FILE_OK;
                 } else if (f) {
                     fs->status = FILE_SIZE;
@@ -242,8 +260,9 @@ static Scan scanfolder(Os *os, Arena *perm, Arena scratch, Library *lib, Filter 
                     fs->status   = FILE_PARTIAL;
                     fs->download = q != 0;
                     if (q) {
-                        Str sp = join(&tmp, tempdir, concat(&tmp, d->filename, ".state"));
-                        fs->partial = parsestate(tmp, os_read(os, &tmp, sp, 1<<20), (*q)->size);
+                        Str sp    = qs ? join(&tmp, tempdir, qs->name) : Str{};
+                        Str state = qs ? os_read(os, &tmp, sp, 1<<20) : Str{};
+                        fs->partial = parsestate(tmp, state, q->size);
                     }
                 } else {
                     fs->status = FILE_MISSING;
@@ -256,7 +275,8 @@ static Scan scanfolder(Os *os, Arena *perm, Arena scratch, Library *lib, Filter 
 
         // Local installer-looking files GOG no longer lists
         for (Dirent *f = entries; f; f = f->next) {
-            if (f->isdir || upsert(&known, f->name, 0) || !installerlike(f->name)) {
+            if (f->isdir || upsert(&known, foldcase(&tmp, f->name), 0) ||
+                    !installerlike(f->name)) {
                 continue;
             }
             OldFile o = {};
@@ -268,7 +288,7 @@ static Scan scanfolder(Os *os, Arena *perm, Arena scratch, Library *lib, Filter 
     }
 
     for (Dirent *e = list; e; e = e->next) {
-        if (e->isdir && !upsert(&lib->byslug, e->name, 0)) {
+        if (e->isdir && !upsert(&lib->byslug, foldcase(&scratch, e->name), 0)) {
             r.strays = push(perm, r.strays, e->name);
         }
     }
