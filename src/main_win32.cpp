@@ -211,19 +211,24 @@ static b32 hasnul(Str s)
     return cut(s, 0).ok;
 }
 
-// Absolute, extended-length, null-terminated form of a path. Falls back
-// to the plain conversion if the system rejects the path.
+// Absolute, extended-length, null-terminated form of a path, or null if
+// it is empty, holds a NUL, or the system can't make it absolute. Never
+// the path as given: a relative path would resolve against whatever the
+// current directory happens to be.
 static Str16 widepath(Arena *a, Str path)
 {
+    if (!path.len || hasnul(path)) {
+        return {};
+    }
     Str16 rel = towide(a, path);
     i32   cap = GetFullPathNameW(rel.data, 0, 0, 0);  // with terminator
     if (cap <= 0) {
-        return rel;
+        return {};
     }
     c16 *buf = alloc<c16>(a, (iz)cap+6);  // room for \\?\UNC before it
     i32  len = GetFullPathNameW(rel.data, cap, buf+6, 0);
     if (!len || len>=cap) {
-        return rel;
+        return {};
     }
     return extendpath(buf, len);
 }
@@ -248,11 +253,11 @@ static void os_sleep(Os *, i32 ms)
 
 static Str os_readat(Os *, Arena *a, Str path, i64 off, iz len)
 {
-    if (hasnul(path)) {
-        return {};
-    }
     Arena tmp = *a;
     c16  *p   = widepath(&tmp, path).data;
+    if (!p) {
+        return {};
+    }
     uz    h   = CreateFileW(
         p, GENERIC_READ, FILE_SHARE_ALL, 0, OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL, 0
@@ -311,6 +316,9 @@ static b32 os_write(Os *os, Arena scratch, Str path, Str data)
     print(&b, ".tmp");
     c16 *tmp = widepath(&scratch, finish(&b)).data;
     c16 *dst = widepath(&scratch, path).data;
+    if (!tmp || !dst) {
+        return 0;
+    }
 
     uz h = CreateFileW(
         tmp, GENERIC_WRITE, 0, 0, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, 0
@@ -335,6 +343,9 @@ static b32 os_mkdirs(Os *, Arena scratch, Str path)
     }
     Str16 p    = widepath(&scratch, path);
     c16  *s    = p.data;
+    if (!s) {
+        return 0;
+    }
     iz    root = rootlen(p);
 
     // Walk up to the nearest existing ancestor, usually the path itself...
@@ -376,6 +387,9 @@ static Dirent *os_list(Os *, Arena *a, Str path)
 
     Arena tmp = *a;
     Str16 dir = widepath(&tmp, path);
+    if (!dir.data) {
+        return 0;
+    }
     c16  *pat = alloc<c16>(&tmp, dir.len+3);
     iz    len = dir.len;
     copybytes(pat, dir.data, len*(iz)sizeof(c16));
@@ -421,7 +435,7 @@ static Stat os_stat(Os *, Arena scratch, Str path)
     }
     FileAttributes fa = {};
     c16 *p = widepath(&scratch, path).data;
-    if (!GetFileAttributesExW(p, GetFileExInfoStandard, &fa)) {
+    if (!p || !GetFileAttributesExW(p, GetFileExInfoStandard, &fa)) {
         return r;
     }
     r.exists = 1;
