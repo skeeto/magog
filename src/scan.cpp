@@ -203,7 +203,7 @@ static Scan scanfolder(Os *os, Arena *perm, Arena scratch, Library *lib, Filter 
         Game     *g   = &lib->games[gi];
         GameScan *gs  = r.games + gi;
         Arena     tmp = scratch;
-        Dirent   *fe  = findentry(&folders, tmp, g->slug);
+        Dirent   *fe  = safename(g->slug) ? findentry(&folders, tmp, g->slug) : 0;
         Str       dir = join(&tmp, root, fe ? fe->name : g->slug);
         gs->folder = fe != 0;
 

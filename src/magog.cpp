@@ -202,6 +202,7 @@ struct App {
 };
 
 
+#include "safefs.cpp"
 #include "config.cpp"
 #include "gog.cpp"
 #include "library.cpp"

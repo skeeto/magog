@@ -425,7 +425,7 @@ static Resolved loadresolved(App *app, Arena *perm, Str url, Str version, Str si
     r.bytes    = jsonint(jsonget(j, "bytes"), -1);
     r.md5      = jsonstr(jsonget(j, "md5"));
     r.chunks   = (i32)jsonint(jsonget(j, "chunks"), 0);
-    r.ok       = r.filename.len > 0;
+    r.ok       = safename(r.filename);
     return r;
 }
 
@@ -475,6 +475,10 @@ static void resolve(App *app, Arena *perm, Arena scratch, ResolveJob *job, b32 f
     Str cdn = r.location;
     d->filename = urldecode(perm, urlbasename(cdn), 0);
     d->bytes    = -1;
+    if (!safename(d->filename)) {
+        d->err = "the CDN gave an unusable file name";
+        return;
+    }
 
     if (!job->extra) {
         HttpReq req  = {};
@@ -487,7 +491,10 @@ static void resolve(App *app, Arena *perm, Arena scratch, ResolveJob *job, b32 f
             Str name = xmlattr(&scratch, x.body, "name");
             Int size = parseint(xmlattr(&scratch, x.body, "total_size"));
             Int n    = parseint(xmlattr(&scratch, x.body, "chunks"));
-            if (name.len) d->filename = clone(perm, name);
+            if (name.len && name!=d->filename) {
+                d->err = "the checksum XML names another file";
+                return;
+            }
             if (size.ok)  d->bytes    = size.val;
             if (n.ok)     d->chunks   = (i32)n.val;
             d->md5 = clone(perm, xmlattr(&scratch, x.body, "md5"));
