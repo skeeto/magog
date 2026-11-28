@@ -197,6 +197,9 @@ W32(i32,    GetLastError());
 W32(i32,    GetLongPathNameW(c16 *, c16 *, i32));
 W32(uz,     GetProcessHeap());
 W32(uz,     GetStdHandle(i32));
+W32(b32,    AttachConsole(i32));
+W32(i32,    GetFileType(uz));
+W32(b32,    SetStdHandle(i32, uz));
 W32(void,   GetSystemTimeAsFileTime(Filetime *));
 W32(i32,    GetTempPathW(i32, c16 *));
 W32(void *, GlobalLock(uz));
@@ -240,7 +243,7 @@ W32(b32,    WinHttpSetTimeouts(uz, i32, i32, i32, i32));
 
 // GCC emits calls to these even without a CRT. Defining them keeps
 // msvcrt.dll out of the imports.
-#if defined(__x86_64__) || defined(__i386__)
+#if !MAGOG_GUI && (defined(__x86_64__) || defined(__i386__))
 extern "C" __attribute((used)) void *memcpy(void *dst, void const *src, uz len)
 {
     void *r = dst;
@@ -288,6 +291,7 @@ struct Os {
     u64   rng;       // atomic counter for temporary file names
     i64   qpf;       // performance counter ticks per second
     Str16 allow[2];  // the development guard's folders: temporary, data
+    void *gui;       // the window (gui_win32.cpp), or null
 };
 
 static i32 chunk(iz len)
@@ -1673,8 +1677,38 @@ static b32 os_wait(Event *e, i32 ms)
     return WaitForSingleObject((uz)e->h[0], ms<0 ? -1 : ms) == WAIT_OBJECT_0;
 }
 
+#if MAGOG_GUI
+#include "gui_win32.cpp"
+
+// A GUI program run as a command at a console prompt has no standard
+// output or error, so its messages would go nowhere: use its parent's
+// console for those it lacks. The prompt has not waited for it, so they
+// come after it. Redirected ones stay.
+static void guiconsole(Os *os)
+{
+    b32 attached = 0;
+    for (i32 fd = 1; fd < 3; fd++) {
+        uz h = os->std[fd];
+        if (h && h!=(uz)-1 && GetFileType(h)) {
+            continue;
+        } else if (!attached && !(attached = AttachConsole(-1))) {
+            return;  // none: started from a desktop, say
+        }
+        h = CreateFileW((c16 *)u"CONOUT$", GENERIC_READ|GENERIC_WRITE, FILE_SHARE_ALL,
+                        0, OPEN_EXISTING, 0, 0);
+        if (h != (uz)-1) {
+            os->std[fd] = h;
+            SetStdHandle(-10 - fd, h);
+        }
+    }
+}
+
+// GUI builds start in the CRT, whose wWinMain (gui_win32.cpp) calls this.
+extern "C" void magog_main()
+#else
 extern "C" __attribute((force_align_arg_pointer))
 void mainCRTStartup()
+#endif
 {
     Os os = {};
     for (i32 fd = 0; fd < 3; fd++) {
@@ -1713,5 +1747,10 @@ void mainCRTStartup()
     iz   len = 0;
     for (; cmd[len]; len++) {}
     Slice<Str> args = splitcmdline(&a, fromwide(&a, cmd, len));
+    #if MAGOG_GUI
+    if (!guiwanted(args)) {
+        guiconsole(&os);
+    }
+    #endif
     ExitProcess(app_main(&os, a, args));
 }

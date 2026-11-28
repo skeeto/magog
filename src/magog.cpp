@@ -12,6 +12,10 @@
 // it writes goes under its own data directory.
 //
 // This is free and unencumbered software released into the public domain.
+#ifndef MAGOG_VERSION
+#  define MAGOG_VERSION "0.1.0"  // CMake sets it from the project's
+#endif
+
 #include "base.cpp"
 #include "json.cpp"
 #include "md5.cpp"
@@ -380,8 +384,60 @@ struct App {
 #include "gog.cpp"
 #include "library.cpp"
 #include "scan.cpp"
+#include "image.cpp"
 #include "engine.cpp"
 #include "jobs.cpp"
 #include "sync.cpp"
 #include "selftest.cpp"
+#if MAGOG_DEBUG
+#include "fixture.cpp"
+#endif
+#include "langs.cpp"
+#include "theme.cpp"
+#include "view.cpp"
+#include "sched.cpp"
+#include "place.cpp"
+
+#if MAGOG_GUI
+#include "imgui.h"
+#include "imgui_internal.h"
+
+// The GUI's platform API (gui_win32.cpp's core half). The window calls
+// back into gui.cpp's gui_* hooks on the UI thread, except os_wake,
+// callable from any thread, and the folder picker's answer (gui_picked),
+// on the picker's own thread.
+struct Gui;
+static i32        os_guidisplays(Os *, WinBox *, i32 max);
+static WinGeom    os_guiwhere(Os *);
+static void       os_guiplace(Os *, WinGeom);
+// Wake the loop from any thread: coalesced, and delivered as gui_wake.
+static void       os_wake(Os *);
+// Whether another window of this class answered, now raised.
+static b32        os_guiother(Os *, Arena, Str cls);
+static b32        os_guiopen(Os *, Gui *, Str title, Str cls);
+// Wait up to us microseconds (-1 forever) for messages, dispatching
+// them. 0 when the window is gone.
+static b32        os_guiwait(Os *, i64 us);
+static void       os_guinewframe(Os *);
+static void       os_guipresent(Os *, b32 present, u32 clear);
+static i64        os_guirefresh(Os *);  // µs per display refresh
+static void       os_guikeyrepeat(Os *, f32 *delay, f32 *interval);
+static void       os_guiraise(Os *);
+static void       os_guiflash(Os *);
+static b32        os_guifocused(Os *);
+static b32        os_guitheme(Os *, b32 dark);
+static void       os_guiclose(Os *);
+static void       os_guiclipwatch(Os *, b32 on);
+static void       os_guititle(Os *, Str);
+static b32        os_guireveal(Os *, Arena, Str dir);
+// Open the folder picker; its answer, or an empty path if cancelled,
+// comes to gui_picked on another thread.
+static b32        os_guipickdir(Os *, Gui *, Arena, Str title, Str at);
+
+#include "fonts.cpp"
+#include "icons.cpp"
+#include "gui.cpp"
+#include "ui.cpp"
+#endif
+
 #include "cli.cpp"

@@ -8,6 +8,8 @@
 #   on the same line.
 # - os_write and the recursive os_mkdirs are for the data folder only:
 #   config.cpp's savefile and makedatadir.
+# - fixture.cpp (Debug builds) makes its test library in the temporary
+#   folder with os_mkdirs and FOPEN_CREATE.
 # - Junctions are made and removed only by the selftest.
 # - No token pasting onto os_, which would hide a name from all this.
 # The platform layers implement them, the tests' fake does too, and the
@@ -28,12 +30,12 @@ set(rules
   "os_remove|safefs.cpp"
   "os_rmdir|safefs.cpp"
   "os_trash|safefs.cpp"
-  "FOPEN_CREATE|safefs.cpp"
+  "FOPEN_CREATE|safefs.cpp,fixture.cpp"
   "FOPEN_UPDATE|safefs.cpp"
   "os_logopen|safefs.cpp,config.cpp"
   "os_lockfile|safefs.cpp,config.cpp"
   "os_write|config.cpp"
-  "os_mkdirs|config.cpp"
+  "os_mkdirs|config.cpp,fixture.cpp"
   "os_mkjunction|"
   "os_rmjunction|"
 )
@@ -64,7 +66,7 @@ foreach(rel IN LISTS files)
     endif()
     # Any mode but a literal read-only one is a change
     if(line MATCHES "(^|[^A-Za-z0-9_])os_fopen([^A-Za-z0-9_]|$)" AND
-       NOT name STREQUAL "safefs.cpp" AND
+       NOT name STREQUAL "safefs.cpp" AND NOT name STREQUAL "fixture.cpp" AND
        NOT line MATCHES "os_fopen[ \t]*\([^;]*,[ \t]*FOPEN_(READ|UNBUFFERED)[ \t]*\)")
       message(SEND_ERROR "${rel}:${n}: os_fopen without a literal read-only mode: ${line}")
       set(bad 1)

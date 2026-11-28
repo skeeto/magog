@@ -481,6 +481,7 @@ static void settlestopped(Engine *e, JobSpec *j)
     d.task        = j->task;
     d.out.err     = "stopped";
     d.out.stopped = 1;
+    d.out.n[0]    = j->n[0];  // an icon's game
     d.out.n[3]    = j->n[3];  // the tag, as runjob echoes it
     deliver(e, &d);
 }

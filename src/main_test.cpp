@@ -319,7 +319,8 @@ static Str os_readat(Os *os, Arena *a, Str path, i64 off, iz len)
     if (!f || !f->node || off<0 || off>f->node->len) {
         return {};
     }
-    Str r = takehead(cuthead(vdata(f->node), (iz)off), len);
+    Str r = cuthead(vdata(f->node), (iz)off);
+    r = takehead(r, len<r.len ? len : r.len);  // up to len bytes
     r = clone(a, r);
     if (!r.data) r.data = (u8 *)a->beg;
     return r;
@@ -986,6 +987,11 @@ static Str istr(Arena *a, i64 v)
 #include "test/http_test.cpp"
 #include "test/engine_test.cpp"
 #include "test/cache_test.cpp"
+#include "test/sched_test.cpp"
+#include "test/place_test.cpp"
+#include "test/theme_test.cpp"
+#include "test/langs_test.cpp"
+#include "test/view_test.cpp"
 
 int main()
 {
@@ -997,6 +1003,7 @@ int main()
     test_md5(&t);
     test_config(&t);
     test_goghost(&t);
+    test_logincode(&t);
     test_xml(&t);
     test_safename(&t);
     test_resolvenames(&t);
@@ -1014,6 +1021,13 @@ int main()
     test_engine(&t);
     test_token(&t);
     test_sync(&t);
+    test_sched(&t);
+    test_place(&t);
+    test_firstgeom(&t);
+    test_theme(&t);
+    test_langs(&t);
+    test_view(&t);
+    test_viewdlc(&t);
     char *cache = getenv("MAGOG_CACHE");
     if (cache) {
         test_realcache(&t, Str{(u8 *)cache, (iz)__builtin_strlen(cache)});

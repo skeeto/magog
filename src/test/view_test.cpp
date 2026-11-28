@@ -1,0 +1,364 @@
+// View model over a fake library and folder: categories, the counts on
+// the view tabs, what the actions take, pills, rows and selection.
+
+static Str catcodes(Arena *a, View *v, i32 game)
+{
+    Library *lib = v->lib;
+    Game    *g   = &lib->games[game];
+    Buf b(a, 128);
+    for (i32 k = 0; k < g->nfile; k++) {
+        i32 fi = g->file + k;
+        if (k) putbyte(&b, ',');
+        print(&b, v->wanted[fi] ? catnames[v->cat[fi]] : Str("-"));
+    }
+    return finish(&b);
+}
+
+static Str gamelist(Arena *a, View *v, Slice<i32> games)
+{
+    Buf b(a, 128);
+    for (iz i = 0; i < games.len; i++) {
+        if (i) putbyte(&b, ' ');
+        print(&b, v->lib->games[games[i]].slug);
+    }
+    return finish(&b);
+}
+
+static Str countstr(Arena *a, View *v)
+{
+    Buf b(a, 64);
+    for (i32 i = 0; i < VIEW_COUNT; i++) {
+        if (i) putbyte(&b, ' ');
+        print(&b, (i64)v->counts[i]);
+    }
+    return finish(&b);
+}
+
+static Str sumstr(Arena *a, ActionSum s)
+{
+    Buf b(a, 96);
+    print(&b, (i64)s.games);  print(&b, " games ");
+    print(&b, (i64)s.sets);   print(&b, " sets ");
+    print(&b, (i64)s.files);  print(&b, " files ");
+    print(&b, s.bytes);       print(&b, " bytes ");
+    print(&b, (i64)s.galaxy); print(&b, " galaxy ");
+    print(&b, (i64)s.unresolved);
+    print(&b, " unresolved");
+    return finish(&b);
+}
+
+static Str rowstr(Arena *a, View *v, Slice<Row> rows)
+{
+    static char const kinds[] = "GSPFLOX";
+    Buf b(a, 256);
+    for (iz i = 0; i < rows.len; i++) {
+        Row *r = &rows[i];
+        if (i) putbyte(&b, ' ');
+        putbyte(&b, (u8)kinds[r->kind]);
+        if (r->kind==ROW_PART || r->kind==ROW_FILE) {
+            putbyte(&b, ':');
+            print(&b, v->lib->files[r->file].filename);
+        }
+        if (r->last) putbyte(&b, '.');
+    }
+    return finish(&b);
+}
+
+static b32 expandall(void *, i32)
+{
+    return 1;
+}
+
+static b32 expandalpha(void *, i32 game)
+{
+    return game == 0;
+}
+
+static b32 selectedset(void *ctx, i32 set)
+{
+    i32 *sel = (i32 *)ctx;
+    return sel[0]==set || sel[1]==set;
+}
+
+static void fixxml(App *app, Arena scratch, Str url, Str version, Str size,
+                   Str filename, i64 bytes, Str md5, Str built)
+{
+    ResolveJob j = {};
+    j.url        = url;
+    j.version    = version;
+    j.size       = size;
+    j.r.filename = filename;
+    j.r.bytes    = bytes;
+    j.r.md5      = md5;
+    j.r.ok       = 1;
+    saveresolved(app, scratch, &j);
+    Buf x(&scratch, 256);
+    print(&x, "<file name=\"");
+    print(&x, filename);
+    print(&x, "\" available=\"1\" md5=\"");
+    print(&x, md5);
+    print(&x, "\" timestamp=\"");
+    print(&x, built);
+    print(&x, "\">\n</file>\n");
+    vput(app->os, xmlpath(app, &app->os->mem, md5), finish(&x));
+}
+
+static void test_view(Test *t)
+{
+    Arena a   = t->perm;
+    App  *app = newapp(&a);
+    Os   *os  = app->os;
+    Arena tmp = carve(&a, 1<<20);
+
+    fixlisting(app,
+        R"({"id":1,"slug":"alpha","title":"Alpha"},)"
+        R"({"id":2,"slug":"beta","title":"Beta"},)"
+        R"({"id":3,"slug":"gamma","title":"Gamma"},)"
+        R"({"id":4,"slug":"delta","title":"Delta"},)"
+        R"({"id":5,"slug":"eps","title":"Epsilon"},)"
+        R"({"id":6,"slug":"zeta","title":"Zeta"},)"
+        R"({"id":7,"slug":"eta","title":"Eta"},)"
+        R"({"id":8,"slug":"theta","title":"Theta"},)"
+        R"({"id":9,"slug":"iota","title":"Iota"},)"
+        R"({"id":10,"slug":"kappa","title":"Kappa","isHidden":true})"
+    );
+    struct {
+        i64  id;
+        Str  json;
+    } details[] = {
+        {1, R"({"downloads":[["English",{"windows":[)"
+            R"({"manualUrl":"/downloads/alpha/en1installer0","name":"Alpha","version":"2","size":"1 MB"},)"
+            R"({"manualUrl":"/downloads/alpha/en1installer1","name":"Alpha","version":"2","size":"1 MB"},)"
+            R"({"manualUrl":"/downloads/alpha/en1patch1","name":"Alpha patch","version":"2","size":"1 MB"}],)"
+            R"("linux":[{"manualUrl":"/downloads/alpha/en3installer0","name":"Alpha","version":"2","size":"1 MB"}]}],)"
+            R"(["Deutsch",{"windows":[{"manualUrl":"/downloads/alpha/de1installer0","name":"Alpha","version":"2","size":"1 MB"}]}]],)"
+            R"("extras":[{"manualUrl":"/downloads/alpha/10","name":"Manual","type":"manuals","size":"1 MB"}],"dlcs":[]})"},
+        {2, R"({"downloads":[["English",{"windows":[)"
+            R"({"manualUrl":"/downloads/beta/en1installer0","name":"Beta","version":"1","size":"1 MB"}]}]],)"
+            R"("extras":[],"dlcs":[]})"},
+        {3, R"({"downloads":[["English",{"windows":[)"
+            R"({"manualUrl":"/downloads/gamma/en1installer0","name":"Gamma","version":"1","size":"1 MB"},)"
+            R"({"manualUrl":"/downloads/gamma/en1installer1","name":"Gamma","version":"1","size":"1 MB"}]}]],)"
+            R"("extras":[],"dlcs":[]})"},
+        {4, R"({"downloads":[["English",{"windows":[)"
+            R"({"manualUrl":"/downloads/delta/en1installer0","name":"Delta","version":"1","size":"1 MB"}]}]],)"
+            R"("extras":[],"dlcs":[]})"},
+        {5, R"({"downloads":[["English",{"windows":[)"
+            R"({"manualUrl":"/downloads/eps/en1installer0","name":"Epsilon","version":"2.0","size":"1 MB"}]}]],)"
+            R"("extras":[],"dlcs":[]})"},
+        {6, R"({"downloads":[["English",{"windows":[)"
+            R"({"manualUrl":"/downloads/zeta/en1installer0","name":"Zeta","version":"1","size":"1 MB"}]}]],)"
+            R"("extras":[],"dlcs":[]})"},
+        {7, R"({"downloads":[["Deutsch",{"windows":[)"
+            R"({"manualUrl":"/downloads/eta/de1installer0","name":"Eta","version":"1","size":"1 MB"}]}],)"
+            R"(["français",{"windows":[)"
+            R"({"manualUrl":"/downloads/eta/fr1installer0","name":"Eta","version":"1","size":"1 MB"}]}]],)"
+            R"("extras":[],"dlcs":[]})"},
+        {8, R"({"downloads":[["English",{"windows":[)"
+            R"({"manualUrl":"/downloads/theta/en1installer0","name":"Theta","version":"1","size":"1 MB"}]}]],)"
+            R"("extras":[],"dlcs":[]})"},
+        {9, R"({"downloads":[["English",{"windows":[)"
+            R"({"manualUrl":"/downloads/iota/en1installer0","name":"Iota","version":"1","size":"1 MB"}]}]],)"
+            R"("extras":[],"dlcs":[]})"},
+        {10, R"({"downloads":[["English",{"windows":[)"
+            R"({"manualUrl":"/downloads/kappa/en1installer0","name":"Kappa","version":"1","size":"1 MB"}]}]],)"
+            R"("extras":[],"dlcs":[]})"},
+    };
+    for (i32 i = 0; i < countof(details); i++) {
+        fixdetails(app, details[i].id, details[i].json);
+    }
+    fixfile(app, tmp, "/downloads/alpha/en1installer0", "2", "1 MB", "setup_alpha.exe", 100);
+    fixxml(app, tmp, "/downloads/alpha/en1installer1", "2", "1 MB", "setup_alpha-1.bin", 200,
+           "0123456789abcdef0123456789abcdef", "2021-01-08 23:33:41");
+    fixfile(app, tmp, "/downloads/alpha/en1patch1", "2", "1 MB", "patch_alpha.exe", 9);
+    fixfile(app, tmp, "/downloads/alpha/en3installer0", "2", "1 MB", "alpha.sh", 300);
+    fixfile(app, tmp, "/downloads/alpha/de1installer0", "2", "1 MB", "setup_alpha_de.exe", 100);
+    fixfile(app, tmp, "/downloads/alpha/10", "", "1 MB", "alpha_manual.pdf", 50);
+    fixfile(app, tmp, "/downloads/beta/en1installer0", "1", "1 MB", "setup_beta.exe", 10);
+    fixfile(app, tmp, "/downloads/gamma/en1installer0", "1", "1 MB", "setup_gamma.exe", 10);
+    fixfile(app, tmp, "/downloads/gamma/en1installer1", "1", "1 MB", "setup_gamma-1.bin", 30);
+    fixfile(app, tmp, "/downloads/delta/en1installer0", "1", "1 MB", "setup_delta.exe", -1);
+    fixfile(app, tmp, "/downloads/eps/en1installer0", "2.0", "1 MB", "setup_eps_2.0.exe", 20);
+    fixfile(app, tmp, "/downloads/zeta/en1installer0", "1", "1 MB", "setup_zeta.exe", 40);
+    fixfile(app, tmp, "/downloads/eta/de1installer0", "1", "1 MB", "setup_eta_de.exe", 5);
+    fixfile(app, tmp, "/downloads/eta/fr1installer0", "1", "1 MB", "setup_eta_fr.exe", 5);
+    fixfile(app, tmp, "/downloads/theta/en1installer0", "1", "1 MB", "setup_theta.exe", 30);
+    fixfile(app, tmp, "/downloads/iota/en1installer0", "1", "1 MB", "setup_iota.exe", 10);
+    fixfile(app, tmp, "/downloads/kappa/en1installer0", "1", "1 MB", "setup_kappa.exe", 7);
+
+    vput(os, "/lib/alpha/setup_alpha.exe", nbytes(&a, 100));
+    VFile *reissued = vput(os, "/lib/alpha/setup_alpha-1.bin", nbytes(&a, 150));
+    reissued->node->mtime = epochdays(2018, 2, 13) * 86400000;
+    vput(os, "/lib/gamma/setup_gamma.exe", nbytes(&a, 10));
+    vput(os, "/lib/delta/setup_delta.exe", nbytes(&a, 3));
+    VFile *older = vput(os, "/lib/eps/setup_eps_1.0.exe", nbytes(&a, 18));
+    older->node->mtime = epochdays(2019, 5, 30) * 86400000;
+    vput(os, "/lib/zeta/setup_zeta.exe", nbytes(&a, 40));
+    vput(os, "/lib/zeta/setup_zeta_0.9.exe", nbytes(&a, 39));
+    vput(os, "/lib/eta/setup_eta_de.exe", nbytes(&a, 5));
+    vput(os, "/lib/theta/!Temp/theta/setup_theta.exe.download", nbytes(&a, 30));
+    VFile *sparse = vput(os, "/lib/iota/setup_iota.exe", nbytes(&a, 10));
+    sparse->node->sparse = 1;
+    vput(os, "/lib/stray/whatever.exe", nbytes(&a, 1));
+
+    Library    lib  = fixbuild(app, &a);
+    Filter     none = {};
+    Scan       s    = scanfolder(os, &a, tmp, &lib, &none, "/lib");
+    ViewFilter flt  = defaultfilter(&a);
+    View       v    = computeview(&a, &lib, &s, &flt);
+
+    expect(t, "view.named", istr(&a, v.named), "1");
+    expect(t, "view.cat.alpha", catcodes(&a, &v, 0), "Unverified,Reissue,-,-,-,New");
+    expect(t, "view.cat.beta", catcodes(&a, &v, 1), "New");
+    expect(t, "view.cat.gamma", catcodes(&a, &v, 2), "OK,New version");
+    expect(t, "view.cat.delta", catcodes(&a, &v, 3), "Unresolved");
+    expect(t, "view.cat.eps", catcodes(&a, &v, 4), "New version");
+    expect(t, "view.cat.zeta", catcodes(&a, &v, 5), "OK");
+    expect(t, "view.cat.eta.fallback", catcodes(&a, &v, 6), "OK,-");
+    expect(t, "view.cat.theta", catcodes(&a, &v, 7), "In Galaxy");
+    expect(t, "view.cat.iota", catcodes(&a, &v, 8), "Suspect");
+    expect(t, "view.counts", countstr(&a, &v), "4 3 2 10 2");
+
+    Slice<i32> upd = viewgames(&a, &v, VIEW_UPDATES, "", SORT_TITLE, 0);
+    expect(t, "view.updates", gamelist(&a, &v, upd), "alpha eps gamma theta");
+    expect(t, "view.updates.sum", sumstr(&a, actionsum(&v, upd, VIEW_UPDATES)),
+           "3 games 3 sets 3 files 250 bytes 1 galaxy 0 unresolved");
+    Slice<i32> byfetch = viewgames(&a, &v, VIEW_UPDATES, "", SORT_FETCH, 1);
+    expect(t, "view.sort.fetch", gamelist(&a, &v, byfetch), "alpha gamma eps theta");
+    Slice<i32> titledesc = viewgames(&a, &v, VIEW_UPDATES, "", SORT_TITLE, 1);
+    expect(t, "view.sort.titledesc", gamelist(&a, &v, titledesc), "theta gamma eps alpha");
+
+    Slice<i32> miss = viewgames(&a, &v, VIEW_MISSING, "", SORT_TITLE, 0);
+    expect(t, "view.missing", gamelist(&a, &v, miss), "alpha beta kappa");
+    expect(t, "view.missing.sum", sumstr(&a, actionsum(&v, miss, VIEW_MISSING)),
+           "3 games 3 sets 3 files 67 bytes 0 galaxy 0 unresolved");
+    Slice<i32> down = viewgames(&a, &v, VIEW_DOWNLOADED, "", SORT_TITLE, 0);
+    expect(t, "view.downloaded", gamelist(&a, &v, down), "eta zeta");
+
+    // Search: title or slug, any case; counts ignore it, actions don't
+    Slice<i32> et = viewgames(&a, &v, VIEW_ALL, " ET ", SORT_TITLE, 0);
+    expect(t, "view.search", gamelist(&a, &v, et), "beta eta theta zeta");
+    Slice<i32> eps = viewgames(&a, &v, VIEW_UPDATES, "EPS", SORT_TITLE, 0);
+    expect(t, "view.search.slug", gamelist(&a, &v, eps), "eps");
+    expect(t, "view.search.sum", sumstr(&a, actionsum(&v, eps, VIEW_UPDATES)),
+           "1 games 1 sets 1 files 20 bytes 0 galaxy 0 unresolved");
+
+    // Old files: Superseded first, then Only copy, then strays
+    Slice<i32> oldg = viewgames(&a, &v, VIEW_OLD, "", SORT_TITLE, 0);
+    Slice<Row> oldr = viewrows(&a, &v, VIEW_OLD, oldg, expandall, 0);
+    expect(t, "view.old.rows", rowstr(&a, &v, oldr), "O O X");
+    expect(t, "view.old.first", lib.games[oldr[0].game].slug, "zeta");
+    expect(t, "view.old.kinds", concat(&a, oldnames[v.old[0].kind],
+                                       concat(&a, ",", oldnames[v.old[1].kind])),
+           "Superseded,Only copy");
+
+    // Pills and the second line
+    expect(t, "view.pill.alpha", gamepill(&a, &v, 0).text, "Update \xc2\xb7 1 set");
+    expect(t, "view.pill.beta", gamepill(&a, &v, 1).text, "Not downloaded");
+    expect(t, "view.pill.delta", gamepill(&a, &v, 3).text, "Unresolved");
+    expect(t, "view.pill.zeta", gamepill(&a, &v, 5).text, "Downloaded");
+    expect(t, "view.pill.theta", gamepill(&a, &v, 7).text, "In Galaxy");
+    expect(t, "view.pill.iota", gamepill(&a, &v, 8).text, "Suspect");
+    expect(t, "view.yours.alpha", yoursline(&a, &v, 0, 0),
+           "yours: file date 2018-02-13 \xe2\x86\x92 GOG lists 2 (built 2021-01-08)");
+    expect(t, "view.yours.eps", yoursline(&a, &v, 4, 0),
+           "yours: file date 2019-05-30 \xe2\x86\x92 GOG lists 2.0");
+
+    // Rows of an expanded game: its set and parts, then its extra
+    Slice<i32> all  = viewgames(&a, &v, VIEW_ALL, "", SORT_TITLE, 0);
+    Slice<Row> rows = viewrows(&a, &v, VIEW_ALL, all, expandalpha, 0);
+    expect(t, "view.rows.len", istr(&a, rows.len), "14");
+    Slice<Row> head = {rows.data, 5, 5};
+    expect(t, "view.rows.alpha", rowstr(&a, &v, head),
+           "G S P:setup_alpha.exe P:setup_alpha-1.bin F:alpha_manual.pdf.");
+    expect(t, "view.setline", setline(&a, &v, rows[1].set),
+           "Installer set \xc2\xb7 Windows \xc2\xb7 English \xc2\xb7 2 \xc2\xb7 2 files");
+
+    // Tri-state over a game's fetchable sets
+    i32 instset = rows[1].set;
+    i32 manset  = rows[4].set;
+    i32 sel[2]  = {-1, -1};
+    expect(t, "view.check.none", istr(&a, gamecheck(&v, 0, selectedset, sel)), "0");
+    sel[0] = instset;
+    expect(t, "view.check.some", istr(&a, gamecheck(&v, 0, selectedset, sel)), "1");
+    sel[1] = manset;
+    expect(t, "view.check.all", istr(&a, gamecheck(&v, 0, selectedset, sel)), "2");
+    expect(t, "view.checkable.ok", istr(&a, setcheckable(&v, v.setbeg[5])), "0");
+
+    // Filters: no hidden games, patches and Linux on
+    ViewFilter f2 = flt;
+    f2.hidden = 0;
+    View v2 = computeview(&a, &lib, &s, &f2);
+    expect(t, "view.counts.nohidden", countstr(&a, &v2), "4 2 2 9 2");
+    ViewFilter f3 = flt;
+    f3.patches       = 1;
+    f3.os[OS_LINUX]  = 1;
+    View v3 = computeview(&a, &lib, &s, &f3);
+    expect(t, "view.cat.alpha.more", catcodes(&a, &v3, 0), "Unverified,Reissue,New,New,-,New");
+    // All languages
+    ViewFilter f4 = flt;
+    f4.langs = {};
+    View v4 = computeview(&a, &lib, &s, &f4);
+    expect(t, "view.cat.eta.all", catcodes(&a, &v4, 6), "OK,New");
+    expect(t, "view.counts.alllangs", countstr(&a, &v4), "4 4 1 10 2");
+}
+
+// DLCs beside old base installers stay New, a complete DLC set doesn't
+// supersede an old base installer, and a Galaxy part inside a taken set
+// is reported as left to Galaxy.
+static void test_viewdlc(Test *t)
+{
+    Arena a   = t->perm;
+    App  *app = newapp(&a);
+    Os   *os  = app->os;
+    Arena tmp = carve(&a, 1<<20);
+
+    fixlisting(app,
+        R"({"id":1,"slug":"omega","title":"Omega"},)"
+        R"({"id":2,"slug":"psi","title":"Psi"})"
+    );
+    fixdetails(app, 1,
+        R"({"downloads":[["English",{"windows":[)"
+        R"({"manualUrl":"/downloads/omega/en1installer0","name":"Omega","version":"2","size":"1 MB"}]}]],)"
+        R"("extras":[],"dlcs":[)"
+        R"({"title":"Omega Bonus","downloads":[["English",{"windows":[)"
+        R"({"manualUrl":"/downloads/omega_bonus/en1installer0","name":"Omega Bonus","version":"2","size":"1 MB"}]}]],"extras":[],"dlcs":[]},)"
+        R"({"title":"Omega Extra","downloads":[["English",{"windows":[)"
+        R"({"manualUrl":"/downloads/omega_extra/en1installer0","name":"Omega Extra","version":"2","size":"1 MB"}]}]],"extras":[],"dlcs":[]}]})"
+    );
+    fixdetails(app, 2,
+        R"({"downloads":[["English",{"windows":[)"
+        R"({"manualUrl":"/downloads/psi/en1installer0","name":"Psi","version":"2","size":"1 MB"},)"
+        R"({"manualUrl":"/downloads/psi/en1installer1","name":"Psi","version":"2","size":"1 MB"}]}]],)"
+        R"("extras":[],"dlcs":[]})"
+    );
+    fixfile(app, tmp, "/downloads/omega/en1installer0", "2", "1 MB", "setup_omega_2.exe", 10);
+    fixfile(app, tmp, "/downloads/omega_bonus/en1installer0", "2", "1 MB", "setup_omega_bonus.exe", 20);
+    fixfile(app, tmp, "/downloads/omega_extra/en1installer0", "2", "1 MB", "setup_omega_extra.exe", 30);
+    fixfile(app, tmp, "/downloads/psi/en1installer0", "2", "1 MB", "setup_psi.exe", 40);
+    fixfile(app, tmp, "/downloads/psi/en1installer1", "2", "1 MB", "setup_psi-1.bin", 50);
+
+    vput(os, "/lib/omega/setup_omega_1.exe", nbytes(&a, 9));
+    vput(os, "/lib/omega/setup_omega_bonus.exe", nbytes(&a, 20));
+    vput(os, "/lib/psi/setup_psi_1.exe", nbytes(&a, 39));
+    vput(os, "/lib/psi/!Temp/psi/setup_psi-1.bin.download", nbytes(&a, 50));
+
+    Library    lib  = fixbuild(app, &a);
+    Filter     none = {};
+    Scan       s    = scanfolder(os, &a, tmp, &lib, &none, "/lib");
+    ViewFilter flt  = defaultfilter(&a);
+    View       v    = computeview(&a, &lib, &s, &flt);
+
+    expect(t, "viewdlc.cat.omega", catcodes(&a, &v, 0), "New version,OK,New");
+    expect(t, "viewdlc.cat.psi", catcodes(&a, &v, 1), "New version,In Galaxy");
+
+    Slice<i32> upd = viewgames(&a, &v, VIEW_UPDATES, "", SORT_TITLE, 0);
+    expect(t, "viewdlc.updates.sum", sumstr(&a, actionsum(&v, upd, VIEW_UPDATES)),
+           "2 games 2 sets 2 files 50 bytes 1 galaxy 0 unresolved");
+    Slice<i32> miss = viewgames(&a, &v, VIEW_MISSING, "", SORT_TITLE, 0);
+    expect(t, "viewdlc.missing.sum", sumstr(&a, actionsum(&v, miss, VIEW_MISSING)),
+           "1 games 1 sets 1 files 30 bytes 0 galaxy 0 unresolved");
+
+    // Omega's base set is missing: its old installer is the only copy
+    expect(t, "viewdlc.old.omega", oldnames[v.old[0].kind], "Only copy");
+}

@@ -9,9 +9,15 @@ static void usage(Out *o)
         "  get URL           print an authorized GOG API response\n"
         "  sync              fetch the library, details, and file names\n"
         "  scan DIR          compare DIR with the library (read-only)\n"
+        "  status DIR        the counts the window's views show for DIR\n"
+        "                    (default: -o windows -l English)\n"
         "  version           print the version and build\n"
         "  selftest DIR      check the platform in DIR, in the temporary folder\n"
         "  probe MANUALURL   how GOG's CDN answers ranged requests for a file\n"
+        #if MAGOG_DEBUG
+        "  fixture DIR       a test library and data folder in DIR, a new\n"
+        "                    folder in the temporary folder (Debug builds)\n"
+        #endif
         "options:\n"
         "  -f                ignore the cache (sync)\n"
         "  -o OS,...         only windows, mac, linux (default: all)\n"
@@ -349,7 +355,61 @@ static i32 scanreport(App *app, Arena scratch, Opts *o, Library *lib, Scan *s)
     return 0;
 }
 
-static i32 cmdscan(App *app, Arena scratch, Opts *o)
+// The counts on the window's view tabs, and what their actions take,
+// for "magog status": filters from the options, else the window's.
+static i32 statusreport(App *app, Arena scratch, Opts *o, Library *lib, Scan *s)
+{
+    ViewFilter flt = defaultfilter(&scratch);
+    if (o->filter.oses.len) {
+        for (i32 k = 0; k <= OS_OTHER; k++) flt.os[k] = 0;
+        for (iz i = 0; i < o->filter.oses.len; i++) {
+            Str n = o->filter.oses[i];
+            flt.os[OS_WINDOWS] |= n == "windows";
+            flt.os[OS_MAC]     |= n == "mac";
+            flt.os[OS_LINUX]   |= n == "linux";
+        }
+    }
+    flt.langs  = o->filter.langs;
+    flt.extras = !o->filter.noextras;
+
+    View v = computeview(&scratch, lib, s, &flt);
+    for (i32 i = 0; i < VIEW_COUNT; i++) {
+        print(app->out, viewkeys[i]);
+        putbyte(app->out, ' ');
+        print(app->out, (i64)v.counts[i]);
+        putbyte(app->out, '\n');
+    }
+    i32 views[] = {VIEW_UPDATES, VIEW_MISSING};
+    Str names[] = {"update all", "download all missing"};
+    for (i32 i = 0; i < countof(views); i++) {
+        Slice<i32> games = viewgames(&scratch, &v, views[i], "", SORT_TITLE, 0);
+        ActionSum  sum   = actionsum(&v, games, views[i]);
+        print(app->out, names[i]);
+        print(app->out, ": ");
+        print(app->out, (i64)sum.games);
+        print(app->out, " games, ");
+        print(app->out, (i64)sum.sets);
+        print(app->out, " sets, ");
+        print(app->out, (i64)sum.files);
+        print(app->out, " files, ");
+        print(app->out, sum.bytes);
+        print(app->out, " bytes");
+        if (sum.galaxy) {
+            print(app->out, ", ");
+            print(app->out, (i64)sum.galaxy);
+            print(app->out, " sets in Galaxy skipped");
+        }
+        if (sum.unresolved) {
+            print(app->out, ", ");
+            print(app->out, (i64)sum.unresolved);
+            print(app->out, " files of unknown size skipped");
+        }
+        putbyte(app->out, '\n');
+    }
+    return 0;
+}
+
+static i32 cmdscan(App *app, Arena scratch, Opts *o, b32 status)
 {
     if (o->args.len != 1) {
         usage(app->err);
@@ -393,11 +453,17 @@ static i32 cmdscan(App *app, Arena scratch, Opts *o)
     sc.kind = JOB_SCAN;
     sc.ref  = lo.snap;
     sc.s[0] = dir;
-    sc.s[1] = joinlist(&scratch, o->filter.oses);
-    sc.s[2] = joinlist(&scratch, o->filter.langs);
-    sc.n[0] = o->filter.noextras;
+    // The view applies its own filter to every file's state
+    sc.s[1] = status ? Str{} : joinlist(&scratch, o->filter.oses);
+    sc.s[2] = status ? Str{} : joinlist(&scratch, o->filter.langs);
+    sc.n[0] = status ? 0 : o->filter.noextras;
     JobOut so = runone(e, &scratch, POOL_DISK, sc);
-    i32    r  = so.snap ? scanreport(app, scratch, o, lib, &so.snap->scan) : 1;
+    i32    r  = 1;
+    if (so.snap) {
+        Scan *s = &so.snap->scan;
+        r = status ? statusreport(app, scratch, o, lib, s)
+                   : scanreport(app, scratch, o, lib, s);
+    }
     if (!so.snap) {
         print(app->err, "magog: ");
         print(app->err, so.err);
@@ -411,7 +477,7 @@ static i32 cmdscan(App *app, Arena scratch, Opts *o)
 
 static i32 cmdversion(App *app)
 {
-    print(app->out, "magog 0.1.0, development guard ");
+    print(app->out, "magog " MAGOG_VERSION ", development guard ");
     print(app->out, MAGOG_DEVGUARD ? Str("on\n") : Str("off\n"));
     return 0;
 }
@@ -558,6 +624,24 @@ static Slice<Str> takedatadir(Arena *a, App *app, Slice<Str> args)
     return r;
 }
 
+#if MAGOG_GUI
+// Whether these arguments open the window: none, "gui", or options
+// alone, as gui_main takes them. --datadir and --tokendir, with their
+// values, go with either, so they don't count.
+static b32 guiwanted(Slice<Str> args)
+{
+    Str first = {};
+    for (iz i = 1; !first.data && i < args.len; i++) {
+        if ((args[i]=="--datadir" || args[i]=="--tokendir") && i+1<args.len) {
+            i++;
+        } else {
+            first = args[i];
+        }
+    }
+    return !first.data || first=="gui" || startswith(first, "--");
+}
+#endif
+
 static i32 app_main(Os *os, Arena a, Slice<Str> args)
 {
     App app = {};
@@ -589,6 +673,15 @@ static i32 app_main(Os *os, Arena a, Slice<Str> args)
 
     i32  r   = 1;
     Str  cmd = args.len>1 ? args[1] : Str{};
+    #if MAGOG_GUI
+    if (guiwanted(args)) {
+        r = gui_main(&app, a, args);
+        tokenflush(&app, a);
+        flush(app.out);
+        flush(app.err);
+        return r;
+    }
+    #endif
     Opts o   = parseopts(&a, app.err, args);
     if (!o.ok) {
         // already reported
@@ -599,13 +692,19 @@ static i32 app_main(Os *os, Arena a, Slice<Str> args)
     } else if (cmd == "sync") {
         r = cmdsync(&app, a, &o);
     } else if (cmd == "scan") {
-        r = cmdscan(&app, a, &o);
+        r = cmdscan(&app, a, &o, 0);
+    } else if (cmd == "status") {
+        r = cmdscan(&app, a, &o, 1);
     } else if (cmd == "version") {
         r = cmdversion(&app);
     } else if (cmd == "selftest") {
         r = cmdselftest(&app, a, args);
     } else if (cmd == "probe") {
         r = cmdprobe(&app, a, args);
+    #if MAGOG_DEBUG
+    } else if (cmd == "fixture") {
+        r = cmdfixture(&app, a, args);
+    #endif
     } else {
         usage(app.err);
     }

@@ -40,6 +40,8 @@ struct LibFile {
     Str md5;        // of the whole file, from the checksum XML
     i32 chunks;     // in the checksum XML, of 10 MiB each
     Str err;        // why it could not be resolved
+    Str built;      // when GOG built it, as its checksum XML says
+                    //   ("2021-01-08 23:33:41"), or null
 };
 
 // The game itself or one of its DLCs, whose files all go in the game's
@@ -569,6 +571,12 @@ static void loaddetails(App *app, Arena *perm, Arena scratch, Library *lib, i64 
         Arena    tmp = scratch;
         setresolved(perm, f, loadresolved(app, &tmp, f->url, f->version, f->size));
         lib->unnamed += !f->resolved;
+        if (ishex32(f->md5)) {
+            // The timestamp is in the first element, near the start
+            Str head = os_readat(app->os, &tmp, xmlpath(app, &tmp, f->md5), 0, 1024);
+            Str ts   = xmlattr(&tmp, head, "timestamp");
+            f->built = ts.len ? clone(perm, ts) : Str{};
+        }
     }
 
     groupsets(perm, scratch, lib);

@@ -1,5 +1,22 @@
-// Which URLs may carry the token
+// The login code from GOG's landing address: its two origins only, and
+// no code longer than a job can carry.
+static void test_logincode(Test *t)
+{
+    Arena a = t->perm;
+    expect(t, "logincode.embed",
+           logincode(&a, " https://embed.gog.com/on_login_success?origin=client&code=ab%2Bc \t"),
+           "ab+c");
+    expect(t, "logincode.www",
+           logincode(&a, "https://www.gog.com/on_login_success?code=xyz"), "xyz");
+    expect(t, "logincode.other",
+           istr(&a, logincode(&a, "https://evil.example/on_login_success?code=x").len), "0");
+    Buf b(&a, 2048);
+    print(&b, "https://embed.gog.com/on_login_success?code=");
+    for (i32 i = 0; i < 1025; i++) putbyte(&b, 'x');
+    expect(t, "logincode.long", istr(&a, logincode(&a, finish(&b)).len), "0");
+}
 
+// Which URLs may carry the token
 static void test_goghost(Test *t)
 {
     Arena a = t->perm;

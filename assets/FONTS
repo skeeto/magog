@@ -1,0 +1,22 @@
+Embedded fonts (src/fonts.cpp), copied unchanged from prospero's assets/:
+
+Roboto-Medium.ttf
+    Roboto Medium, version 2.001152 (2014)
+    Copyright 2011 Google Inc. All Rights Reserved.
+    Apache License, Version 2.0
+    https://github.com/googlefonts/roboto-2
+
+JetBrainsMono-Regular.ttf
+    JetBrains Mono Regular
+    Copyright 2020 The JetBrains Mono Project Authors
+    SIL Open Font License, Version 1.1
+    https://github.com/JetBrains/JetBrainsMono
+
+codicon.ttf
+    Codicons, version 1.15, the icon font of Visual Studio Code: the
+    icons of buttons, merged into the others over U+EA60-F102 only.
+    Copyright Microsoft Corporation
+    https://github.com/microsoft/vscode-codicons
+    Its repository licenses the icons under Creative Commons Attribution
+    4.0 International (https://creativecommons.org/licenses/by/4.0/) and
+    its code under the MIT License.

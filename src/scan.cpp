@@ -144,6 +144,7 @@ struct FileState {
     i64     size;      // of the local file, if present
     i64     mtime;
     b32     download;  // FILE_PARTIAL: a .download, else finished in !Temp
+    b32     sparse;    // the local file is sparse: suspect, never OK
     Partial partial;   // of the .download
 };
 
@@ -251,8 +252,9 @@ static Scan scanfolder(Os *os, Arena *perm, Arena scratch, Library *lib, Filter 
                 Str     sn = concat(&tmp, d->filename, ".state");
                 Dirent *qs = findentry(&parts, tmp, sn);
                 if (f) {
-                    fs->size  = f->size;
-                    fs->mtime = f->mtime;
+                    fs->size   = f->size;
+                    fs->mtime  = f->mtime;
+                    fs->sparse = f->sparse;
                 }
                 if (f && d->bytes<0) {
                     fs->status = FILE_UNKNOWN;

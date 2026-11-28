@@ -330,6 +330,15 @@ static Str foldcase(Arena *a, Str s)
     return r;
 }
 
+// Backslashes to slashes, in place.
+static Str slashes(Str s)
+{
+    for (iz i = 0; i < s.len; i++) {
+        s[i] = s[i]=='\\' ? '/' : s[i];
+    }
+    return s;
+}
+
 // Concatenate, extending head in place when it sits at the arena's end.
 static Str concat(Arena *a, Str head, Str tail)
 {

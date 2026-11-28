@@ -1,0 +1,846 @@
+// View model: what each file is to the user, which games each view
+// lists, the counts on the view tabs, what the primary action would
+// take, and the rows of the game table
+//
+// Pure: a Library and the Scan of a folder in, plain data out, so the
+// GUI and "magog status" agree, and the tests cover it all. Filters are
+// applied here rather than in the scan, since a file's state in the
+// folder doesn't depend on them: changing a filter is instant.
+//
+// Categories, for wanted files only (CAT_NONE otherwise):
+//   OK          name and exact size match
+//   Unverified  size matches, but another part of its set is a reissue
+//   Reissue     same name, another size
+//   New version missing, but the folder has older installers for the
+//               same OS, or other parts of its set (installers only)
+//   New         missing, and none of that
+//   In Galaxy   a partial download in !Temp; Galaxy's, until magog keeps
+//               its own (phase 5)
+//   Unresolved  no exact size yet, so can't tell
+//   Suspect     a sparse local file: never OK
+//
+// Views: Updates (any Reissue, Unverified, New version or In Galaxy),
+// Missing (any New), Downloaded (local files, none of those and nothing
+// suspect), All,
+// and Old files (installers no product lists, by game). The tab counts
+// follow the filter, not the search; the actions follow both.
+//
+// This is free and unencumbered software released into the public domain.
+
+enum : u8 {
+    CAT_NONE,
+    CAT_OK,
+    CAT_UNVERIFIED,
+    CAT_REISSUE,
+    CAT_NEWVERSION,
+    CAT_NEW,
+    CAT_GALAXY,
+    CAT_UNRESOLVED,
+    CAT_SUSPECT,
+    CAT_COUNT,
+};
+
+static Str catnames[] = {
+    "", "OK", "Unverified", "Reissue", "New version", "New", "In Galaxy",
+    "Unresolved", "Suspect",
+};
+static_assert(countof(catnames) == CAT_COUNT);
+
+enum : i32 {
+    VIEW_UPDATES,
+    VIEW_MISSING,
+    VIEW_DOWNLOADED,
+    VIEW_ALL,
+    VIEW_OLD,
+    VIEW_COUNT,
+};
+
+static Str viewnames[] = {"Updates", "Missing", "Downloaded", "All", "Old files"};
+static Str viewkeys[]  = {"updates", "missing", "downloaded", "all", "old"};
+static_assert(countof(viewnames) == VIEW_COUNT);
+
+enum : u8 {
+    OLD_SUPERSEDED,  // a current installer set for its OS is in place
+    OLD_ONLYCOPY,    // none is: the only installer for that OS
+    OLD_MAYBE,       // the library isn't fully named, so no verdict
+};
+
+static Str oldnames[] = {"Superseded", "Only copy", "Old?"};
+
+struct ViewFilter {
+    b32        os[OS_OTHER+1];  // by OS_*; extras (OS_NONE) always pass
+    Slice<Str> langs;           // GOG's names; empty means all
+    b32        installers;
+    b32        dlc;
+    b32        patches;
+    b32        extras;
+    b32        hidden;          // games GOG hides from its listing
+};
+
+// Windows, English, installers, DLC and extras: patches, macOS and
+// Linux off.
+static ViewFilter defaultfilter(Arena *a)
+{
+    ViewFilter f = {};
+    f.os[OS_WINDOWS] = 1;
+    f.langs      = push(a, f.langs, Str("English"));
+    f.installers = 1;
+    f.dlc        = 1;
+    f.extras     = 1;
+    f.hidden     = 1;
+    return f;
+}
+
+struct OldRow {
+    i32 game;
+    i32 index;   // in its GameScan's old
+    u8  kind;    // OLD_*
+    u8  os;      // OS_* by its name
+};
+
+struct GameView {
+    u32 views;            // 1<<VIEW_* bits
+    i32 ncat[CAT_COUNT];  // wanted files by category
+    i32 updatesets;       // sets Update all takes
+    i64 updatebytes;      // what it fetches for them
+    i32 newsets;          // sets of New files
+    i64 newbytes;
+    i32 nwanted;
+    b32 haslocal;         // a wanted file is present, at least partly
+    i32 nold;
+    // The second line of an updated game: yours, then GOG's
+    i64 yours;            // newest file date of what it replaces, or 0
+    Str gogversion;
+    Str gogbuilt;         // as the checksum XML has it, or null
+};
+
+struct View {
+    Library   *lib;
+    Scan      *scan;
+    ViewFilter filter;
+    u8        *cat;       // per library file
+    b32       *wanted;    // per library file
+    u8        *setcat;    // per set: its most pressing member's
+    GameView  *games;
+    i32       *setbeg;    // per game and one past: its sets are
+                          //   sets[setbeg[g] .. setbeg[g+1])
+    Slice<OldRow> old;    // Superseded, then Only copy, then Old?
+    i32        counts[VIEW_COUNT];
+    b32        named;     // every file of the library has a name
+};
+
+// What an action would take, over the games a view lists.
+struct ActionSum {
+    i32 games;
+    i32 sets;
+    i32 files;
+    i64 bytes;
+    i32 galaxy;      // sets left to Galaxy, skipped
+    i32 unresolved;  // files skipped, size unknown
+};
+
+
+// The operating system an installer's name suggests, for old files.
+static u8 osfromfilename(Str name)
+{
+    if (endswithfold(name, ".exe") || endswithfold(name, ".bin")) {
+        return OS_WINDOWS;
+    } else if (endswithfold(name, ".pkg") || endswithfold(name, ".dmg")) {
+        return OS_MAC;
+    } else if (endswithfold(name, ".sh") || endswithfold(name, ".deb")) {
+        return OS_LINUX;
+    }
+    return OS_OTHER;
+}
+
+static b32 isdlc(Library *lib, LibFile *f)
+{
+    return f->product != lib->games[f->game].product;
+}
+
+// Whether a file passes the filter's kinds and OS. Languages are per
+// game: see gamelangs.
+static b32 kindwanted(ViewFilter *flt, Library *lib, LibFile *f)
+{
+    if (f->kind == KIND_EXTRA) {
+        return flt->extras;
+    } else if (f->kind == KIND_PATCH && !flt->patches) {
+        return 0;
+    } else if (f->kind==KIND_INSTALLER && !(isdlc(lib, f) ? flt->dlc : flt->installers)) {
+        return 0;
+    }
+    return f->os<=OS_OTHER && flt->os[f->os];
+}
+
+// The language a game's files are wanted in when none of its files is
+// in the filter's: its first, in listing order. Null if the filter
+// matches one of its languages, or takes them all.
+static Str fallbacklang(ViewFilter *flt, Library *lib, Game *g)
+{
+    if (!flt->langs.len) {
+        return {};
+    }
+    Str first = {};
+    for (i32 k = 0; k < g->nfile; k++) {
+        LibFile *f = &lib->files[g->file+k];
+        if (f->kind==KIND_EXTRA || !f->lang.len) continue;
+        if (member(flt->langs, f->lang)) {
+            return {};
+        }
+        first = first.len ? first : f->lang;
+    }
+    return first;
+}
+
+static b32 langwanted(ViewFilter *flt, Str fallback, LibFile *f)
+{
+    if (f->kind==KIND_EXTRA || !flt->langs.len || !f->lang.len) {
+        return 1;
+    }
+    return fallback.len ? f->lang==fallback : member(flt->langs, f->lang);
+}
+
+// How pressing a category is, for a set's or a game's summary.
+static i32 catrank(u8 c)
+{
+    static i32 const rank[] = {0, 1, 5, 7, 6, 4, 3, 2, 8};
+    static_assert(countof(rank) == CAT_COUNT);
+    return rank[c];
+}
+
+static b32 fetchable(u8 c)
+{
+    return c==CAT_REISSUE || c==CAT_NEWVERSION || c==CAT_NEW;
+}
+
+static b32 present(FileState *fs)
+{
+    return fs->status==FILE_OK || fs->status==FILE_SIZE || fs->status==FILE_PARTIAL;
+}
+
+static View computeview(Arena *perm, Library *lib, Scan *scan, ViewFilter *flt)
+{
+    View r = {};
+    r.lib    = lib;
+    r.scan   = scan;
+    r.filter = *flt;
+    r.cat    = alloc<u8>(perm, lib->files.len);
+    r.wanted = alloc<b32>(perm, lib->files.len);
+    r.setcat = alloc<u8>(perm, lib->sets.len);
+    r.games  = alloc<GameView>(perm, lib->games.len);
+    r.setbeg = alloc<i32>(perm, lib->games.len+1);
+    r.named  = lib->unnamed == 0;
+
+    // Sets come grouped by game, in game order
+    for (iz gi = 0, si = 0; gi <= lib->games.len; gi++) {
+        for (; si<lib->sets.len && lib->sets[si].game<gi; si++) {}
+        r.setbeg[gi] = (i32)si;
+    }
+
+    // Wanted files, and their categories before sets are considered
+    for (iz gi = 0; gi < lib->games.len; gi++) {
+        Game *g        = &lib->games[gi];
+        Str   fallback = fallbacklang(flt, lib, g);
+        if (g->hidden && !flt->hidden) continue;
+        for (i32 k = 0; k < g->nfile; k++) {
+            i32        fi = g->file + k;
+            LibFile   *f  = &lib->files[fi];
+            FileState *fs = scan->files + fi;
+            r.wanted[fi] = kindwanted(flt, lib, f) && langwanted(flt, fallback, f);
+            if (!r.wanted[fi]) continue;
+            u8 c = CAT_UNRESOLVED;
+            if (!f->resolved || fs->status==FILE_UNKNOWN) {
+                c = CAT_UNRESOLVED;
+            } else if (fs->sparse) {
+                c = CAT_SUSPECT;
+            } else switch (fs->status) {
+            case FILE_OK:      c = CAT_OK;      break;
+            case FILE_SIZE:    c = CAT_REISSUE; break;
+            case FILE_PARTIAL: c = CAT_GALAXY;  break;
+            case FILE_MISSING: c = CAT_NEW;     break;
+            }
+            r.cat[fi] = c;
+        }
+    }
+
+    // Within sets: a reissued part makes its size-matching siblings
+    // unverified, and a missing installer part beside present ones, or
+    // beside older installers for its OS, is a new version
+    for (iz si = 0; si < lib->sets.len; si++) {
+        FileSet  *s       = &lib->sets[si];
+        GameScan *gs      = scan->games + s->game;
+        b32       reissue = 0;
+        b32       local   = 0;
+        for (i32 m = 0; m < s->nmember; m++) {
+            i32 fi = lib->members[s->member+m];
+            reissue |= r.cat[fi] == CAT_REISSUE;
+            local   |= present(scan->files + fi);
+        }
+        // Old installers stand for the game's own product only, so a
+        // missing DLC beside them is still New
+        b32 olderos = 0;
+        b32 own     = s->product == lib->games[s->game].product;
+        for (iz k = 0; own && k < gs->old.len; k++) {
+            olderos |= osfromfilename(gs->old[k].name) == s->os;
+        }
+        u8 worst = CAT_NONE;
+        for (i32 m = 0; m < s->nmember; m++) {
+            i32 fi = lib->members[s->member+m];
+            u8  c  = r.cat[fi];
+            if (c==CAT_OK && reissue) {
+                c = CAT_UNVERIFIED;
+            } else if (c==CAT_NEW && s->kind==KIND_INSTALLER && (local || olderos)) {
+                c = CAT_NEWVERSION;
+            }
+            r.cat[fi] = c;
+            worst = catrank(c)>catrank(worst) ? c : worst;
+        }
+        r.setcat[si] = worst;
+    }
+
+    // Per game: counts, what the actions take, and which views list it
+    for (iz si = 0; si < lib->sets.len; si++) {
+        FileSet  *s  = &lib->sets[si];
+        GameView *gv = r.games + s->game;
+        u8        sc = r.setcat[si];
+        i64       bytes = 0;
+        for (i32 m = 0; m < s->nmember; m++) {
+            i32 fi = lib->members[s->member+m];
+            if (fetchable(r.cat[fi]) && lib->files[fi].bytes>0) {
+                bytes += lib->files[fi].bytes;
+            }
+        }
+        if (sc==CAT_REISSUE || sc==CAT_NEWVERSION || sc==CAT_UNVERIFIED) {
+            gv->updatesets++;
+            gv->updatebytes += bytes;
+        } else if (sc == CAT_NEW) {
+            gv->newsets++;
+            gv->newbytes += bytes;
+        }
+    }
+    for (iz gi = 0; gi < lib->games.len; gi++) {
+        Game     *g  = &lib->games[gi];
+        GameView *gv = r.games + gi;
+        GameScan *gs = scan->games + gi;
+        if (g->hidden && !flt->hidden) continue;
+        i64 yours = 0;
+        for (i32 k = 0; k < g->nfile; k++) {
+            i32        fi = g->file + k;
+            LibFile   *f  = &lib->files[fi];
+            FileState *fs = scan->files + fi;
+            u8         c  = r.cat[fi];
+            if (!r.wanted[fi]) continue;
+            gv->nwanted++;
+            gv->ncat[c]++;
+            gv->haslocal |= present(fs);
+            if (c==CAT_REISSUE || c==CAT_NEWVERSION) {
+                if (!gv->gogversion.len) {
+                    gv->gogversion = f->version;
+                    gv->gogbuilt   = f->built;
+                }
+                if (c == CAT_REISSUE) {
+                    yours = fs->mtime>yours ? fs->mtime : yours;
+                } else {
+                    for (iz o = 0; o < gs->old.len; o++) {
+                        OldFile *of = &gs->old[o];
+                        if (osfromfilename(of->name) == f->os) {
+                            yours = of->mtime>yours ? of->mtime : yours;
+                        }
+                    }
+                    FileSet *s = &lib->sets[f->set];
+                    for (i32 m = 0; m < s->nmember; m++) {
+                        FileState *ms = scan->files + lib->members[s->member+m];
+                        if (present(ms)) {
+                            yours = ms->mtime>yours ? ms->mtime : yours;
+                        }
+                    }
+                }
+            }
+        }
+        gv->yours = yours;
+        gv->nold  = (i32)gs->old.len;
+
+        b32 update = gv->ncat[CAT_REISSUE] || gv->ncat[CAT_UNVERIFIED] ||
+                     gv->ncat[CAT_NEWVERSION] || gv->ncat[CAT_GALAXY];
+        b32 missing = gv->ncat[CAT_NEW] > 0;
+        gv->views |= 1u << VIEW_ALL;
+        gv->views |= update ? 1u<<VIEW_UPDATES : 0;
+        gv->views |= missing ? 1u<<VIEW_MISSING : 0;
+        b32 suspect = gv->ncat[CAT_SUSPECT] > 0;
+        gv->views |= gv->haslocal && !update && !missing && !suspect ? 1u<<VIEW_DOWNLOADED : 0;
+        gv->views |= gv->nold ? 1u<<VIEW_OLD : 0;
+        for (i32 v = 0; v < VIEW_OLD; v++) {
+            r.counts[v] += (gv->views>>v) & 1;
+        }
+    }
+
+    // Old files: Superseded when an installer set for its OS is wholly
+    // in place, else Only copy; Old? until every file has a name
+    Slice<OldRow> sup = {}, only = {}, maybe = {};
+    for (iz gi = 0; gi < lib->games.len; gi++) {
+        Game     *g  = &lib->games[gi];
+        GameScan *gs = scan->games + gi;
+        if (g->hidden && !flt->hidden) continue;
+        for (iz k = 0; k < gs->old.len; k++) {
+            OldRow o = {};
+            o.game  = (i32)gi;
+            o.index = (i32)k;
+            o.os    = osfromfilename(gs->old[k].name);
+            b32 current = 0;
+            for (i32 si = r.setbeg[gi]; !current && si < r.setbeg[gi+1]; si++) {
+                // A complete, wanted installer set of the game itself:
+                // not a DLC, not a language left out by the filter
+                FileSet *s = &lib->sets[si];
+                if (s->kind!=KIND_INSTALLER || s->os!=o.os || s->product!=g->product) {
+                    continue;
+                }
+                b32 any = 0;
+                b32 all = 1;
+                for (i32 m = 0; m < s->nmember; m++) {
+                    i32 fi = lib->members[s->member+m];
+                    any |= r.wanted[fi];
+                    all &= scan->files[fi].status == FILE_OK;
+                }
+                all &= any;
+                current = all;
+            }
+            if (!r.named) {
+                o.kind = OLD_MAYBE;
+                maybe = push(perm, maybe, o);
+            } else if (current) {
+                o.kind = OLD_SUPERSEDED;
+                sup = push(perm, sup, o);
+            } else {
+                o.kind = OLD_ONLYCOPY;
+                only = push(perm, only, o);
+            }
+        }
+    }
+    for (iz i = 0; i < sup.len; i++)   r.old = push(perm, r.old, sup[i]);
+    for (iz i = 0; i < only.len; i++)  r.old = push(perm, r.old, only[i]);
+    for (iz i = 0; i < maybe.len; i++) r.old = push(perm, r.old, maybe[i]);
+    r.counts[VIEW_OLD] = (i32)r.old.len;
+    return r;
+}
+
+
+// Listing a view
+
+enum : i32 {
+    SORT_TITLE,
+    SORT_STATUS,
+    SORT_FETCH,
+    SORT_BUILT,
+};
+
+// Case-insensitive substring search over title and slug. Empty matches.
+static b32 searchmatch(Game *g, Str q)
+{
+    q = trim(q);
+    if (!q.len) {
+        return 1;
+    }
+    Str hay[] = {g->title, g->slug};
+    for (i32 h = 0; h < 2; h++) {
+        Str s = hay[h];
+        for (iz i = 0; i+q.len <= s.len; i++) {
+            if (equalfold(takehead(cuthead(s, i), q.len), q)) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+// What a game's status pill says comes from its most pressing category.
+static u8 gamecat(GameView *gv)
+{
+    u8 worst = CAT_NONE;
+    for (i32 c = 1; c < CAT_COUNT; c++) {
+        if (gv->ncat[c] && catrank((u8)c)>catrank(worst)) {
+            worst = (u8)c;
+        }
+    }
+    return worst;
+}
+
+static i64 gamefetch(GameView *gv)
+{
+    return gv->updatebytes + gv->newbytes;
+}
+
+// A game as the table sorts it: by n, then s, each ascending unless
+// desc, then by title ignoring case and by listing order, ascending.
+struct SortItem {
+    i64 n;
+    Str s;
+    Str title;
+    i32 game;
+    b32 desc;
+};
+
+static i32 cmptitle(Str a, Str b)
+{
+    iz n = a.len<b.len ? a.len : b.len;
+    for (iz i = 0; i < n; i++) {
+        i32 c = lowercase(a[i]) - lowercase(b[i]);
+        if (c) return c;
+    }
+    return a.len<b.len ? -1 : a.len>b.len;
+}
+
+static b32 lessgame(SortItem *a, SortItem *b)
+{
+    i32 c = a->n<b->n ? -1 : a->n>b->n;
+    c = c ? c : compare(a->s, b->s);
+    if (c) {
+        return a->desc ? c>0 : c<0;
+    }
+    c = cmptitle(a->title, b->title);
+    return c ? c<0 : a->game<b->game;
+}
+
+// The games a view lists, after the search, in the given order. Its
+// temporaries go in perm past the result.
+static Slice<i32> viewgames(Arena *perm, View *v, i32 view, Str search,
+                            i32 sortkey, b32 desc)
+{
+    iz n = 0;
+    for (iz gi = 0; gi < v->lib->games.len; gi++) {
+        GameView *gv = v->games + gi;
+        n += (gv->views>>view & 1) && searchmatch(&v->lib->games[gi], search);
+    }
+    Slice<i32> r = {alloc<i32>(perm, n), 0, n};
+    for (iz gi = 0; gi < v->lib->games.len; gi++) {
+        GameView *gv = v->games + gi;
+        if ((gv->views>>view & 1) && searchmatch(&v->lib->games[gi], search)) {
+            r.data[r.len++] = (i32)gi;
+        }
+    }
+    Arena     scratch = *perm;
+    SortItem *items   = alloc<SortItem>(&scratch, r.len);
+    for (iz i = 0; i < r.len; i++) {
+        GameView *gv = v->games + r[i];
+        SortItem *it = items + i;
+        it->game  = r[i];
+        it->title = v->lib->games[r[i]].title;
+        it->desc  = desc;
+        switch (sortkey) {
+        case SORT_STATUS: it->n = catrank(gamecat(gv)); break;
+        case SORT_FETCH:  it->n = gamefetch(gv);        break;
+        case SORT_BUILT:  it->s = gv->gogbuilt;         break;
+        case SORT_TITLE:
+            // Title is the primary key: compare it through s, folded
+            it->s = foldcase(&scratch, it->title);
+            break;
+        }
+    }
+    sort(items, r.len, lessgame, scratch);
+    for (iz i = 0; i < r.len; i++) {
+        r[i] = items[i].game;
+    }
+    return r;
+}
+
+// What the view's primary action takes from these games: Update all
+// (Reissue, Unverified and New version sets), Download all missing (New
+// sets), or for the others nothing by itself.
+static ActionSum actionsum(View *v, Slice<i32> games, i32 view)
+{
+    ActionSum r   = {};
+    Library  *lib = v->lib;
+    for (iz i = 0; i < games.len; i++) {
+        i32 gi    = games[i];
+        b32 taken = 0;
+        for (i32 si = v->setbeg[gi]; si < v->setbeg[gi+1]; si++) {
+            FileSet *s  = &lib->sets[si];
+            u8       sc = v->setcat[si];
+            b32 want = view==VIEW_UPDATES
+                     ? sc==CAT_REISSUE || sc==CAT_NEWVERSION || sc==CAT_UNVERIFIED
+                     : view==VIEW_MISSING ? sc==CAT_NEW : 0;
+            if (!want) {
+                r.galaxy += sc==CAT_GALAXY && view==VIEW_UPDATES;
+                continue;
+            }
+            taken = 1;
+            r.sets++;
+            b32 galaxy = 0;  // a part Galaxy is downloading: left to it
+            for (i32 m = 0; m < s->nmember; m++) {
+                i32 fi = lib->members[s->member+m];
+                u8  c  = v->cat[fi];
+                galaxy |= c == CAT_GALAXY;
+                if (fetchable(c)) {
+                    r.files++;
+                    r.bytes += lib->files[fi].bytes>0 ? lib->files[fi].bytes : 0;
+                }
+            }
+            r.galaxy += galaxy;
+        }
+        r.games += taken;
+        GameView *gv = v->games + gi;
+        r.unresolved += gv->ncat[CAT_UNRESOLVED];
+    }
+    return r;
+}
+
+
+// Rows of the game table
+
+enum : u8 {
+    ROW_GAME,
+    ROW_SET,      // a set of several files, its parts below
+    ROW_PART,
+    ROW_FILE,     // a set of one file
+    ROW_LISTED,   // a local installer another product lists
+    ROW_OLD,
+    ROW_STRAY,    // a folder matching no game
+};
+
+struct Row {
+    u8  kind;
+    u8  last;    // the last row under its game
+    i32 game;
+    i32 set;     // ROW_SET, ROW_PART, ROW_FILE
+    i32 file;    // ROW_PART, ROW_FILE: in the library
+    i32 index;   // ROW_LISTED, ROW_OLD: in its GameScan; ROW_STRAY: in strays
+};
+
+// The sets of a game the table shows: those with a wanted member.
+static b32 setshown(View *v, FileSet *s)
+{
+    for (i32 m = 0; m < s->nmember; m++) {
+        if (v->wanted[v->lib->members[s->member+m]]) return 1;
+    }
+    return 0;
+}
+
+// The table's rows: each game, and under an expanded one its sets and
+// their parts, then its local installers another product lists. The
+// Old files view lists old files instead, grouped by verdict, then the
+// stray folders.
+static Slice<Row> viewrows(Arena *perm, View *v, i32 view, Slice<i32> games,
+                           b32 (*expanded)(void *, i32), void *ctx)
+{
+    Slice<Row> r   = {};
+    Library   *lib = v->lib;
+    if (view == VIEW_OLD) {
+        b32 *listed = alloc<b32>(perm, lib->games.len);  // before r grows
+        for (iz i = 0; i < games.len; i++) {
+            listed[games[i]] = 1;
+        }
+        for (iz i = 0; i < v->old.len; i++) {
+            if (!listed[v->old[i].game]) continue;
+            Row row = {};
+            row.kind  = ROW_OLD;
+            row.game  = v->old[i].game;
+            row.index = (i32)i;
+            r = push(perm, r, row);
+        }
+        for (iz i = 0; i < v->scan->strays.len; i++) {
+            Row row = {};
+            row.kind  = ROW_STRAY;
+            row.game  = -1;
+            row.index = (i32)i;
+            r = push(perm, r, row);
+        }
+        return r;
+    }
+    for (iz i = 0; i < games.len; i++) {
+        i32 gi = games[i];
+        Row g  = {};
+        g.kind = ROW_GAME;
+        g.game = gi;
+        r = push(perm, r, g);
+        if (!expanded(ctx, gi)) continue;
+        iz first = r.len;
+        for (i32 si = v->setbeg[gi]; si < v->setbeg[gi+1]; si++) {
+            FileSet *s = &lib->sets[si];
+            if (!setshown(v, s)) continue;
+            Row row = {};
+            row.game = gi;
+            row.set  = si;
+            if (s->nmember == 1) {
+                row.kind = ROW_FILE;
+                row.file = lib->members[s->member];
+                r = push(perm, r, row);
+                continue;
+            }
+            row.kind = ROW_SET;
+            r = push(perm, r, row);
+            for (i32 m = 0; m < s->nmember; m++) {
+                Row part = row;
+                part.kind = ROW_PART;
+                part.file = lib->members[s->member+m];
+                r = push(perm, r, part);
+            }
+        }
+        GameScan *gs = v->scan->games + gi;
+        for (iz k = 0; k < gs->elsewhere.len; k++) {
+            Row row = {};
+            row.kind  = ROW_LISTED;
+            row.game  = gi;
+            row.index = (i32)k;
+            r = push(perm, r, row);
+        }
+        if (r.len > first) {
+            r[r.len-1].last = 1;
+        }
+    }
+    return r;
+}
+
+// A game's selection state over its fetchable sets: 0 none, 1 some, 2 all.
+// selected tells whether a set is checked.
+static i32 gamecheck(View *v, i32 game, b32 (*selected)(void *, i32), void *ctx)
+{
+    i32 n = 0, on = 0;
+    for (i32 si = v->setbeg[game]; si < v->setbeg[game+1]; si++) {
+        if (!fetchable(v->setcat[si])) continue;
+        n++;
+        on += selected(ctx, si) != 0;
+    }
+    return !n || !on ? 0 : on<n ? 1 : 2;
+}
+
+// Whether a set can be checked: it has something to fetch.
+static b32 setcheckable(View *v, i32 set)
+{
+    return fetchable(v->setcat[set]);
+}
+
+
+// Text for the GUI and "magog status"
+
+// The status pill of a game, and its tone (TONE_*), in a view.
+struct Pill {
+    Str text;
+    i32 tone;
+};
+
+static Pill gamepill(Arena *a, View *v, i32 game)
+{
+    GameView *gv = v->games + game;
+    Pill      p  = {};
+    Buf       b(a, 48);
+    if (gv->ncat[CAT_SUSPECT]) {
+        p.text = "Suspect";
+        p.tone = TONE_BAD;
+    } else if (gv->updatesets) {
+        print(&b, "Update \xc2\xb7 ");
+        print(&b, (i64)gv->updatesets);
+        print(&b, gv->updatesets==1 ? Str(" set") : Str(" sets"));
+        p.text = finish(&b);
+        p.tone = TONE_UPDATE;
+    } else if (gv->ncat[CAT_GALAXY]) {
+        p.text = "In Galaxy";
+        p.tone = TONE_AMBER;
+    } else if (gv->ncat[CAT_NEW] && !gv->haslocal) {
+        p.text = "Not downloaded";
+        p.tone = TONE_DIM;
+    } else if (gv->ncat[CAT_NEW]) {
+        print(&b, (i64)gv->ncat[CAT_NEW]);
+        print(&b, " new");
+        p.text = finish(&b);
+        p.tone = TONE_UPDATE;
+    } else if (gv->ncat[CAT_UNRESOLVED] && !gv->ncat[CAT_OK]) {
+        p.text = "Unresolved";
+        p.tone = TONE_DIM;
+    } else if (gv->haslocal) {
+        p.text = "Downloaded";
+        p.tone = TONE_OK;
+    } else if (!gv->nwanted) {
+        p.text = "Nothing wanted";
+        p.tone = TONE_DIM;
+    } else {
+        p.text = "Unresolved";
+        p.tone = TONE_DIM;
+    }
+    return p;
+}
+
+static i32 cattone(u8 c)
+{
+    switch (c) {
+    case CAT_OK:         return TONE_OK;
+    case CAT_UNVERIFIED: return TONE_AMBER;
+    case CAT_REISSUE:    return TONE_UPDATE;
+    case CAT_NEWVERSION: return TONE_UPDATE;
+    case CAT_NEW:        return TONE_UPDATE;
+    case CAT_GALAXY:     return TONE_AMBER;
+    case CAT_SUSPECT:    return TONE_BAD;
+    }
+    return TONE_DIM;
+}
+
+static Str osshort(u8 os)
+{
+    static Str names[] = {"", "WIN", "MAC", "LNX", "OTHER"};
+    return os<countof(names) ? names[os] : Str("");
+}
+
+static Str oslong(u8 os)
+{
+    static Str names[] = {"", "Windows", "macOS", "Linux", "other"};
+    return os<countof(names) ? names[os] : Str("");
+}
+
+static void printdate(Buf *b, i64 ms)
+{
+    Civil c = civil(ms);
+    print(b, (i64)c.year);
+    putbyte(b, '-');
+    printpad(b, c.month, 2);
+    putbyte(b, '-');
+    printpad(b, c.day, 2);
+}
+
+// An updated game's second line: "yours: file date 2018-02-13 → GOG
+// lists 1.06.345 (built 2018-04-13)". It never says newer or older:
+// GOG's version strings have no order.
+static Str yoursline(Arena *a, View *v, i32 game, i64 utcoffset)
+{
+    GameView *gv = v->games + game;
+    if (!gv->gogversion.len && !gv->gogbuilt.len) {
+        return {};
+    }
+    Buf b(a, 128);
+    if (gv->yours) {
+        print(&b, "yours: file date ");
+        printdate(&b, gv->yours + utcoffset);
+        print(&b, " \xe2\x86\x92 ");
+    }
+    print(&b, "GOG lists ");
+    print(&b, gv->gogversion.len ? gv->gogversion : Str("a new build"));
+    if (gv->gogbuilt.len) {
+        print(&b, " (built ");
+        print(&b, takehead(gv->gogbuilt, 10));
+        print(&b, ")");
+    }
+    return finish(&b);
+}
+
+// A set's header row: "Installer set · Windows · English · 2 files".
+static Str setline(Arena *a, View *v, i32 set)
+{
+    FileSet *s = &v->lib->sets[set];
+    LibFile *f = &v->lib->files[v->lib->members[s->member]];
+    Buf      b(a, 96);
+    print(&b, s->kind==KIND_PATCH ? Str("Patch set") : s->kind==KIND_EXTRA
+              ? Str("Extra in parts") : Str("Installer set"));
+    if (s->os != OS_NONE) {
+        print(&b, " \xc2\xb7 ");
+        print(&b, oslong(s->os));
+    }
+    if (f->lang.len) {
+        print(&b, " \xc2\xb7 ");
+        print(&b, langenglish(f->lang));
+    }
+    if (f->version.len) {
+        print(&b, " \xc2\xb7 ");
+        print(&b, f->version);
+    }
+    print(&b, " \xc2\xb7 ");
+    print(&b, (i64)s->nmember);
+    print(&b, " files");
+    return finish(&b);
+}

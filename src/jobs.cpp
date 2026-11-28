@@ -21,6 +21,15 @@ enum : i32 {
     JOB_SAVE,      // s[0] path, ref a blob: save it in the data folder
     JOB_SCAN,      // ref a library, s[0] root, s[1] OSes, s[2] languages,
                    //   n[0] no extras: a scan snapshot
+    JOB_LOGIN,     // s[0] a login code: sign in, saving token.json
+    JOB_ICON,      // s[0] image URL, n[0] game id: its icon, from
+                   //   cache/icons/<id>.png or fetched into it, as
+                   //   ICON_PX square RGBA pixels
+};
+
+enum : i32 {
+    ICON_PX  = 64,       // pixels on a side, twice its logical size
+    ICON_MAX = 1<<20,    // bytes of PNG
 };
 
 enum : iz {
@@ -188,6 +197,68 @@ static void jobscan(Worker *w, Arena *a, JobSpec *j, JobOut *o)
     o->snap = s;
 }
 
+// Only GOG's image servers, over https: https://images-N.gog-statics.com/
+static b32 iconurlok(Str url)
+{
+    Str pre = "https://images-";
+    if (!startswith(url, pre)) {
+        return 0;
+    }
+    Str rest = cuthead(url, pre.len);
+    iz  n    = 0;
+    for (; n<rest.len && digit(rest[n]); n++) {}
+    rest = cuthead(rest, n);
+    if (!n || n>2 || !startswith(rest, ".gog-statics.com/")) {
+        return 0;
+    }
+    for (iz i = 0; i < url.len; i++) {
+        u8 c = url[i];
+        if (c<=' ' || c>=0x7f || c=='\\') return 0;
+    }
+    return endswith(url, ".png");
+}
+
+static Str iconpath(App *app, Arena *a, i64 id)
+{
+    Buf b(a, 128);
+    print(&b, app->datadir);
+    print(&b, "/cache/icons/");
+    print(&b, id);
+    print(&b, ".png");
+    return finish(&b);
+}
+
+static void jobicon(Worker *w, Arena *a, JobSpec *j, JobOut *o)
+{
+    App *app  = w->e->app;
+    Str  path = iconpath(app, a, j->n[0]);
+    o->n[0]   = j->n[0];  // the game, failed or not
+    Str  png  = os_read(app->os, a, path, ICON_MAX);
+    if (!png.data || !ispng(png)) {
+        if (!iconurlok(j->s[0])) {
+            o->err = "not an image address of GOG's";
+            return;
+        }
+        HttpReq req = {};
+        req.method  = "GET";
+        req.url     = j->s[0];
+        HttpResp r  = fetch(app->os, a, req, ICON_MAX, &w->cancel);
+        if (r.err.data || r.status!=200 || !ispng(r.body)) {
+            o->err = r.err.data ? r.err : Str{"not a PNG"};
+            return;
+        }
+        png = r.body;
+        savefile(app, *a, path, png);  // else fetched again next time
+    }
+    Image img = decodepng(a, png);
+    if (img.err.data) {
+        o->err = img.err;
+        return;
+    }
+    o->data = {resample(a, img, ICON_PX), (iz)ICON_PX*ICON_PX*4};
+    o->ok   = 1;
+}
+
 static JobOut runjob(Worker *w, Arena *a, JobSpec *j)
 {
     JobOut o = {};
@@ -208,6 +279,12 @@ static JobOut runjob(Worker *w, Arena *a, JobSpec *j)
         o.err = o.ok ? Str{} : concat(a, "could not save ", j->s[0]);
         break;
     case JOB_SCAN:    jobscan(w, a, j, &o);    break;
+    case JOB_ICON:    jobicon(w, a, j, &o);    break;
+    case JOB_LOGIN:
+        o.err = tokenlogin(app, *a, j->s[0]);
+        o.err = o.err.data ? o.err : Str{};
+        o.ok  = !o.err.data;
+        break;
     default:
         o.err = "unknown job";
     }

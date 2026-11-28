@@ -213,16 +213,21 @@ static Str const AUTH_URL      =
     "&response_type=code&layout=client2";
 
 // The login code from the address of the page GOG redirects to after a
-// successful sign-in, or null if the text isn't one.
+// successful sign-in, or null if the text isn't one. Real codes are a
+// few hundred bytes, so a longer one is refused (it must fit a job).
 static Str logincode(Arena *a, Str text)
 {
+    enum { CODE_MAX = 1024 };
     text = trim(text);
     if (!startswith(text, "https://embed.gog.com/on_login_success") &&
         !startswith(text, "https://www.gog.com/on_login_success")) {
         return {};
     }
     Str code = queryparam(text, "code");
-    return code.len ? urldecode(a, code, 1) : Str{};
+    if (!code.len || code.len>CODE_MAX) {
+        return {};
+    }
+    return urldecode(a, code, 1);
 }
 
 static Token parsetoken(Arena *perm, Str src, i64 now)
