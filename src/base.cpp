@@ -67,6 +67,16 @@ static u8 *allocbytes(Arena *a, iz count)
     return r;
 }
 
+// Take a block of the arena as an arena of its own, for temporaries
+// that must not overlap what the arena allocates next.
+static Arena carve(Arena *a, iz cap)
+{
+    Arena r = {};
+    r.beg = (byte *)allocbytes(a, cap);
+    r.end = r.beg + cap;
+    return r;
+}
+
 static void copybytes(void *dst, void *src, iz len)
 {
     assert(len >= 0);  // also tells GCC, lest it warn of a huge memcpy
@@ -224,6 +234,11 @@ static b32 equalfold(Str a, Str b)
     return 1;
 }
 
+static b32 endswithfold(Str s, Str suffix)
+{
+    return s.len>=suffix.len && equalfold(taketail(s, suffix.len), suffix);
+}
+
 static Str trimleft(Str s)
 {
     for (; s.len && whitespace(*s.data); s.data++, s.len--) {}
@@ -246,6 +261,24 @@ static Str clone(Arena *a, Str s)
     Str r = s;
     r.data = allocbytes(a, s.len);
     copybytes(r.data, s.data, s.len);
+    return r;
+}
+
+// Like clone, but a null string stays null, keeping "absent" distinct
+// from "empty".
+static Str keep(Arena *a, Str s)
+{
+    return s.data ? clone(a, s) : s;
+}
+
+// A copy with ASCII letters in lowercase, for comparing names the way
+// Windows file systems do (but only for ASCII).
+static Str foldcase(Arena *a, Str s)
+{
+    Str r = clone(a, s);
+    for (iz i = 0; i < r.len; i++) {
+        r[i] = lowercase(r[i]);
+    }
     return r;
 }
 

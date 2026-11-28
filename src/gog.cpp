@@ -1,0 +1,585 @@
+// GOG: URLs, sign-in, cached API requests, and resolving downloads
+// This is free and unencumbered software released into the public domain.
+
+
+// URL helpers
+
+static b32 unreserved(u8 c)
+{
+    return alnum(c) || c=='-' || c=='.' || c=='_' || c=='~';
+}
+
+static Str urlencode(Arena *a, Str s)
+{
+    Buf b(a, s.len*3);
+    for (iz i = 0; i < s.len; i++) {
+        if (unreserved(s[i])) {
+            putbyte(&b, s[i]);
+        } else {
+            putbyte(&b, '%');
+            printhex(&b, s[i], 2);
+        }
+    }
+    a->beg = (byte *)(b.data + b.len);  // return the unused tail
+    return finish(&b);
+}
+
+static i32 hexval(u8 c)
+{
+    if (digit(c))         return c - '0';
+    if (c>='a' && c<='f') return c - 'a' + 10;
+    if (c>='A' && c<='F') return c - 'A' + 10;
+    return -1;
+}
+
+// Decode percent escapes, and with form, also '+' as a space (query
+// strings, but not paths).
+static Str urldecode(Arena *a, Str s, b32 form)
+{
+    Str r  = {};
+    r.data = allocbytes(a, s.len);
+    for (iz i = 0; i < s.len; i++) {
+        u8 c = s[i];
+        if (c=='%' && i+2<s.len && hexval(s[i+1])>=0 && hexval(s[i+2])>=0) {
+            c = (u8)(hexval(s[i+1])<<4 | hexval(s[i+2]));
+            i += 2;
+        } else if (c=='+' && form) {
+            c = ' ';
+        }
+        r.data[r.len++] = c;
+    }
+    a->beg = (byte *)(r.data + r.len);
+    return r;
+}
+
+// The raw value of a query parameter in a URL, or null if absent.
+static Str queryparam(Str url, Str name)
+{
+    Cut c = cut(url, '?');
+    if (!c.ok) {
+        return {};
+    }
+    Str q = cut(c.tail, '#').head;
+    while (q.len) {
+        Cut amp = cut(q, '&');
+        Cut eq  = cut(amp.head, '=');
+        if (eq.head == name) {
+            return eq.tail;
+        }
+        q = amp.tail;
+    }
+    return {};
+}
+
+// Last path component of a URL, without its query.
+static Str urlbasename(Str url)
+{
+    Str path = cut(cut(url, '?').head, '#').head;
+    iz  i    = path.len;
+    for (; i>0 && path[i-1]!='/'; i--) {}
+    return cuthead(path, i);
+}
+
+// The host of an https URL, or null for anything else.
+static Str urlhost(Str url)
+{
+    if (!startswith(url, "https://")) {
+        return {};
+    }
+    Str rest = cuthead(url, 8);
+    iz  i    = 0;
+    for (; i<rest.len && rest[i]!='/' && rest[i]!='?' && rest[i]!=':'; i++) {}
+    return takehead(rest, i);
+}
+
+// Does this https URL belong to GOG, so that it may see the token?
+static b32 goghost(Str url)
+{
+    Str host = urlhost(url);
+    return host=="gog.com" || endswith(host, ".gog.com");
+}
+
+
+// GOG authentication
+//
+// GOG issues no credentials to third parties, so like every other tool
+// magog signs in as the Galaxy client. That client may only redirect to
+// a page on embed.gog.com, never to a local listener, so the user copies
+// that page's address once signed in, and magog takes the code from the
+// clipboard (or from the command line).
+
+static Str const CLIENT_ID     = "46899977096215655";
+static Str const CLIENT_SECRET =
+    "9d85c43b1482497dbbce61f6e4aa173a433796eeae2ca8c5f6129f2dc4de46d9";
+static Str const REDIRECT_URI  = "https://embed.gog.com/on_login_success?origin=client";
+static Str const AUTH_URL      =
+    "https://auth.gog.com/auth?client_id=46899977096215655"
+    "&redirect_uri=https%3A%2F%2Fembed.gog.com%2Fon_login_success%3Forigin%3Dclient"
+    "&response_type=code&layout=client2";
+
+// The login code from the address of the page GOG redirects to after a
+// successful sign-in, or null if the text isn't one.
+static Str logincode(Arena *a, Str text)
+{
+    text = trim(text);
+    if (!startswith(text, "https://embed.gog.com/on_login_success") &&
+        !startswith(text, "https://www.gog.com/on_login_success")) {
+        return {};
+    }
+    Str code = queryparam(text, "code");
+    return code.len ? urldecode(a, code, 1) : Str{};
+}
+
+static Token parsetoken(Arena *perm, Str src, i64 now)
+{
+    Token   t   = {};
+    JsonDoc doc = jsonparse(perm, src);
+    t.access  = jsonstr(jsonget(doc.root, "access_token"));
+    t.refresh = jsonstr(jsonget(doc.root, "refresh_token"));
+    t.userid  = jsonstr(jsonget(doc.root, "user_id"));
+    i64 abs   = jsonint(jsonget(doc.root, "magog_expires"), 0);
+    i64 rel   = jsonint(jsonget(doc.root, "expires_in"), 0);
+    t.expires = abs ? abs : now + rel*1000;
+    return t;
+}
+
+static Str rendertoken(Arena *a, Token t)
+{
+    Buf     b(a);
+    JsonOut w = {&b};
+    putobject(&w);
+    putstrkey(&w, "access_token",  t.access);
+    putstrkey(&w, "refresh_token", t.refresh);
+    putstrkey(&w, "user_id",       t.userid);
+    putintkey(&w, "magog_expires", t.expires);
+    putend(&w);
+    putbyte(&b, '\n');
+    return finish(&b);
+}
+
+// Exchange a login code (grant "authorization_code") or a refresh token
+// (grant "refresh_token") for a new token, saving it. 0 on failure.
+static b32 tokenrequest(App *app, Arena scratch, Str grant, Str value)
+{
+    Buf u(&scratch);
+    print(&u, "https://auth.gog.com/token?client_id=");
+    print(&u, CLIENT_ID);
+    print(&u, "&client_secret=");
+    print(&u, CLIENT_SECRET);
+    print(&u, "&grant_type=");
+    print(&u, grant);
+    if (grant == "authorization_code") {
+        print(&u, "&code=");
+        print(&u, urlencode(&scratch, value));
+        print(&u, "&redirect_uri=");
+        print(&u, urlencode(&scratch, REDIRECT_URI));
+    } else {
+        print(&u, "&refresh_token=");
+        print(&u, urlencode(&scratch, value));
+    }
+
+    HttpReq req = {};
+    req.method   = "GET";
+    req.url      = finish(&u);
+    req.maxbytes = 1<<16;
+    HttpResp r = os_http(app->os, &scratch, req);
+    __atomic_fetch_add(&app->requests, 1, __ATOMIC_RELAXED);
+    if (r.err.data || r.status!=200) {
+        print(app->err, "magog: token request failed: ");
+        print(app->err, r.err.data ? r.err : Str{"HTTP status "});
+        if (!r.err.data) print(app->err, (i64)r.status);
+        putbyte(app->err, '\n');
+        return 0;
+    }
+
+    Token t = parsetoken(&scratch, r.body, os_time(app->os));
+    if (!t.access.len || !t.refresh.len) {
+        print(app->err, "magog: token response lacks a token\n");
+        return 0;
+    }
+    if (!savefile(app, scratch, tokenpath(app, &scratch), rendertoken(&scratch, t))) {
+        print(app->err, "magog: could not save the token\n");
+        return 0;
+    }
+    return 1;
+}
+
+// Load the saved token into app->token. With renew, refresh it first if
+// it's about to expire, and report a missing one. 0 if there is none or
+// it can't be refreshed.
+static b32 loadtoken(App *app, Arena *perm, b32 renew)
+{
+    Str path = tokenpath(app, perm);
+    Str src  = os_read(app->os, perm, path, 1<<16);
+    if (!src.data) {
+        if (renew) print(app->err, "magog: not signed in, run: magog login\n");
+        return 0;
+    }
+    i64   now = os_time(app->os);
+    Token t   = parsetoken(perm, src, now);
+    // Renew unless nearly an hour is left, so that no run, however long,
+    // outlives its token: workers never refresh it themselves.
+    if (renew && t.expires-now < 50*60*1000) {
+        if (!tokenrequest(app, *perm, "refresh_token", t.refresh)) {
+            print(app->err, "magog: could not renew the session, run: magog login\n");
+            return 0;
+        }
+        src = os_read(app->os, perm, path, 1<<16);
+        t   = parsetoken(perm, src, now);
+    }
+    app->token = t;
+    return 1;
+}
+
+
+// Cached API requests
+//
+// Each response body is saved under cache/ named after its URL. A cached
+// response younger than maxage is used without asking GOG; an older one
+// is still used when GOG can't be reached.
+
+enum : i64 {
+    MINUTE = 60*1000,
+    HOUR   = 60*MINUTE,
+    MAXAGE = 24*HOUR,  // before a listing is fetched again
+};
+
+static HttpResp gogget(App *app, Arena *perm, Str url, iz maxbytes)
+{
+    if (!goghost(url)) {
+        HttpResp r = {};
+        r.err = "refusing to send the token outside gog.com";
+        return r;
+    } else if (!app->token.access.len) {
+        HttpResp r = {};
+        r.err = "not signed in";
+        return r;
+    }
+    Buf h(perm);
+    print(&h, "Authorization: Bearer ");
+    print(&h, app->token.access);
+    print(&h, "\r\n");
+    HttpReq req  = {};
+    req.method   = "GET";
+    req.url      = url;
+    req.headers  = finish(&h);
+    req.maxbytes = maxbytes;
+    __atomic_fetch_add(&app->requests, 1, __ATOMIC_RELAXED);
+    return os_http(app->os, perm, req);
+}
+
+// A GOG API response, from the cache when fresh enough. Null on failure.
+static Str cachedget(App *app, Arena *perm, Str url, i64 maxage)
+{
+    Str  path = cachepath(app, perm, url);
+    Stat st   = os_stat(app->os, *perm, path);
+    i64  now  = os_time(app->os);
+    if (st.exists && now-st.mtime<maxage) {
+        Str body = os_read(app->os, perm, path, 1<<26);
+        if (body.data) return body;
+    }
+
+    HttpResp r = gogget(app, perm, url, 1<<26);
+    if (!r.err.data && r.status==200) {
+        savefile(app, *perm, path, r.body);
+        return r.body;
+    }
+
+    print(app->err, "magog: ");
+    print(app->err, url);
+    print(app->err, ": ");
+    if (r.err.data) {
+        print(app->err, r.err);
+    } else {
+        print(app->err, "HTTP status ");
+        print(app->err, (i64)r.status);
+    }
+    if (st.exists) {
+        print(app->err, " (using stale cache)");
+    }
+    putbyte(app->err, '\n');
+    return st.exists ? os_read(app->os, perm, path, 1<<26) : Str{};
+}
+
+// One page of the owned products list, counting from 1.
+static Str listingurl(Arena *a, i64 page)
+{
+    Buf u(a);
+    print(&u, "https://embed.gog.com/account/getFilteredProducts"
+              "?mediaType=1&sortBy=title&page=");
+    print(&u, page);
+    return finish(&u);
+}
+
+static Str detailsurl(Arena *a, i64 id)
+{
+    Buf u(a);
+    print(&u, "https://embed.gog.com/account/gameDetails/");
+    print(&u, id);
+    print(&u, ".json");
+    return finish(&u);
+}
+
+
+// Resolving downloads
+//
+// A manualUrl redirects once to a signed CDN URL whose last component
+// is the file name. Installers have a checksum XML beside it (the same
+// URL plus ".xml") with the exact size, the MD5, and an MD5 per 10 MiB
+// chunk. Extras have none, so their size comes from the CDN's answer to
+// a HEAD request. Results are cached per manualUrl, and trusted while
+// GOG still lists the same version and stated size.
+
+// The value of a header, by case-insensitive name, or null.
+static Str header(Str headers, Str name)
+{
+    while (headers.len) {
+        Cut line = cut(headers, '\n');
+        Cut kv   = cut(line.head, ':');
+        if (kv.ok && equalfold(trim(kv.head), name)) {
+            return trim(kv.tail);
+        }
+        headers = line.tail;
+    }
+    return {};
+}
+
+// Decode the XML entities GOG uses in attribute values.
+static Str xmlunescape(Arena *a, Str s)
+{
+    if (!cut(s, '&').ok) {
+        return s;
+    }
+    static struct { Str ent; u8 c; } table[] = {
+        {"&amp;", '&'}, {"&lt;", '<'}, {"&gt;", '>'},
+        {"&quot;", '"'}, {"&apos;", '\''},
+    };
+    Buf b(a, s.len);
+    for (iz i = 0; i < s.len;) {
+        b32 done = 0;
+        for (iz k = 0; k<countof(table) && !done; k++) {
+            if (startswith(cuthead(s, i), table[k].ent)) {
+                putbyte(&b, table[k].c);
+                i += table[k].ent.len;
+                done = 1;
+            }
+        }
+        if (!done) {
+            putbyte(&b, s[i++]);
+        }
+    }
+    a->beg = (byte *)(b.data + b.len);
+    return finish(&b);
+}
+
+// An attribute of the first element of an XML document, or null.
+static Str xmlattr(Arena *a, Str xml, Str name)
+{
+    Str tag = cut(cut(xml, '<').tail, '>').head;
+    for (iz i = 0; i+name.len+2 <= tag.len; i++) {
+        if ((i==0 || whitespace(tag[i-1])) &&
+                startswith(cuthead(tag, i), name) &&
+                tag[i+name.len]=='=' && tag[i+name.len+1]=='"') {
+            Str val = cut(cuthead(tag, i+name.len+2), '"').head;
+            return xmlunescape(a, val);
+        }
+    }
+    return {};
+}
+
+// What resolving one manualUrl found.
+struct Resolved {
+    Str filename;
+    Str md5;     // of the whole file, from the checksum XML
+    i64 bytes;   // exact size, or -1 if unknown
+    i32 chunks;  // in the checksum XML, of 10 MiB each
+    Str err;     // why it could not be resolved
+    b32 ok;
+};
+
+// One download to resolve, as GOG lists it.
+struct ResolveJob {
+    Str      url;      // manualUrl, relative to embed.gog.com
+    Str      version;
+    Str      size;     // as GOG states it
+    b32      extra;
+    Resolved r;
+};
+
+// The cached record of a download, if GOG still lists the same version
+// and stated size.
+static Resolved loadresolved(App *app, Arena *perm, Str url, Str version, Str size)
+{
+    Resolved r   = {};
+    r.bytes      = -1;
+    Str      src = os_read(app->os, perm, filecache(app, perm, url, ".json"), 1<<16);
+    if (!src.data) {
+        return r;
+    }
+    Json *j = jsonparse(perm, src).root;
+    if (jsonstr(jsonget(j, "version"))!=version ||
+            jsonstr(jsonget(j, "size"))!=size) {
+        return r;  // GOG changed the file since
+    }
+    r.filename = jsonstr(jsonget(j, "filename"));
+    r.bytes    = jsonint(jsonget(j, "bytes"), -1);
+    r.md5      = jsonstr(jsonget(j, "md5"));
+    r.chunks   = (i32)jsonint(jsonget(j, "chunks"), 0);
+    r.ok       = r.filename.len > 0;
+    return r;
+}
+
+static void saveresolved(App *app, Arena scratch, ResolveJob *job)
+{
+    Buf     b(&scratch);
+    JsonOut w = {&b};
+    putobject(&w);
+    putstrkey(&w, "url",      job->url);
+    putstrkey(&w, "version",  job->version);
+    putstrkey(&w, "size",     job->size);
+    putstrkey(&w, "filename", job->r.filename);
+    putintkey(&w, "bytes",    job->r.bytes);
+    putstrkey(&w, "md5",      job->r.md5);
+    putintkey(&w, "chunks",   job->r.chunks);
+    putend(&w);
+    putbyte(&b, '\n');
+    Str path = filecache(app, &scratch, job->url, ".json");
+    savefile(app, scratch, path, finish(&b));
+}
+
+// Resolve one download, from the cache or the network. Results go in
+// perm; errors are recorded in job->r.err.
+static void resolve(App *app, Arena *perm, Arena scratch, ResolveJob *job, b32 force)
+{
+    if (!force) {
+        Resolved c = loadresolved(app, perm, job->url, job->version, job->size);
+        if (c.ok) {
+            job->r = c;
+            return;
+        }
+    }
+
+    Resolved *d = &job->r;
+    *d       = {};
+    d->bytes = -1;
+    if (!startswith(job->url, "/") || startswith(job->url, "//")) {
+        d->err = "unexpected manualUrl";
+        return;
+    }
+    Str      url = concat(&scratch, "https://embed.gog.com", job->url);
+    HttpResp r   = gogget(app, &scratch, url, 1<<16);
+    if (r.err.data || r.status/100!=3 || !r.location.len) {
+        d->err = r.err.data ? clone(perm, r.err) : Str{"no redirect to the CDN"};
+        return;
+    }
+    Str cdn = r.location;
+    d->filename = urldecode(perm, urlbasename(cdn), 0);
+    d->bytes    = -1;
+
+    if (!job->extra) {
+        HttpReq req  = {};
+        req.method   = "GET";
+        req.url      = concat(&scratch, cdn, ".xml");
+        req.maxbytes = 1<<22;
+        __atomic_fetch_add(&app->requests, 1, __ATOMIC_RELAXED);
+        HttpResp x = os_http(app->os, &scratch, req);
+        if (!x.err.data && x.status==200) {
+            Str name = xmlattr(&scratch, x.body, "name");
+            Int size = parseint(xmlattr(&scratch, x.body, "total_size"));
+            Int n    = parseint(xmlattr(&scratch, x.body, "chunks"));
+            if (name.len) d->filename = clone(perm, name);
+            if (size.ok)  d->bytes    = size.val;
+            if (n.ok)     d->chunks   = (i32)n.val;
+            d->md5 = clone(perm, xmlattr(&scratch, x.body, "md5"));
+            savefile(app, scratch, filecache(app, &scratch, job->url, ".xml"), x.body);
+        }
+    }
+
+    if (d->bytes < 0) {
+        HttpReq req  = {};
+        req.method   = "HEAD";
+        req.url      = cdn;
+        req.maxbytes = 1<<16;
+        __atomic_fetch_add(&app->requests, 1, __ATOMIC_RELAXED);
+        HttpResp h = os_http(app->os, &scratch, req);
+        if (!h.err.data && h.status==200) {
+            Int n = parseint(header(h.headers, "Content-Length"));
+            d->bytes = n.ok ? n.val : -1;
+        }
+    }
+
+    d->ok = 1;
+    saveresolved(app, scratch, job);
+}
+
+struct Pool {
+    App          *app;
+    ResolveJob  **jobs;
+    iz            njobs;
+    iz            next;      // atomic: next job to take
+    iz            done;      // atomic: jobs finished
+    b32           force;
+    Arena        *perms;     // one per worker
+    Arena        *scratches; // one per worker
+};
+
+static void worker(void *arg, i32 id)
+{
+    Pool *p = (Pool *)arg;
+    for (;;) {
+        iz i = __atomic_fetch_add(&p->next, 1, __ATOMIC_RELAXED);
+        if (i >= p->njobs) {
+            return;
+        }
+        resolve(p->app, p->perms+id, p->scratches[id], p->jobs[i], p->force);
+        iz n = __atomic_add_fetch(&p->done, 1, __ATOMIC_RELAXED);
+        if (n%100==0 || n==p->njobs) {
+            u8  tmp[64];
+            Buf b  = {};
+            b.data = tmp;
+            b.cap  = countof(tmp);
+            print(&b, (i64)n);
+            putbyte(&b, '/');
+            print(&b, (i64)p->njobs);
+            putbyte(&b, '\n');
+            os_print(p->app->os, 2, finish(&b));
+        }
+    }
+}
+
+// Resolve every job in parallel, reporting the failures. Results are
+// allocated in perm.
+static iz resolveall(App *app, Arena *perm, Slice<ResolveJob *> jobs, b32 force, i32 nworkers)
+{
+    // Split the remaining memory among the workers
+    Pool p = {};
+    p.app       = app;
+    p.jobs      = jobs.data;
+    p.njobs     = jobs.len;
+    p.force     = force;
+    p.perms     = alloc<Arena>(perm, nworkers);
+    p.scratches = alloc<Arena>(perm, nworkers);
+    iz share = (perm->end - perm->beg) / 2 / nworkers;
+    for (i32 i = 0; i < nworkers; i++) {
+        Arena *a = &p.perms[i];
+        a->beg = (byte *)allocbytes(perm, share);
+        a->end = a->beg + share/2;
+        p.scratches[i].beg = a->end;
+        p.scratches[i].end = a->beg + share;
+    }
+    os_parallel(app->os, nworkers, worker, &p);
+
+    iz failed = 0;
+    for (iz i = 0; i < jobs.len; i++) {
+        ResolveJob *j = jobs[i];
+        if (!j->r.ok) {
+            failed++;
+            print(app->err, "magog: ");
+            print(app->err, j->url);
+            print(app->err, ": ");
+            print(app->err, j->r.err);
+            putbyte(app->err, '\n');
+        }
+    }
+    return failed;
+}
