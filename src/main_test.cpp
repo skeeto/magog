@@ -288,6 +288,7 @@ static Str istr(Arena *a, i64 v)
 
 #include "test/md5_test.cpp"
 #include "test/config_test.cpp"
+#include "test/gog_test.cpp"
 #include "test/library_test.cpp"
 #include "test/safefs_test.cpp"
 #include "test/state_test.cpp"
@@ -302,6 +303,7 @@ int main()
 
     test_md5(&t);
     test_config(&t);
+    test_goghost(&t);
     test_safename(&t);
     test_resolvenames(&t);
     test_sets(&t);

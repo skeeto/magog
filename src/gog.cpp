@@ -92,11 +92,13 @@ static Str urlhost(Str url)
     return takehead(rest, i);
 }
 
-// Does this https URL belong to GOG, so that it may see the token?
+// May this URL see the bearer token? Only GOG's two API hosts, spelled
+// exactly, with nothing (port, user info, fragment) between the host and
+// the path. CDN hosts never get it.
 static b32 goghost(Str url)
 {
-    Str host = urlhost(url);
-    return host=="gog.com" || endswith(host, ".gog.com");
+    return startswith(url, "https://embed.gog.com/") ||
+           startswith(url, "https://api.gog.com/");
 }
 
 

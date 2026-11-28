@@ -130,7 +130,7 @@ static i32 cmdget(App *app, Arena scratch, Slice<Str> args)
     }
     Str url = args[2];
     if (!goghost(url)) {
-        print(app->err, "magog: only https://*.gog.com URLs get the token\n");
+        print(app->err, "magog: only https://embed.gog.com/ and https://api.gog.com/ get the token\n");
         return 1;
     }
     if (!loadtoken(app, &scratch, 1)) {
