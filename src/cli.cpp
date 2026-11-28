@@ -14,6 +14,14 @@ static void usage(Out *o)
         "  version           print the version and build\n"
         "  selftest DIR      check the platform in DIR, in the temporary folder\n"
         "  probe MANUALURL   how GOG's CDN answers ranged requests for a file\n"
+        "  allow [GAME...]   let magog change the library folder (--yes),\n"
+        "                    only those game folders if given; --off undoes\n"
+        "  plan [SEL...]     what fetching would do (default: updates missing)\n"
+        "  fetch SEL...      queue and download: updates, missing, a game's\n"
+        "                    slug, a file name, or a manualUrl\n"
+        "  queue [CMD]       list, resume, pause, remove ID, retry ID, clear-done\n"
+        "  verify SEL...     check files against GOG's checksums (all: every one)\n"
+        "  ignore KEY        leave a game or file out of updates (--undo)\n"
         #if MAGOG_DEBUG
         "  fixture DIR       a test library and data folder in DIR, a new\n"
         "                    folder in the temporary folder (Debug builds)\n"
@@ -25,6 +33,8 @@ static void usage(Out *o)
         "  -x                skip extras\n"
         "  -j N              parallel requests (default: 8)\n"
         "  -v                list every file, not only differences (scan)\n"
+        "  --root DIR        the library folder (default: the first allowed)\n"
+        "  --yes, --force    confirm allow; allow a doubtful folder\n"
         "  --datadir DIR     keep data in DIR, not in LOCALAPPDATA/magog\n"
         "  --tokendir DIR    keep the sign-in in DIR, not in the data folder\n"
     );
@@ -33,8 +43,14 @@ static void usage(Out *o)
 struct Opts {
     Slice<Str> args;   // positional, after the command
     Filter     filter;
+    Str        root;   // --root
     i32        jobs;
-    b32        force;
+    b32        jobsset;
+    b32        force;  // -f
+    b32        sure;   // --force
+    b32        yes;
+    b32        off;
+    b32        undo;
     b32        verbose;
     b32        ok;
 };
@@ -49,6 +65,16 @@ static Opts parseopts(Arena *a, Out *err, Slice<Str> args)
         b32  more = i+1 < args.len;
         if (arg == "-f") {
             o.force = 1;
+        } else if (arg=="--root" && more) {
+            o.root = args[++i];
+        } else if (arg == "--yes") {
+            o.yes = 1;
+        } else if (arg == "--force") {
+            o.sure = 1;
+        } else if (arg == "--off") {
+            o.off = 1;
+        } else if (arg == "--undo") {
+            o.undo = 1;
         } else if (arg == "-v") {
             o.verbose = 1;
         } else if (arg == "-x") {
@@ -67,7 +93,8 @@ static Opts parseopts(Arena *a, Out *err, Slice<Str> args)
                 putbyte(err, '\n');
                 return o;
             }
-            o.jobs = (i32)n.val;
+            o.jobs    = (i32)n.val;
+            o.jobsset = 1;
         } else if (arg.len>1 && arg[0]=='-') {
             print(err, "magog: unknown option: ");
             print(err, arg);
@@ -624,6 +651,8 @@ static Slice<Str> takedatadir(Arena *a, App *app, Slice<Str> args)
     return r;
 }
 
+#include "commands.cpp"
+
 #if MAGOG_GUI
 // Whether these arguments open the window: none, "gui", or options
 // alone, as gui_main takes them. --datadir and --tokendir, with their
@@ -701,6 +730,18 @@ static i32 app_main(Os *os, Arena a, Slice<Str> args)
         r = cmdselftest(&app, a, args);
     } else if (cmd == "probe") {
         r = cmdprobe(&app, a, args);
+    } else if (cmd == "allow") {
+        r = cmdallow(&app, a, &o);
+    } else if (cmd == "plan") {
+        r = cmdplan(&app, a, &o);
+    } else if (cmd == "fetch") {
+        r = cmdfetch(&app, a, &o);
+    } else if (cmd == "queue") {
+        r = cmdqueue(&app, a, &o);
+    } else if (cmd == "verify") {
+        r = cmdverify(&app, a, &o);
+    } else if (cmd == "ignore") {
+        r = cmdignore(&app, a, &o);
     #if MAGOG_DEBUG
     } else if (cmd == "fixture") {
         r = cmdfixture(&app, a, args);

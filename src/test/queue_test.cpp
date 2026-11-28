@@ -1,0 +1,654 @@
+// The coordinator over a small library and a fake CDN: adding sets from
+// the view, the whole path to a placed set, a reissue with a checked
+// sibling, a crash and the reconcile after it, pause, remove, de-dup,
+// and queue.json across a restart.
+
+struct QWorld {
+    Arena     *a;
+    Os        *os;
+    App       *app;
+    Fs        *fs;
+    Engine    *e;
+    QueueTask *q;
+    Library    lib;
+    Scan       scan;
+    View       view;
+    Arena      viewmem;  // each qview's, reused
+};
+
+// A file GOG offers: its record, its XML, and the CDN's routes for it.
+static void qfile(QWorld *w, Str url, Str version, Str slug, Str name, Str body)
+{
+    Arena     *m = &w->os->mem;
+    Str        sum = md5hex(m, md5(body));
+    ResolveJob j = {};
+    j.url        = url;
+    j.version    = version;
+    j.size       = "1 MB";
+    j.r.filename = name;
+    j.r.bytes    = body.len;
+    j.r.md5      = sum;
+    j.r.ok       = 1;
+    saveresolved(w->app, carve(w->a, 1<<20), &j);
+    vput(w->os, xmlpath(w->app, m, sum), xxml(m, name, body));
+
+    Str cdn = concat(m, concat(m, concat(m, concat(m, "https://cdn.test/", slug), "/"), name), "?sig=1");
+    Str xml = concat(m, concat(m, concat(m, concat(m, "https://cdn.test/", slug), "/"), name), ".xml?sig=1");
+    VRoute *e = vroute(w->os, "GET", concat(m, "https://embed.gog.com", url), 302, "");
+    e->location = cdn;
+    VRoute *h = vroute(w->os, "HEAD", cdn, 200, body);
+    h->autohead  = 1;
+    h->validator = "\"v1\"";
+    vroute(w->os, "GET", xml, 200, xxml(m, name, body));
+    VRoute *g = vroute(w->os, "GET", cdn, 200, body);
+    g->ranges        = 1;
+    g->ignoreifrange = 1;
+    g->autohead      = 1;
+    g->validator     = "\"v1\"";
+}
+
+// A new process: App, folder, engine and coordinator, with the queue
+// loaded. The old ones are abandoned, as a crash would leave them.
+static void qrestart(QWorld *w, Str faults)
+{
+    w->app = xapp(w->a, w->os);
+    LibConfig c = {};
+    c.root     = "/lib";
+    c.rootid   = os_fileid(w->os, *w->a, "/lib");
+    c.writable = 1;
+    w->fs = libfs(w->app, w->a, &c);
+    if (faults.len) {
+        w->fs->faults  = alloc<Faults>(w->a);
+        *w->fs->faults = parsefaults(w->a, faults);
+    }
+    i32 counts[POOL_COUNT] = {};
+    counts[POOL_XFER] = 2;
+    counts[POOL_BULK] = 1;
+    counts[POOL_DISK] = 1;
+    w->e = newengine(w->app, counts, 0);
+    w->q = newqueue(w->app, w->e, w->fs, w->a);
+    queueload(w->q);
+}
+
+// Shut down cleanly: every region back.
+static void qstop(QWorld *w)
+{
+    w->q->quitting = 1;
+    enginequit(w->e, *w->a);
+    endqueue(w->q);
+}
+
+static void qview(QWorld *w)
+{
+    if (!w->viewmem.beg) {
+        w->viewmem = carve(w->a, (iz)48<<20);
+    }
+    Arena a       = w->viewmem;
+    Arena scratch = carve(&a, (iz)4<<20);
+    w->lib  = fixbuild(w->app, &a);
+    Filter none = {};
+    w->scan = scanfolder(w->os, &a, scratch, &w->lib, &none, "/lib");
+    ViewFilter flt = defaultfilter(&a);
+    w->view = computeview(&a, &w->lib, &w->scan, &flt);
+}
+
+static Str const Q_ALPHA = "/downloads/alpha/en1installer0";
+static Str const Q_ALPHA1= "/downloads/alpha/en1installer1";
+static Str const Q_BETA  = "/downloads/beta/en1installer0";
+
+static QWorld *qworld(Arena *a)
+{
+    QWorld *w = alloc<QWorld>(a);
+    w->a  = a;
+    w->os = newos(a, (iz)160<<20);
+    w->os->regionmax = (iz)48<<20;
+    w->os->piece     = (iz)1<<20;
+    vmkdir(w->os, "/lib");
+    w->app = xapp(a, w->os);
+    fixlisting(w->app,
+        R"({"id":1,"slug":"alpha","title":"Alpha"},)"
+        R"({"id":2,"slug":"beta","title":"Beta"})"
+    );
+    fixdetails(w->app, 1, R"({"downloads":[["English",{"windows":[)"
+        R"({"manualUrl":"/downloads/alpha/en1installer0","name":"Alpha","version":"2","size":"1 MB"},)"
+        R"({"manualUrl":"/downloads/alpha/en1installer1","name":"Alpha","version":"2","size":"1 MB"}]}]],)"
+        R"("extras":[],"dlcs":[]})");
+    fixdetails(w->app, 2, R"({"downloads":[["English",{"windows":[)"
+        R"({"manualUrl":"/downloads/beta/en1installer0","name":"Beta","version":"1","size":"1 MB"}]}]],)"
+        R"("extras":[],"dlcs":[]})");
+    return w;
+}
+
+// Pump until nothing runs and nothing waits, or steps run out. Held
+// items are waited for on the fake clock.
+static i32 qrun(QWorld *w, i32 steps)
+{
+    i32 i = 0;
+    for (; i < steps; i++) {
+        queuefeed(w->q);
+        if (!w->q->t.pending) {
+            i64 at = queuewake(w->q);
+            if (!at) {
+                break;
+            }
+            i64 now = os_time(w->os);
+            w->os->now += at>now ? at-now : 1;
+            continue;
+        }
+        enginepump(w->e, 0);
+    }
+    queuefeed(w->q);
+    return i;
+}
+
+static Slice<i32> qsets(QWorld *w, Str url)
+{
+    Slice<i32> r = {};
+    for (iz fi = 0; fi < w->lib.files.len; fi++) {
+        if (w->lib.files[fi].url == url) {
+            r = push(w->a, r, w->lib.files[fi].set);
+        }
+    }
+    return r;
+}
+
+static Str qstates(QWorld *w)
+{
+    Buf b(w->a);
+    for (iz i = 0; i < w->q->items.len; i++) {
+        Item *it = w->q->items.data + i;
+        if (i) putbyte(&b, ' ');
+        print(&b, it->id);
+        putbyte(&b, ':');
+        print(&b, itemstates[it->state]);
+        putbyte(&b, '(');
+        for (iz k = 0; k < it->members.len; k++) {
+            if (k) putbyte(&b, ',');
+            print(&b, memberstates[it->members[k].state]);
+        }
+        putbyte(&b, ')');
+        if (it->why.len) {
+            print(&b, " why=");
+            print(&b, it->why);
+        }
+    }
+    return finish(&b);
+}
+
+static Str addstr(Arena *a, AddSum s)
+{
+    Buf b(a);
+    print(&b, (i64)s.items);   print(&b, " items ");
+    print(&b, (i64)s.files);   print(&b, " files ");
+    print(&b, s.bytes);        print(&b, " bytes ");
+    print(&b, (i64)s.checks);  print(&b, " checks ");
+    print(&b, (i64)s.queued);  print(&b, " queued ");
+    print(&b, (i64)s.resumed); print(&b, " resumed");
+    return finish(&b);
+}
+
+static Str qsame(Os *os, Arena *a, Str path, Str want)
+{
+    Str got = os_read(os, a, path, (iz)64<<20);
+    if (!got.data) return "missing";
+    return got==want ? Str{"same"} : Str{"differs"};
+}
+
+static void test_queue(Test *t)
+{
+    // Beta is missing: queued, fetched, read back, placed, recorded
+    {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        Str body  = xbytes(&a, 12<<20, 4);
+        qfile(w, Q_BETA, "1", "beta", "setup_beta.exe", body);
+        qrestart(w, {});
+        qview(w);
+        AddSum s = queueadd(w->q, &w->view, qsets(w, Q_BETA), 0);
+        expect(t, "queue add", addstr(&a, s), "1 items 1 files 12582912 bytes 0 checks 0 queued 0 resumed");
+        expect(t, "queue add saved", os_read(w->os, &a, queuepath(w->app, &a), 1<<20).len>0 ? Str("saved") : Str("not"), "saved");
+        AddSum again = queueadd(w->q, &w->view, qsets(w, Q_BETA), 0);
+        expect(t, "queue add dedup", addstr(&a, again), "0 items 0 files 0 bytes 0 checks 1 queued 0 resumed");
+        qrun(w, 200);
+        expect(t, "queue beta", qstates(w), "1:done(placed)");
+        expect(t, "queue beta file", qsame(w->os, &a, "/lib/beta/setup_beta.exe", body), "same");
+        expect(t, "queue beta temp gone", os_list(w->os, &a, "/lib/beta/!Temp") ? Str("left") : Str("gone"), "gone");
+        Str vlog = os_read(w->os, &a, concat(&a, w->app->datadir, "/verify.log"), 1<<20);
+        expect(t, "queue beta verify.log", cut(vlog, '\n').ok && cut(vlog, '"').ok ? Str("one") : vlog, "one");
+
+        // A finished item keeps a stale view from queueing it again
+        AddSum stale = queueadd(w->q, &w->view, qsets(w, Q_BETA), 0);
+        expect(t, "queue add stale", addstr(&a, stale), "0 items 0 files 0 bytes 0 checks 1 queued 0 resumed");
+
+        // queue.json across a restart: the done item, and the next id
+        qstop(w);
+        expect(t, "queue regions", istr(&a, w->app->regions), "0");
+        qrestart(w, {});
+        expect(t, "queue reload", qstates(w), "1:done(placed)");
+        expect(t, "queue reload next", istr(&a, w->q->next), "2");
+        expect(t, "queue clear", istr(&a, queuecleardone(w->q)), "1");
+        queuefeed(w->q);
+        qrestart(w, {});
+        expect(t, "queue cleared", qstates(w), "");
+        expect(t, "queue cleared next", istr(&a, w->q->next), "2");
+    }
+
+    // Alpha's exe was rebuilt at another size; its -1.bin matches in size
+    // and is checked: identical, so kept, and linked into old/<date>/
+    {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        Str exe   = xbytes(&a, 3<<20, 2);
+        qfile(w, Q_ALPHA, "2", "alpha", "setup_alpha.exe", exe);
+        Str bin   = xbytes(&a, 12<<20, 3);
+        qfile(w, Q_ALPHA1, "2", "alpha", "setup_alpha-1.bin", bin);
+        Str oldexe = xbytes(&a, (3<<20) - 7, 5);
+        VFile *ov = vput(w->os, "/lib/alpha/setup_alpha.exe", oldexe);
+        ov->node->mtime = (i64)18046 * 86400000;  // 2019-05-30
+        VFile *ob = vput(w->os, "/lib/alpha/setup_alpha-1.bin", bin);
+        ob->node->mtime = (i64)18017 * 86400000;  // 2019-05-01
+        qrestart(w, {});
+        qview(w);
+        AddSum s = queueadd(w->q, &w->view, qsets(w, Q_ALPHA), 0);
+        expect(t, "queue reissue add", addstr(&a, s), "1 items 1 files 3145728 bytes 1 checks 0 queued 0 resumed");
+        expect(t, "queue reissue checking", qstates(w), "1:checking(todo,todo)");
+        qrun(w, 300);
+        expect(t, "queue reissue", qstates(w), "1:done(placed,keep)");
+        expect(t, "queue reissue new", qsame(w->os, &a, "/lib/alpha/setup_alpha.exe", exe), "same");
+        expect(t, "queue reissue old", qsame(w->os, &a, "/lib/alpha/old/2019-05-30/setup_alpha.exe", oldexe), "same");
+        FileId kept = os_fileid(w->os, a, "/lib/alpha/setup_alpha-1.bin");
+        FileId link = os_fileid(w->os, a, "/lib/alpha/old/2019-05-30/setup_alpha-1.bin");
+        expect(t, "queue reissue link", sameid(kept, link) ? Str("linked") : Str("not"), "linked");
+        qstop(w);
+    }
+
+    // A crash after the first chunk: the next process reconciles, then
+    // fetches only what is left
+    {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        Str body  = xbytes(&a, 21<<20, 4);
+        qfile(w, Q_BETA, "1", "beta", "setup_beta.exe", body);
+        qrestart(w, "exit@chunk:1");
+        qview(w);
+        queueadd(w->q, &w->view, qsets(w, Q_BETA), 0);
+        void *jb[5] = {};
+        w->os->exitjmp = jb;
+        volatile b32 crashed = 0;
+        if (!__builtin_setjmp(jb)) {
+            qrun(w, 200);
+        } else {
+            crashed = 1;
+        }
+        w->os->exitjmp = 0;
+        expect(t, "queue crash", crashed ? Str("crashed") : Str("ran"), "crashed");
+        qrestart(w, {});
+        expect(t, "queue crash reload", qstates(w), "1:queued(todo)");
+        vreqs(w->os);
+        qrun(w, 300);
+        expect(t, "queue crash done", qstates(w), "1:done(placed)");
+        expect(t, "queue crash file", qsame(w->os, &a, "/lib/beta/setup_beta.exe", body), "same");
+        Rec r = w->q->items[0].members[0].rec;
+        expect(t, "queue crash fetched", istr(&a, r.fetched), "2");  // of 3
+        qstop(w);
+    }
+
+    // A crash at each step of placing: the next process finishes the
+    // saved plan instead of fetching again
+    for (i32 n = 1; n <= 3; n++) {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        Str body  = xbytes(&a, 1<<20, 6);
+        qfile(w, Q_BETA, "1", "beta", "setup_beta.exe", body);
+        Buf fb(&a);
+        print(&fb, "exit@step:");
+        print(&fb, (i64)n);
+        qrestart(w, finish(&fb));
+        qview(w);
+        queueadd(w->q, &w->view, qsets(w, Q_BETA), 0);
+        void *jb[5] = {};
+        w->os->exitjmp = jb;
+        volatile b32 crashed = 0;
+        if (!__builtin_setjmp(jb)) {
+            qrun(w, 200);
+        } else {
+            crashed = 1;
+        }
+        w->os->exitjmp = 0;
+        expect(t, "queue step crash", crashed ? Str("crashed") : Str("ran"), "crashed");
+        qrestart(w, {});
+        qrun(w, 300);
+        expect(t, "queue step crash done", qstates(w), "1:done(placed)");
+        expect(t, "queue step crash file", qsame(w->os, &a, "/lib/beta/setup_beta.exe", body), "same");
+        Rec r = w->q->items[0].members[0].rec;
+        expect(t, "queue step crash fetched once", istr(&a, r.fetched), "1");
+        expect(t, "queue step crash temp", os_stat(w->os, a, "/lib/beta/!Temp").isdir ? Str("left") : Str("gone"), "gone");
+        qstop(w);
+    }
+
+    // Pause stops the download and keeps it; resume finishes it
+    {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        Str body  = xbytes(&a, 31<<20, 4);
+        qfile(w, Q_BETA, "1", "beta", "setup_beta.exe", body);
+        qrestart(w, {});
+        qview(w);
+        queueadd(w->q, &w->view, qsets(w, Q_BETA), 0);
+        for (i32 i = 0; i < 40 && !w->q->items[0].members[0].rec.part.ok; i++) {
+            queuefeed(w->q);
+            enginepump(w->e, 0);
+        }
+        queuepause(w->q, 1);
+        qrun(w, 100);
+        expect(t, "queue paused", qstates(w), "1:paused(downloaded)");
+        expect(t, "queue paused partial", os_stat(w->os, a, "/lib/beta/!Temp/beta/setup_beta.exe.download").exists ? Str("kept") : Str("gone"), "kept");
+        expect(t, "queue paused saved", cut(os_read(w->os, &a, queuepath(w->app, &a), 1<<20), 'p').ok ? Str("saved") : Str("not"), "saved");
+        queuepause(w->q, 0);
+        qrun(w, 300);
+        expect(t, "queue resumed", qstates(w), "1:done(placed)");
+        qstop(w);
+    }
+
+    // Remove discards the partial and the folders it made, then the item
+    {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        Str body  = xbytes(&a, 31<<20, 4);
+        qfile(w, Q_BETA, "1", "beta", "setup_beta.exe", body);
+        qrestart(w, {});
+        qview(w);
+        queueadd(w->q, &w->view, qsets(w, Q_BETA), 0);
+        for (i32 i = 0; i < 40 && !w->q->items[0].members[0].rec.part.ok; i++) {
+            queuefeed(w->q);
+            enginepump(w->e, 0);
+        }
+        expect(t, "queue remove", queueremove(w->q, 1).data ? Str("refused") : Str("ok"), "ok");
+        qrun(w, 100);
+        expect(t, "queue removed", qstates(w), "");
+        expect(t, "queue removed folder", os_stat(w->os, a, "/lib/beta").exists ? Str("left") : Str("gone"), "gone");
+        qstop(w);
+    }
+
+    // After a restart, removal is accepted before and during the
+    // reconcile, and waits for it before discarding
+    // (2: the old process still holds actions.log, so nothing can be
+    // removed: it blocks, its files still recorded, never orphaned)
+    for (i32 during = 0; during < 3; during++) {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        Str body  = xbytes(&a, 31<<20, 4);
+        qfile(w, Q_BETA, "1", "beta", "setup_beta.exe", body);
+        qrestart(w, {});
+        qview(w);
+        queueadd(w->q, &w->view, qsets(w, Q_BETA), 0);
+        for (i32 i = 0; i < 40 && !w->q->items[0].members[0].rec.part.ok; i++) {
+            queuefeed(w->q);
+            enginepump(w->e, 0);
+        }
+        queuepause(w->q, 1);
+        qrun(w, 100);
+        qstop(w);
+        if (w->app->actlogok && during<2) {
+            os_fclose(w->os, w->app->actlog);  // as the process exits
+        }
+        qrestart(w, {});
+        if (during == 1) {
+            queuefeed(w->q);  // starts the reconcile
+        }
+        Str names[] = {"queue remove unreconciled", "queue remove reconciling", "queue remove refused"};
+        Str name = names[during];
+        expect(t, name, queueremove(w->q, 1).data ? Str("refused") : Str("ok"), "ok");
+        qrun(w, 200);
+        if (during < 2) {
+            expect(t, concat(&a, name, " gone"), qstates(w), "");
+            expect(t, concat(&a, name, " folder"), os_stat(w->os, a, "/lib/beta").exists ? Str("left") : Str("gone"), "gone");
+        } else {
+            Item *it = w->q->items.data;
+            expect(t, concat(&a, name, " blocked"), it->state==I_BLOCKED && !it->removing ? Str("blocked") : qstates(w), "blocked");
+            expect(t, concat(&a, name, " recorded"), it->members[0].rec.part.ok ? Str("recorded") : Str("forgotten"), "recorded");
+            expect(t, concat(&a, name, " partial"), os_stat(w->os, a, "/lib/beta/!Temp/beta/setup_beta.exe.download").exists ? Str("kept") : Str("gone"), "kept");
+        }
+        qstop(w);
+    }
+
+    // A discard (a reissue's, say) that can't remove the partial blocks
+    // the item instead of fetching over it, and runs again on Retry
+    {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        Str body  = xbytes(&a, 31<<20, 4);
+        qfile(w, Q_BETA, "1", "beta", "setup_beta.exe", body);
+        qrestart(w, {});
+        qview(w);
+        queueadd(w->q, &w->view, qsets(w, Q_BETA), 0);
+        for (i32 i = 0; i < 40 && !w->q->items[0].members[0].rec.part.ok; i++) {
+            queuefeed(w->q);
+            enginepump(w->e, 0);
+        }
+        queuepause(w->q, 1);
+        qrun(w, 100);
+        qstop(w);
+        App *old = w->app;  // its process still holds actions.log
+        qrestart(w, {});
+        qrun(w, 100);       // reconciled while paused
+        Member *m = w->q->items[0].members.data;
+        FileId  was = m->rec.part;
+        m->discard = 1;
+        m->state   = M_TODO;
+        queuepause(w->q, 0);
+        qrun(w, 200);
+        Item *it = w->q->items.data;
+        m = it->members.data;
+        expect(t, "queue discard refused", it->state==I_BLOCKED ? Str("blocked") : qstates(w), "blocked");
+        expect(t, "queue discard pending", m->discard ? Str("pending") : Str("dropped"), "pending");
+        expect(t, "queue discard kept", sameid(m->rec.part, was) ? Str("same") : Str("changed"), "same");
+        os_fclose(w->os, old->actlog);  // that process exits
+        w->app->actlogok = 0;
+        expect(t, "queue discard retry", queueretry(w->q, 1) ? Str("ok") : Str("refused"), "ok");
+        qrun(w, 300);
+        expect(t, "queue discard retried", qstates(w), "1:done(placed)");
+        qstop(w);
+    }
+
+    // A removal where one member's partial can't go is called off; the
+    // member whose files went is fetched again, so Retry finishes it
+    {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        Str exe   = xbytes(&a, 3<<20, 6);
+        Str bin   = xbytes(&a, 31<<20, 7);
+        qfile(w, Q_ALPHA,  "2", "alpha", "setup_alpha.exe", exe);
+        qfile(w, Q_ALPHA1, "2", "alpha", "setup_alpha-1.bin", bin);
+        qrestart(w, {});
+        qview(w);
+        queueadd(w->q, &w->view, qsets(w, Q_ALPHA), 0);
+        Item *it = w->q->items.data;
+        expect(t, "queue split members", it->members.len==2 ? Str("2") : Str("not 2"), "2");
+        for (i32 i = 0; i < 200; i++) {
+            Member *m0 = it->members.data;
+            b32 binpart = os_stat(w->os, a, "/lib/alpha/!Temp/alpha/setup_alpha-1.bin.download").exists;
+            if (m0->state>=M_DOWNLOADED && !m0->job && binpart) break;
+            queuefeed(w->q);
+            enginepump(w->e, 0);
+        }
+        queuepause(w->q, 1);
+        qrun(w, 100);
+        it = w->q->items.data;
+        expect(t, "queue split ready", it->members[0].state>=M_DOWNLOADED && it->members[1].rec.part.ok ? Str("ready") : qstates(w), "ready");
+        iz hold = os_fopen(w->os, a, "/lib/alpha/!Temp/alpha/setup_alpha-1.bin.download", FOPEN_UPDATE);
+        expect(t, "queue split hold", hold!=-1 ? Str("held") : Str("not held"), "held");
+        expect(t, "queue split remove", queueremove(w->q, 1).data ? Str("refused") : Str("ok"), "ok");
+        qrun(w, 200);
+        it = w->q->items.data;
+        expect(t, "queue split blocked", it->state==I_BLOCKED && !it->removing ? Str("blocked") : qstates(w), "blocked");
+        expect(t, "queue split refetch", it->members[0].state==M_TODO && !it->members[0].discard ? Str("todo") : qstates(w), "todo");
+        expect(t, "queue split kept", it->members[1].rec.part.ok && it->members[1].discard ? Str("kept") : qstates(w), "kept");
+        os_fclose(w->os, hold);
+        queuepause(w->q, 0);
+        expect(t, "queue split retry", queueretry(w->q, 1) ? Str("ok") : Str("refused"), "ok");
+        qrun(w, 600);
+        expect(t, "queue split done", qstates(w), "1:done(placed,placed)");
+        expect(t, "queue split exe", qsame(w->os, &a, "/lib/alpha/setup_alpha.exe", exe), "same");
+        expect(t, "queue split bin", qsame(w->os, &a, "/lib/alpha/setup_alpha-1.bin", bin), "same");
+        qstop(w);
+    }
+
+    // Removing one of two items in one folder ends, while the other is
+    // paused: the folders it made stay for that one
+    {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        qfile(w, Q_ALPHA,  "2", "alpha", "setup_alpha.exe", xbytes(&a, 31<<20, 4));
+        qfile(w, Q_ALPHA1, "2", "alpha", "alpha_bonus.exe", xbytes(&a, 31<<20, 5));
+        qrestart(w, {});
+        qview(w);
+        queueadd(w->q, &w->view, qsets(w, Q_ALPHA), 0);
+        queueadd(w->q, &w->view, qsets(w, Q_ALPHA1), 0);
+        expect(t, "queue shared items", w->q->items.len==2 ? Str("2") : Str("not 2"), "2");
+        for (i32 i = 0; i < 40 && !w->q->items[0].members[0].rec.part.ok; i++) {
+            queuefeed(w->q);
+            enginepump(w->e, 0);
+        }
+        queueitempause(w->q, 2, 1);
+        expect(t, "queue shared remove", queueremove(w->q, 1).data ? Str("refused") : Str("ok"), "ok");
+        i32 steps = qrun(w, 400);
+        expect(t, "queue shared removed", qstates(w), "2:paused(todo)");
+        expect(t, "queue shared settles", steps<400 ? Str("yes") : Str("no"), "yes");
+        expect(t, "queue shared folder", os_stat(w->os, a, "/lib/alpha").exists ? Str("kept") : Str("gone"), "kept");
+        qstop(w);
+    }
+
+    // Adding a set again while it is being removed counts it apart;
+    // a planned item is kept until its plan runs, unless it stopped
+    {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        Str body  = xbytes(&a, 31<<20, 4);
+        qfile(w, Q_BETA, "1", "beta", "setup_beta.exe", body);
+        qrestart(w, {});
+        qview(w);
+        queueadd(w->q, &w->view, qsets(w, Q_BETA), 0);
+        for (i32 i = 0; i < 40 && !w->q->items[0].members[0].rec.part.ok; i++) {
+            queuefeed(w->q);
+            enginepump(w->e, 0);
+        }
+        Item *it = w->q->items.data;
+        it->planned = 1;
+        it->state   = I_STAGED;
+        expect(t, "queue remove planned", queueremove(w->q, 1).data ? Str("refused") : Str("ok"), "refused");
+        it->state   = I_BLOCKED;
+        expect(t, "queue remove planned blocked", queueremove(w->q, 1).data ? Str("refused") : Str("ok"), "ok");
+        AddSum r = queueadd(w->q, &w->view, qsets(w, Q_BETA), 0);
+        expect(t, "queue add removing", r.removing==1 ? Str("1") : Str("not 1"), "1");
+        expect(t, "queue add removing items", w->q->items.len==1 ? Str("1") : Str("not 1"), "1");
+        qrun(w, 100);
+        expect(t, "queue add removing gone", qstates(w), "");
+        qstop(w);
+    }
+
+    // The CDN says wait: held, then fetched on its own
+    {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        Str body  = xbytes(&a, 3<<20, 4);
+        qfile(w, Q_BETA, "1", "beta", "setup_beta.exe", body);
+        qrestart(w, "429@cdn:1");
+        qview(w);
+        queueadd(w->q, &w->view, qsets(w, Q_BETA), 0);
+        for (i32 i = 0; i < 40 && w->q->items[0].state!=I_HELD; i++) {
+            queuefeed(w->q);
+            enginepump(w->e, 0);
+        }
+        expect(t, "queue held", istr(&a, w->q->items[0].state), istr(&a, I_HELD));
+        qrun(w, 300);
+        expect(t, "queue held done", qstates(w), "1:done(placed)");
+        qstop(w);
+    }
+
+    // The view with marks: Verify finds another build at the same size
+    // (a reissue, then queued and placed with the old copy kept), Ignore
+    // takes files and games out, and the queue's own partial is Partial
+    {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        Str body  = xbytes(&a, 3<<20, 4);
+        qfile(w, Q_BETA, "1", "beta", "setup_beta.exe", body);
+        Str exe   = xbytes(&a, 3<<20, 2);
+        qfile(w, Q_ALPHA, "2", "alpha", "setup_alpha.exe", exe);
+        Str bin   = xbytes(&a, 12<<20, 3);
+        qfile(w, Q_ALPHA1, "2", "alpha", "setup_alpha-1.bin", bin);
+        Str flipped = clone(&a, exe);
+        flipped.data[12345] ^= 1;
+        VFile *fv = vput(w->os, "/lib/alpha/setup_alpha.exe", flipped);
+        fv->node->mtime = (i64)18046 * 86400000;
+        VFile *bv = vput(w->os, "/lib/alpha/setup_alpha-1.bin", bin);
+        bv->node->mtime = (i64)18017 * 86400000;
+        qrestart(w, {});
+        qview(w);
+        expect(t, "marks before", catcodes(&a, &w->view, 0), "OK,OK");
+
+        LibFile *f = &w->lib.files[w->lib.games[0].file];
+        expect(t, "marks verify start", istr(&a, queueverify(w->q, "alpha/setup_alpha.exe", f->md5, "Alpha")), "1");
+        qrun(w, 50);
+        expect(t, "marks verify note", w->q->verifies[0].note, "another build than GOG's");
+        Marks mk = {};
+        mk.verified = loadverified(w->app, &a);
+        ViewFilter flt = defaultfilter(&a);
+        View v = computeview(&a, &w->lib, &w->scan, &flt, &mk);
+        expect(t, "marks verified", catcodes(&a, &v, 0), "Reissue,Unverified");
+
+        Slice<i32> sets = qsets(w, Q_ALPHA);
+        AddSum s = queueadd(w->q, &v, sets, 0);
+        expect(t, "marks reissue add", addstr(&a, s), "1 items 1 files 3145728 bytes 1 checks 0 queued 0 resumed");
+        qrun(w, 300);
+        expect(t, "marks reissue", qstates(w), "1:done(placed,keep)");
+        expect(t, "marks reissue new", qsame(w->os, &a, "/lib/alpha/setup_alpha.exe", exe), "same");
+        expect(t, "marks reissue old", qsame(w->os, &a, "/lib/alpha/old/2019-05-30/setup_alpha.exe", flipped), "same");
+
+        // No MD5 from GOG: nothing to compare, so neither ok nor differs
+        queueverify(w->q, "alpha/setup_alpha.exe", {}, "Alpha");
+        qrun(w, 50);
+        Verify *nv = &w->q->verifies[w->q->verifies.len-1];
+        expect(t, "marks verify unknown", nv->note, "GOG lists no MD5");
+        expect(t, "marks verify unknown flag", istr(&a, nv->unknown && !nv->match), "1");
+
+        // Ignore: a file, then a whole game
+        Config c = {};
+        c.ignore = push(&a, c.ignore, Str("2:setup_beta.exe"));
+        mk = {};
+        mk.ignored = ignoremarks(&c, &a);
+        v = computeview(&a, &w->lib, &w->scan, &flt, &mk);
+        expect(t, "marks ignored file", catcodes(&a, &v, 1), "Ignored");
+        expect(t, "marks ignored missing", istr(&a, v.counts[VIEW_MISSING]), "0");
+        c.ignore = {};
+        c.ignore = push(&a, c.ignore, Str("g:2"));
+        mk.ignored = ignoremarks(&c, &a);
+        v = computeview(&a, &w->lib, &w->scan, &flt, &mk);
+        expect(t, "marks ignored game", istr(&a, v.counts[VIEW_ALL]), "1");
+        flt.showignored = 1;
+        v = computeview(&a, &w->lib, &w->scan, &flt, &mk);
+        expect(t, "marks shown ignored", istr(&a, v.counts[VIEW_ALL]), "2");
+        flt.showignored = 0;
+
+        // Beta fetched but not yet read back: its .download is Partial
+        queueadd(w->q, &w->view, qsets(w, Q_BETA), 0);
+        for (i32 i = 0; i < 40 && w->q->items[1].members[0].state!=M_DOWNLOADED; i++) {
+            queuefeed(w->q);
+            enginepump(w->e, 0);
+        }
+        queuepause(w->q, 1);
+        qrun(w, 50);
+        qview(w);
+        mk = {};
+        mk.queued = queuemarks(w->q, &a);
+        v = computeview(&a, &w->lib, &w->scan, &flt, &mk);
+        expect(t, "marks partial", catcodes(&a, &v, 1), "Partial");
+        expect(t, "marks partial updates", istr(&a, (v.games[1].views >> VIEW_UPDATES) & 1), "1");
+        View nomarks = computeview(&a, &w->lib, &w->scan, &flt);
+        expect(t, "marks galaxy", catcodes(&a, &nomarks, 1), "In Galaxy");
+        AddSum again = queueadd(w->q, &v, qsets(w, Q_BETA), 0);
+        expect(t, "marks partial resumes", addstr(&a, again), "0 items 0 files 0 bytes 0 checks 1 queued 0 resumed");
+        qstop(w);
+    }
+}

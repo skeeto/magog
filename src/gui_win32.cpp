@@ -1201,7 +1201,16 @@ static void hookclose(void *g)            { gui_close((Gui *)g); }
 static void hooksystheme(void *g, int d)  { gui_systheme((Gui *)g, d); }
 static void hookraise(void *g)            { gui_raise((Gui *)g); }
 static void hookfocus(void *g, int on)    { gui_focus((Gui *)g, on); }
-static void hookclip(void *g)             { gui_clip((Gui *)g); }
+static void hookclip(void *p)
+{
+    Gui *g = (Gui *)p;
+    if (g->sched.inframe) {
+        g->cliplater = 1;
+        scheddirty(&g->sched);
+        return;
+    }
+    gui_clip(g);
+}
 
 static WinGeom fromgeom(int const *geom)
 {

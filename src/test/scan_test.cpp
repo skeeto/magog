@@ -179,4 +179,8 @@ static void test_scan(Test *t)
 
     Scan none = scanfolder(os, &a, tmp, &lib, &flt, "/nowhere");
     expect(t, "scan unlisted", istr(&a, none.listed), "0");
+
+    vmkdir(os, "/emptylib");
+    Scan empty = scanfolder(os, &a, tmp, &lib, &flt, "/emptylib");
+    expect(t, "scan empty listed", istr(&a, empty.listed), "1");
 }

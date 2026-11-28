@@ -19,7 +19,23 @@ enum : i32 {
     COL_COUNT,
 };
 
+enum : i32 { CHECK_INDENT = 12 };  // a set's checkbox under its game's (logical px)
+
 static Str const gogpage = "https://www.gog.com/en/game/";
+
+// Downloads, defined further down
+static b32        writable(Gui *);
+static void       notice(Gui *, Str, i32);
+static void       openaction(Gui *, Slice<i32>);
+static void       openallow(Gui *);
+static void       openconfirm(Gui *, Slice<i32>, b32);
+static Slice<i32> rowsets(Gui *, Arena *, Row *);
+static void       rowverify(Gui *, Row *);
+static Slice<i32> rowlocal(Gui *, Arena *, Row *);
+static Str        rowignorekey(Gui *, Arena *, Row *);
+static void       toggleignore(Gui *, Str);
+static void       progressbar(Gui *, f32, f64, b32, b32);
+static f32        xfersheight(Gui *);
 
 static f32 smallsize(Gui *)
 {
@@ -279,16 +295,30 @@ static void uipicked(Gui *g, Str path)
 {
     if (!path.len) {
         return;  // cancelled
+    } else if (!stopqueue(g)) {
+        notice(g, "Finish or remove the downloads first: they belong to this folder.",
+               TONE_AMBER);
+        return;
     }
     g->root = scanroot(&g->perm, clone(&g->perm, path));
     uicheckroot(g);
     if (!g->rootforced && !g->rooterr.len && !g->config.err.len) {
+        // The picked folder goes first, keeping its entry (and what it
+        // allows) if it had one; the other folders stay behind it.
         LibConfig lc = {};
         lc.root = g->root;
-        Config c = {};
+        for (iz i = 0; i < g->config.libs.len; i++) {
+            if (sameroot(g->config.libs[i].root, g->root)) {
+                lc = g->config.libs[i];
+            }
+        }
+        Config c = g->config;  // the rest of it kept
+        c.libs = {};
         c.libs = push(&g->perm, c.libs, lc);
-        for (iz i = 1; i < g->config.libs.len; i++) {
-            c.libs = push(&g->perm, c.libs, g->config.libs[i]);
+        for (iz i = 0; i < g->config.libs.len; i++) {
+            if (!sameroot(g->config.libs[i].root, g->root)) {
+                c.libs = push(&g->perm, c.libs, g->config.libs[i]);
+            }
         }
         g->config = c;
         saveconfig(g->app, g->frame, c);
@@ -297,6 +327,7 @@ static void uipicked(Gui *g, Str path)
     g->scansnap = 0;
     g->hasview  = 0;
     startscan(g);
+    startqueue(g);
 }
 
 static void pickfolder(Gui *g)
@@ -512,9 +543,17 @@ static void uitoolbar(Gui *g, Slice<i32> games)
         b32 enabled = 0;
         Str label   = actionlabel(g, games, &enabled);
         if (primarybutton(g, z(g, label), enabled && g->tab!=VIEW_OLD)) {
-            g->readonlydlg = 1;
+            openaction(g, games);
         }
-        tooltip("Read-only: shows what it would do (Ctrl+D)");
+        tooltip(writable(g) ? Str("Confirm, then download (Ctrl+D)")
+                            : Str("Read-only: shows what it would do (Ctrl+D)"));
+    }
+    if (queuepausable(g->q)) {
+        ImGui::SameLine();
+        if (ImGui::Button(g->q->paused ? ICON_PLAY "  Resume" : ICON_PAUSE "  Pause")) {
+            queuepause(g->q, !g->q->paused);
+        }
+        tooltip(g->q->paused ? Str("Resume the downloads") : Str("Pause every download"));
     }
 
     // Search and the icons, on the right
@@ -537,7 +576,7 @@ static void uitoolbar(Gui *g, Slice<i32> games)
     ImGui::SameLine();
     b32 filtered = g->filter.patches || g->filter.os[OS_MAC] || g->filter.os[OS_LINUX] ||
                    !g->filter.os[OS_WINDOWS] || !g->filter.installers || !g->filter.dlc ||
-                   !g->filter.extras || !g->filter.hidden;
+                   !g->filter.extras || !g->filter.hidden || g->filter.showignored;
     if (ImGui::Button(filtered ? ICON_FILTERON "##filter" : ICON_FILTER "##filter",
                       ImVec2(bw, bw))) {
         ImGui::OpenPopup("filter");
@@ -576,6 +615,7 @@ static Str filtersummary(Gui *g)
 
 static void uitabs(Gui *g)
 {
+    g->tabsright = 0;
     if (!ImGui::BeginTabBar("views", ImGuiTabBarFlags_FittingPolicyScroll)) {
         return;
     }
@@ -595,7 +635,10 @@ static void uitabs(Gui *g)
         print(&b, viewkeys[v]);
         putbyte(&b, 0);
         ImGuiTabItemFlags f = g->tab==v && g->tabforce ? ImGuiTabItemFlags_SetSelected : 0;
-        if (ImGui::BeginTabItem((char *)b.data, 0, f)) {
+        b32 on = ImGui::BeginTabItem((char *)b.data, 0, f);
+        f32 r  = ImGui::GetItemRectMax().x;
+        g->tabsright = r>g->tabsright ? r : g->tabsright;
+        if (on) {
             if (g->tab != v && !g->tabforce) {
                 g->tab    = v;
                 g->cursor = -1;
@@ -622,7 +665,7 @@ static void uibanner(Gui *g)
     text(s);
     ImGui::SameLine(w - px(g, 130));
     if (ImGui::Button("Allow changes\xe2\x80\xa6")) {
-        g->allowdlg = 1;
+        openallow(g);
     }
     ImGui::SetCursorScreenPos(ImVec2(p.x, p.y+h+px(g, 4)));
     ImGui::Dummy(ImVec2(0, 0));
@@ -660,6 +703,7 @@ static void uifilter(Gui *g)
     checkbox("Patches", &g->filter.patches);
     checkbox("Extras", &g->filter.extras);
     checkbox("Hidden on GOG", &g->filter.hidden);
+    checkbox("Show ignored", &g->filter.showignored);
     ImGui::Separator();
     ImGui::TextDisabled("Languages");
     b32 all = !g->filter.langs.len;
@@ -835,7 +879,7 @@ static void filerow(Gui *g, Row *r)
     if (r->kind==ROW_SET || r->kind==ROW_FILE) {
         ImGui::TableSetColumnIndex(COL_CHECK);
         if (setcheckable(v, r->set)) {
-            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + px(g, 12));
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + px(g, CHECK_INDENT));
             vcenter(g, ImGui::GetFrameHeight());
             b32 on = issetselected(g, r->set);
             if (checkbox("##set", &on)) {
@@ -886,6 +930,29 @@ static void filerow(Gui *g, Row *r)
 
     ImGui::TableSetColumnIndex(COL_STATUS);
     vcenter(g, smallline(g));
+    Member **qm = 0;
+    if (f->resolved && g->qfiles) {
+        qm = upsert(&g->qfiles, filemark(&a, lib->games[f->game].id, f->filename), 0);
+    }
+    if (qm) {
+        Member *m = *qm;
+        if (m->job && m->jobkind==JOB_FETCH && m->rec.bytes>0) {
+            progressbar(g, ImGui::GetContentRegionAvail().x, (f64)m->done/(f64)m->rec.bytes, 0, 1);
+        } else {
+            pushsmall(g);
+            textcolor(m->state==M_FAILED ? Str("failed")
+                    : m->state>=M_DOWNLOADED ? Str("downloaded")
+                    : m->job ? Str("checking") : Str("queued"),
+                      g->pal->tone[m->state==M_FAILED ? TONE_BAD : TONE_UPDATE]);
+            popfont();
+        }
+        ImGui::TableSetColumnIndex(COL_FETCH);
+        vcenter(g, ImGui::GetTextLineHeight());
+        if (f->bytes >= 0) {
+            textcolor(sizestr(&a, f->bytes), g->pal->text);
+        }
+        return;
+    }
     Buf b(&a, 160);
     Buf tip(&a, 160);
     if (!v->wanted[r->file]) {
@@ -915,6 +982,15 @@ static void filerow(Gui *g, Row *r)
         }
     } else {
         print(&b, catnames[c]);
+    }
+    if (c==CAT_OK && g->verified && f->resolved) {
+        Str root = g->fs ? g->fs->root : g->root;
+        Str rel  = concat(&a, concat(&a, lib->games[f->game].slug, "/"), f->filename);
+        Verified *vr = upsert(&g->verified, verifykey(&a, root, rel, fs->size, fs->mtime), 0);
+        if (vr && equalfold(vr->md5, f->md5)) {
+            print(&b, " \xc2\xb7 verified ");
+            printdatems(&b, vr->t + os_utcoffset(g->os, vr->t));
+        }
     }
     pushsmall(g);
     textcolor(finish(&b), v->wanted[r->file] ? g->pal->tone[cattone(c)] : g->pal->dim);
@@ -979,28 +1055,43 @@ static void rowmenu(Gui *g, Row *r)
     }
     Library *lib = g->view.lib;
     Game    *gm  = &lib->games[r->game];
-    Arena    a   = g->frame;
+    // Its allocations stay put: helpers take scratch copies of the
+    // frame arena, which would overlap a copy held here.
+    Arena   *a   = &g->frame;
     GameScan *gs = g->view.scan->games + r->game;
     ImGui::BeginDisabled(!gs->folder);
     if (ImGui::MenuItem(ICON_FOLDER "  Show folder")) {
-        Str dir = join(&a, g->root, gm->slug);
-        os_guireveal(g->os, a, dir);
+        Str dir = join(a, g->root, gm->slug);
+        os_guireveal(g->os, *a, dir);
     }
     ImGui::EndDisabled();
     if (ImGui::MenuItem(ICON_EXTERNAL "  GOG page")) {
-        Str url = concat(&a, gogpage, gm->slug);
-        os_openurl(g->os, a, url);
+        Str url = concat(a, gogpage, gm->slug);
+        os_openurl(g->os, *a, url);
     }
     ImGui::Separator();
-    ImGui::BeginDisabled();
-    ImGui::MenuItem(ICON_DOWNLOAD "  Download");
-    ImGui::MenuItem(ICON_SHIELD "  Verify");
-    ImGui::MenuItem(ICON_IGNORE "  Ignore");
+    Slice<i32> sets = rowsets(g, a, r);
+    ImGui::BeginDisabled(!writable(g) || !sets.len);
+    if (ImGui::MenuItem(ICON_DOWNLOAD "  Download\xe2\x80\xa6")) {
+        openconfirm(g, sets, 0);
+    }
+    ImGui::EndDisabled();
+    ImGui::BeginDisabled(!g->q || g->lock<0 || !rowlocal(g, a, r).len);
+    if (ImGui::MenuItem(ICON_SHIELD "  Verify")) {
+        rowverify(g, r);
+    }
+    ImGui::EndDisabled();
+    Str key = rowignorekey(g, a, r);
+    b32 ign = member(g->config.ignore, key);
+    ImGui::BeginDisabled(!key.len);
+    if (ImGui::MenuItem(ign ? ICON_IGNORE "  Stop ignoring" : ICON_IGNORE "  Ignore")) {
+        toggleignore(g, key);
+    }
     ImGui::EndDisabled();
     ImGui::EndPopup();
 }
 
-static void uikeys(Gui *g, Slice<Row> rows);
+static void uikeys(Gui *g, Slice<Row> rows, Slice<i32> games);
 
 static void uitable(Gui *g, Slice<i32> games)
 {
@@ -1010,19 +1101,39 @@ static void uitable(Gui *g, Slice<i32> games)
     if (g->cursor >= rows.len) {
         g->cursor = (i32)rows.len - 1;
     }
-    uikeys(g, rows);
+    uikeys(g, rows, games);
+    g->qfiles = 0;
+    for (iz i = 0; g->q && i < g->q->items.len; i++) {
+        Item *it = g->q->items.data + i;
+        if (it->gone || it->state==I_DONE) continue;
+        for (iz k = 0; k < it->members.len; k++) {
+            Member *m = it->members.data + k;
+            if (m->state==M_KEEP || m->state==M_PLACED) continue;
+            *upsert(&g->qfiles, filemark(&g->frame, it->game, m->rec.file), &g->frame) = m;
+        }
+    }
 
     ImGuiTableFlags flags = ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable |
                             ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingFixedFit |
                             (g->tab!=VIEW_OLD ? ImGuiTableFlags_Sortable : 0);
+    // The window doesn't scroll: the status bar, then the transfers
+    // panel, then the table share the height, and the panel gives way
+    // to keep a few of the table's rows
     ImVec2 avail = ImGui::GetContentRegionAvail();
+    f32 rowh   = ImGui::GetFrameHeight() + 2*ImGui::GetStyle().CellPadding.y;
+    f32 mintab = 4*rowh;
     avail.y -= ImGui::GetFrameHeightWithSpacing() + px(g, 4);  // the status bar
+    g->xfersroom = avail.y - mintab - px(g, 4);
+    f32 xh = xfersheight(g);
+    avail.y -= xh + (xh>0 ? px(g, 4) : 0);
+    avail.y  = avail.y<rowh ? rowh : avail.y;
     if (!ImGui::BeginTable("games", COL_COUNT, flags, avail)) {
         return;
     }
     ImGui::TableSetupScrollFreeze(0, 1);
+    // Room for a set's checkbox, indented under its game's
     ImGui::TableSetupColumn("##check", ImGuiTableColumnFlags_NoSort|ImGuiTableColumnFlags_NoResize,
-                            px(g, 28));
+                            ImGui::GetFrameHeight() + px(g, CHECK_INDENT+2));
     ImGui::TableSetupColumn(g->tab==VIEW_OLD ? "File" : "Title",
                             ImGuiTableColumnFlags_WidthStretch|ImGuiTableColumnFlags_DefaultSort,
                             0, SORT_TITLE);
@@ -1121,7 +1232,7 @@ static void uitable(Gui *g, Slice<i32> games)
 // action, arrows to move, Right and Left to expand and collapse, Space
 // to check.
 
-static void uikeys(Gui *g, Slice<Row> rows)
+static void uikeys(Gui *g, Slice<Row> rows, Slice<i32> games)
 {
     if (ImGui::GetIO().WantTextInput || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
         return;
@@ -1140,7 +1251,7 @@ static void uikeys(Gui *g, Slice<Row> rows)
         startsyncgui(g);
     }
     if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_D) && g->tab!=VIEW_OLD) {
-        g->readonlydlg = 1;
+        openaction(g, games);
     }
     if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && g->search[0]) {
         g->search[0] = 0;
@@ -1181,6 +1292,840 @@ static void uikeys(Gui *g, Slice<Row> rows)
             selectset(g, r->set, !issetselected(g, r->set));
         }
     }
+}
+
+
+// Downloads
+
+// Whether the queue may change the folder: changes allowed, lock held.
+static b32 writable(Gui *g)
+{
+    return g->q && g->fs->writable && g->lock>=0;
+}
+
+static void notice(Gui *g, Str s, i32 tone)
+{
+    iz n = s.len<countof(g->noticebuf) ? s.len : countof(g->noticebuf);
+    copybytes(g->noticebuf, s.data, n);
+    g->notice     = {g->noticebuf, n};
+    g->noticetone = tone;
+}
+
+// The sets the current view's action takes, over its games.
+static Slice<i32> actionsets(Gui *g, Arena *a, Slice<i32> games)
+{
+    View      *v   = &g->view;
+    b32        sel = g->tab==VIEW_DOWNLOADED || g->tab==VIEW_ALL;
+    Slice<i32> r   = {};
+    for (iz i = 0; i < games.len; i++) {
+        i32 gi = games[i];
+        for (i32 si = v->setbeg[gi]; si < v->setbeg[gi+1]; si++) {
+            u8  sc   = v->setcat[si];
+            b32 want = sel ? setcheckable(v, si) && issetselected(g, si)
+                     : g->tab==VIEW_UPDATES ? updating(sc) : sc==CAT_NEW;
+            if (want) {
+                r = push(a, r, si);
+            }
+        }
+    }
+    return r;
+}
+
+// What queueing these sets would do, as the confirmation lists it.
+static ConfirmPlan *planconfirm(Gui *g, Arena *a, Slice<i32> sets, b32 anyfile)
+{
+    ConfirmPlan *p      = alloc<ConfirmPlan>(a);
+    View        *v      = &g->view;
+    Library     *lib    = v->lib;
+    iz           budget = pathbudget(g->fs->faults);
+    i64          now    = os_time(g->os);
+    i32          added  = 0;  // new items: queueadd numbers only these
+    Slice<Item>  planned = {};  // queueadd sees each before the next
+    for (iz i = 0; i < sets.len; i++) {
+        Item it = planitem(a, v, sets[i], anyfile, now, &p->sum, g->q->next+added, budget);
+        FileSet *s = &lib->sets[sets[i]];
+        i64      id = lib->games[s->game].id;
+        Item    *have = finditem(g->q, id, s->key, 0);
+        Item    *done = finditem(g->q, id, s->key, 1);
+        if (!it.members.len) {
+            continue;
+        } else if (have && have->paused && !have->removing) {
+            p->items++;       // queueadd resumes it; what it still needs
+            p->sum.resumed++; //   counts in owed already
+            p->lines = push(a, p->lines, concat(a, it.title, concat(a,
+                            " \xe2\x80\xba ", concat(a, it.setkey, "  resume"))));
+            continue;
+        } else if (have || (done && sameasdone(done, &it)) ||
+                   !dropqueued(g->q, a, &it, planned)) {
+            p->sum.queued++;  // queueadd skips it
+            continue;
+        }
+        p->items++;
+        added++;
+        planned = push(a, planned, it);
+        if (it.state == I_BLOCKED) {
+            // Queued, but waiting on the user: nothing fetched for now
+            p->sum.blocked++;
+            p->lines = push(a, p->lines, concat(a, it.title, concat(a,
+                            " \xe2\x80\xba ", concat(a, it.setkey, concat(a, "  blocked: ", it.why)))));
+            continue;
+        }
+        for (iz k = 0; k < it.members.len; k++) {
+            Member    *m  = it.members.data + k;
+            FileState *fs = 0;
+            for (i32 j = 0; j < s->nmember; j++) {
+                i32 fi = lib->members[s->member+j];
+                if (lib->files[fi].resolved && equalfold(lib->files[fi].filename, m->rec.file)) {
+                    fs = v->scan->files + fi;
+                }
+            }
+            b32 moves = !m->check && fs && (fs->status==FILE_OK || fs->status==FILE_SIZE);
+            Buf l(a);
+            print(&l, it.title);
+            print(&l, " \xe2\x80\xba ");
+            print(&l, m->rec.file);
+            print(&l, m->check ? Str("  check: kept if identical, else replaced")
+                    : moves    ? Str("  replace: yours moves to old/")
+                    : Str("  fetch"));
+            if (!m->check) {
+                print(&l, " \xc2\xb7 ");
+                printsize(&l, m->rec.bytes);
+                p->files++;
+                p->bytes += m->rec.bytes;
+            } else {
+                p->checks++;
+            }
+            if (moves) {
+                p->moving++;
+                p->moved += fs->size;
+            }
+            p->lines = push(a, p->lines, finish(&l));
+        }
+    }
+    return p;
+}
+
+// Ask to queue these sets: the confirmation, worked out once.
+static void openconfirm(Gui *g, Slice<i32> sets, b32 anyfile)
+{
+    if (!writable(g) || !g->actmem) {
+        return;
+    }
+    // Callers pass sets in a copy of the frame arena, so nothing else
+    // may be allocated there before they are copied.
+    Arena a = newarena(g->actmem);
+    Slice<i32> r = {};
+    for (iz i = 0; i < sets.len; i++) {
+        r = push(&a, r, sets[i]);
+    }
+    g->confirmsets = r;
+    g->confirmany  = anyfile;
+    g->confirmlib  = g->libsnap;
+    g->confirmq    = g->q;
+    g->plan        = planconfirm(g, &a, r, anyfile);
+    Arena t = g->frame;
+    g->freebytes   = g->rooterr.len ? -1 : os_diskfree(g->os, t, g->root);
+    g->plan->owed  = queueowed(g->q);
+    g->confirmdlg  = 1;
+}
+
+// The view's action: confirm and download if changes are allowed, else
+// show what it would do.
+static void openaction(Gui *g, Slice<i32> games)
+{
+    if (g->tab==VIEW_OLD || !g->hasview) {
+        return;
+    } else if (!writable(g)) {
+        g->readonlydlg = 1;
+        return;
+    }
+    // In the frame arena itself: issetselected takes scratch copies
+    openconfirm(g, actionsets(g, &g->frame, games), 0);
+}
+
+static void openallow(Gui *g)
+{
+    if (!g->root.len || g->rooterr.len) {
+        return;
+    }
+    Arena      a  = g->frame;
+    LibConfig *lc = findlib(&g->perm, &g->config, g->root);
+    g->allow     = allowcheck(g->app, a, lc, g->libsnap ? &g->libsnap->lib : 0);
+    g->allowsure = 0;
+    g->allowdlg  = 1;
+}
+
+// A row's sets to download: a game's that need fetching, or the row's.
+static Slice<i32> rowsets(Gui *g, Arena *a, Row *r)
+{
+    View      *v  = &g->view;
+    Slice<i32> sets = {};
+    if (r->kind == ROW_GAME) {
+        for (i32 si = v->setbeg[r->game]; si < v->setbeg[r->game+1]; si++) {
+            if (updating(v->setcat[si]) || v->setcat[si]==CAT_NEW) {
+                sets = push(a, sets, si);
+            }
+        }
+    } else if (r->kind==ROW_SET || r->kind==ROW_FILE || r->kind==ROW_PART) {
+        u8  c = v->setcat[r->set];
+        if (updating(c) || c==CAT_NEW) {
+            sets = push(a, sets, r->set);
+        }
+    }
+    return sets;
+}
+
+// The files of a row that are in the folder, so can be verified.
+static Slice<i32> rowlocal(Gui *g, Arena *a, Row *r)
+{
+    View    *v   = &g->view;
+    Library *lib = v->lib;
+    Slice<i32> files = {};
+    if (r->kind == ROW_GAME) {
+        Game *gm = &lib->games[r->game];
+        for (i32 k = 0; k < gm->nfile; k++) files = push(a, files, gm->file+k);
+    } else if (r->kind == ROW_SET) {
+        FileSet *s = &lib->sets[r->set];
+        for (i32 k = 0; k < s->nmember; k++) files = push(a, files, lib->members[s->member+k]);
+    } else if (r->kind==ROW_FILE || r->kind==ROW_PART) {
+        files = push(a, files, r->file);
+    }
+    Slice<i32> r2 = {};
+    for (iz i = 0; i < files.len; i++) {
+        FileState *fs = v->scan->files + files[i];
+        if (fs->status==FILE_OK || fs->status==FILE_SIZE) {
+            r2 = push(a, r2, files[i]);
+        }
+    }
+    return r2;
+}
+
+static void rowverify(Gui *g, Row *r)
+{
+    View    *v   = &g->view;
+    Library *lib = v->lib;
+    Arena    a   = g->frame;
+    Slice<i32> files = rowlocal(g, &a, r);
+    i32 n     = 0;
+    i64 bytes = 0;
+    for (iz i = 0; i < files.len; i++) {
+        LibFile   *f  = &lib->files[files[i]];
+        FileState *fs = v->scan->files + files[i];
+        Game *gm = &lib->games[f->game];
+        PendingVerify p = {};
+        p.path  = concat(&g->perm, concat(&g->perm, gm->slug, "/"), f->filename);
+        p.md5   = clone(&g->perm, f->md5);
+        p.title = clone(&g->perm, gm->title);
+        g->verifywait = push(&g->perm, g->verifywait, p);
+        n++;
+        bytes += fs->size;
+    }
+    Buf b(&a);
+    if (n) {
+        print(&b, "Verifying ");
+        print(&b, (i64)n);
+        print(&b, n==1 ? Str(" file, ") : Str(" files, "));
+        printsize(&b, bytes);
+        g->xfersopen = 1;
+    } else {
+        print(&b, "Nothing to verify: none of those files is in the folder.");
+    }
+    notice(g, finish(&b), TONE_DIM);
+    scheddirty(&g->sched);  // the next frame pumps; g->qfiles stays put now
+}
+
+// The ignore key of a row: a game, a set, or a file.
+static Str rowignorekey(Gui *g, Arena *a, Row *r)
+{
+    Library *lib = g->view.lib;
+    Buf      b(a);
+    if (r->kind == ROW_GAME) {
+        print(&b, "g:");
+        print(&b, lib->games[r->game].id);
+        return finish(&b);
+    } else if (r->kind == ROW_SET) {
+        FileSet *s = &lib->sets[r->set];
+        print(&b, lib->games[s->game].id);
+        putbyte(&b, ':');
+        print(&b, s->key);
+        return finish(&b);
+    } else if ((r->kind==ROW_FILE || r->kind==ROW_PART) && lib->files[r->file].resolved) {
+        LibFile *f = &lib->files[r->file];
+        return filemark(a, lib->games[f->game].id, f->filename);
+    }
+    return {};
+}
+
+static void toggleignore(Gui *g, Str key)
+{
+    Config     c   = g->config;
+    Slice<Str> ks  = {};
+    b32        had = 0;
+    for (iz i = 0; i < c.ignore.len; i++) {
+        if (c.ignore[i] == key) {
+            had = 1;
+        } else {
+            ks = push(&g->perm, ks, c.ignore[i]);
+        }
+    }
+    if (!had) {
+        ks = push(&g->perm, ks, clone(&g->perm, key));
+    }
+    c.ignore = ks;
+    if (!saveconfig(g->app, g->frame, c)) {
+        notice(g, "Could not save config.json.", TONE_BAD);
+        return;
+    }
+    g->config    = c;
+    g->viewdirty = 1;
+    notice(g, had ? Str("No longer ignored.") : Str("Ignored: left out of updates and counts."),
+           TONE_DIM);
+}
+
+// A progress bar drawn by hand, as an item: a rounded track and fill,
+// and the percentage over both in their own colors.
+static void progressbar(Gui *g, f32 w, f64 frac, b32 paused, b32 label)
+{
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    f32    h  = label ? smallline(g) + px(g, 2) : px(g, 6);
+    ImVec2 p  = ImGui::GetCursorScreenPos();
+    ImVec2 q  = ImVec2(p.x+w, p.y+h);
+    f32    rr = h/2;
+    frac = frac<0 ? 0 : frac>1 ? 1 : frac;
+    f32    fx = p.x + (f32)(w*frac);
+    dl->AddRectFilled(p, q, g->pal->bartrack, rr);
+    if (frac > 0) {
+        // The track's shape, cut off at the fraction
+        dl->PushClipRect(p, ImVec2(fx, q.y), true);
+        dl->AddRectFilled(p, q, paused ? g->pal->barpaused : g->pal->barfill, rr);
+        dl->PopClipRect();
+    }
+    if (label) {
+        Arena a = g->frame;
+        Buf   b(&a, 8);
+        print(&b, (i64)(frac*100));
+        putbyte(&b, '%');
+        Str s = finish(&b);
+        pushsmall(g);
+        ImVec2 ts = ImGui::CalcTextSize((char *)s.data, (char *)s.data+s.len);
+        ImVec2 tp = ImVec2(p.x+(w-ts.x)/2, p.y+(h-ts.y)/2);
+        dl->PushClipRect(ImVec2(fx, p.y), q, true);
+        dl->AddText(tp, g->pal->barlabeltrack, (char *)s.data, (char *)s.data+s.len);
+        dl->PopClipRect();
+        dl->PushClipRect(p, ImVec2(fx, q.y), true);
+        dl->AddText(tp, g->pal->barlabelfill, (char *)s.data, (char *)s.data+s.len);
+        dl->PopClipRect();
+        popfont();
+    }
+    ImGui::Dummy(ImVec2(w, h));
+}
+
+// A spinner, turning a step on each progress tick.
+static void spinner(Gui *g)
+{
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    f32    s = ImGui::GetTextLineHeight();
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    ImVec2 c = ImVec2(p.x+s/2, p.y+s/2);
+    f32    a = (f32)((g->lasttick/100000) % 12) * (6.2831853f/12);
+    dl->PathArcTo(c, s*0.36f, a, a+4.4f, 16);
+    dl->PathStroke(g->pal->accent, px(g, 2));
+    ImGui::Dummy(ImVec2(s, s));
+}
+
+static void printspan(Buf *b, i64 s)
+{
+    if (s >= 3600) {
+        print(b, s/3600);
+        putbyte(b, 'h');
+        printpad(b, s/60%60, 2);
+        putbyte(b, 'm');
+    } else if (s >= 60) {
+        print(b, s/60);
+        putbyte(b, 'm');
+        printpad(b, s%60, 2);
+        putbyte(b, 's');
+    } else {
+        print(b, s);
+        putbyte(b, 's');
+    }
+}
+
+enum : i32 {
+    G_NEEDS,
+    G_HELD,
+    G_ACTIVE,
+    G_STAGED,
+    G_PAUSED,
+    G_QUEUED,
+    G_FAILED,
+    G_DONE,
+    G_COUNT,
+};
+
+static char const *const groupnames[G_COUNT] = {
+    "Needs you", "Held", "Active", "Waiting for other parts", "Paused",
+    "Queued", "Failed", "Done",
+};
+
+static i32 xgroup(Item *it)
+{
+    if (it->removing) {
+        return G_ACTIVE;
+    }
+    switch (it->state) {
+    case I_BLOCKED: return G_NEEDS;
+    case I_HELD:    return G_HELD;
+    case I_STAGED:  return it->job ? G_ACTIVE : G_STAGED;
+    case I_PAUSED:  return G_PAUSED;
+    case I_QUEUED:  return it->paused ? G_PAUSED : G_QUEUED;
+    case I_FAILED:  return G_FAILED;
+    case I_DONE:    return G_DONE;
+    }
+    return G_ACTIVE;  // checking, downloading, finalizing
+}
+
+// What a member is doing, in a word.
+static Str memberword(Item *it, Member *m)
+{
+    if (it->removing)                           return "removing";
+    if (m->job && m->jobkind==JOB_FETCH)        return "downloading";
+    if (m->job && m->jobkind==JOB_READBACK)     return "checking";
+    if (m->job && m->jobkind==JOB_DISCARD)      return "discarding";
+    if (it->job && it->jobkind==JOB_FINALIZE)   return "placing";
+    if (it->job && it->jobkind==JOB_CHECK)      return "checking yours";
+    if (it->job && it->jobkind==JOB_RECONCILE)  return "looking";
+    switch (m->state) {
+    case M_KEEP:       return "unchanged";
+    case M_DOWNLOADED: return "downloaded";
+    case M_STAGED:     return "staged";
+    case M_PLACED:     return "placed";
+    case M_FAILED:     return "failed";
+    }
+    return "waiting";
+}
+
+// An item's buttons, at the line's end.
+static void itembuttons(Gui *g, Item *it, i32 group)
+{
+    QueueTask *q = g->q;
+    Arena      a = g->frame;
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(px(g, 4), px(g, 1)));
+    if (group==G_ACTIVE || group==G_QUEUED || group==G_HELD || group==G_STAGED) {
+        if (!it->removing && ImGui::SmallButton(ICON_PAUSE "##pause")) {
+            queueitempause(q, it->id, 1);
+        }
+        tooltip("Pause");
+    } else if (group == G_PAUSED) {
+        if (ImGui::SmallButton(ICON_PLAY "##resume")) {
+            queueitempause(q, it->id, 0);
+            queuepause(q, 0);
+        }
+        tooltip("Resume");
+    }
+    if (group==G_NEEDS || group==G_FAILED || group==G_HELD) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton(ICON_RETRY "##retry")) {
+            queueretry(q, it->id);
+        }
+        tooltip("Retry");
+    }
+    if (group==G_DONE || group==G_NEEDS) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton(ICON_FOLDER "##show")) {
+            Str dir = join(&a, g->fs->root, it->folder);
+            os_guireveal(g->os, a, dir);
+        }
+        tooltip("Show folder");
+    }
+    // As queueremove allows: a planned set only once it stopped
+    b32 stopped = it->state==I_BLOCKED || it->state==I_FAILED;
+    if (group!=G_DONE && !it->removing && (!it->planned || stopped)) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton(ICON_STOP "##cancel")) {
+            ImGui::OpenPopup("cancel");
+        }
+        tooltip("Cancel");
+        if (ImGui::BeginPopup("cancel")) {
+            if (ImGui::MenuItem("Keep partial: pause it")) {
+                queueitempause(q, it->id, 1);
+            }
+            if (ImGui::MenuItem("Delete partial and remove")) {
+                Str err = queueremove(q, it->id);
+                if (err.data) {
+                    notice(g, concat(&a, "Can't remove it: ", err), TONE_BAD);
+                }
+            }
+            ImGui::EndPopup();
+        }
+    }
+    ImGui::PopStyleVar();
+}
+
+enum : i32 {
+    XC_ICON,
+    XC_NAME,
+    XC_STATE,
+    XC_BYTES,
+    XC_BAR,
+    XC_SPEED,
+    XC_ETA,
+    XC_ACTIONS,
+    XC_COUNT,
+};
+
+static void xline(Gui *g, Item *it, Member *m, i32 group, i32 id)
+{
+    Arena a = g->frame;
+    ImGui::TableNextRow();
+    ImGui::PushID(id);
+    ImGui::TableSetColumnIndex(XC_ICON);
+    if (group == G_ACTIVE) {
+        spinner(g);
+    } else if (group==G_NEEDS || group==G_HELD) {
+        textcolor(ICON_WARNING, g->pal->tone[TONE_AMBER]);
+    } else if (group == G_FAILED) {
+        textcolor(ICON_ERROR, g->pal->tone[TONE_BAD]);
+    } else if (group == G_DONE) {
+        textcolor(ICON_DONE, g->pal->tone[TONE_OK]);
+    } else {
+        textcolor(group==G_PAUSED ? Str(ICON_PAUSE) : Str("\xc2\xb7"), g->pal->dim);
+    }
+
+    ImGui::TableSetColumnIndex(XC_NAME);
+    Buf nb(&a, 256);
+    print(&nb, it->title);
+    print(&nb, " \xe2\x80\xba ");
+    if (m) {
+        print(&nb, m->rec.file);
+    } else if (it->members.len == 1) {
+        print(&nb, it->members[0].rec.file);
+    } else {
+        print(&nb, it->setkey);
+        print(&nb, " (");
+        print(&nb, (i64)it->members.len);
+        print(&nb, " files)");
+    }
+    textfit(finish(&nb));
+
+    ImGui::TableSetColumnIndex(XC_STATE);
+    Str word = m ? memberword(it, m) : Str(itemstates[it->state]);
+    if (!m && it->paused && it->state!=I_DONE) word = "paused";
+    if (group==G_NEEDS || group==G_HELD || group==G_FAILED) {
+        word = it->why.len ? it->why : word;
+        if (m && m->note.len) word = m->note;
+    }
+    pushsmall(g);
+    textcolor(word, group==G_NEEDS || group==G_FAILED ? g->pal->tone[TONE_BAD]
+                  : group==G_HELD ? g->pal->tone[TONE_AMBER] : g->pal->dim);
+    popfont();
+    if (word.len > 28) {
+        tooltip(word);
+    }
+
+    i64 total = 0, done = 0;
+    if (m) {
+        total = m->rec.bytes;
+        done  = m->state>=M_DOWNLOADED && m->state!=M_FAILED ? total
+              : m->job && m->jobkind==JOB_FETCH ? m->done : m->kept;
+    } else {
+        for (iz k = 0; k < it->members.len; k++) {
+            Member *x = it->members.data + k;
+            if (x->state == M_KEEP) continue;
+            total += x->rec.bytes;
+            done  += x->state>=M_DOWNLOADED && x->state!=M_FAILED ? x->rec.bytes
+                   : x->job && x->jobkind==JOB_FETCH ? x->done : x->kept;
+        }
+    }
+    ImGui::TableSetColumnIndex(XC_BYTES);
+    Buf bb(&a, 48);
+    if (group==G_ACTIVE || group==G_PAUSED || group==G_FAILED || group==G_NEEDS) {
+        printsize(&bb, done);
+        print(&bb, " / ");
+    }
+    printsize(&bb, total);
+    pushsmall(g);
+    textcolor(finish(&bb), g->pal->dim);
+    popfont();
+
+    ImGui::TableSetColumnIndex(XC_BAR);
+    if (group!=G_DONE && group!=G_QUEUED && total>0) {
+        progressbar(g, ImGui::GetContentRegionAvail().x, (f64)done/(f64)total,
+                    group!=G_ACTIVE, 1);
+    }
+
+    i64 rate = m ? m->rate : 0;
+    if (!m) {
+        for (iz k = 0; k < it->members.len; k++) rate += it->members[k].rate;
+    }
+    if (group==G_ACTIVE && rate>0) {
+        ImGui::TableSetColumnIndex(XC_SPEED);
+        Buf sb(&a, 32);
+        printsize(&sb, rate);
+        print(&sb, "/s");
+        pushsmall(g);
+        textcolor(finish(&sb), g->pal->dim);
+        popfont();
+        ImGui::TableSetColumnIndex(XC_ETA);
+        Buf eb(&a, 32);
+        printspan(&eb, (total-done)/rate);
+        pushsmall(g);
+        textcolor(finish(&eb), g->pal->dim);
+        popfont();
+    }
+
+    ImGui::TableSetColumnIndex(XC_ACTIONS);
+    if (!m || m==it->members.data) {
+        itembuttons(g, it, group);
+    }
+    ImGui::PopID();
+}
+
+// A verify's line, running or finished.
+static void vline(Gui *g, Verify *vf, i32 id)
+{
+    Arena a = g->frame;
+    ImGui::TableNextRow();
+    ImGui::PushID(id);
+    ImGui::TableSetColumnIndex(XC_ICON);
+    b32 ok = vf->state==V_DONE && vf->match;
+    b32 un = vf->state==V_DONE && vf->unknown;
+    if (vf->state < V_DONE) {
+        spinner(g);
+    } else {
+        textcolor(ok || un ? Str(ICON_SHIELD) : Str(ICON_WARNING),
+                  ok ? g->pal->tone[TONE_OK] : un ? g->pal->dim : g->pal->tone[TONE_AMBER]);
+    }
+    ImGui::TableSetColumnIndex(XC_NAME);
+    Str base = vf->path;
+    for (Cut c = cut(base, '/'); c.ok; c = cut(c.tail, '/')) {
+        base = c.tail;
+    }
+    textfit(concat(&a, concat(&a, vf->title, " \xe2\x80\xba "), base));
+    ImGui::TableSetColumnIndex(XC_STATE);
+    pushsmall(g);
+    textcolor(vf->state<V_DONE ? Str("verifying") : vf->note,
+              vf->state<V_DONE || ok || un ? g->pal->dim : g->pal->tone[TONE_AMBER]);
+    if (vf->state==V_DONE && vf->note.len>24) {
+        tooltip(vf->note);
+    }
+    popfont();
+    if (vf->state < V_DONE && vf->total > 0) {
+        ImGui::TableSetColumnIndex(XC_BAR);
+        progressbar(g, ImGui::GetContentRegionAvail().x, (f64)vf->done/(f64)vf->total, 0, 1);
+    }
+    ImGui::PopID();
+}
+
+// The panel's height: its header, and its lines when unfolded.
+static f32 xfersheight(Gui *g)
+{
+    if (!g->q || (!g->q->items.len && !g->q->verifies.len && !g->verifywait.len)) {
+        return 0;
+    }
+    // Unfolded, it fits the rows drawn last frame, up to a cap
+    f32 head = ImGui::GetFrameHeightWithSpacing() + px(g, 6);
+    if (!g->xfersopen) {
+        return head;
+    }
+    f32 rowh = ImGui::GetFrameHeight() + 2*ImGui::GetStyle().CellPadding.y;
+    f32 body = (f32)(g->xfersrows>1 ? g->xfersrows : 1)*rowh + px(g, 8);
+    f32 cap  = ImGui::GetMainViewport()->Size.y * 0.4f;
+    cap  = cap<px(g, 160) ? px(g, 160) : cap;
+    f32 h    = head + (body<cap ? body : cap);
+    f32 room = g->xfersroom>head ? g->xfersroom : head;  // a short window
+    return h<room ? h : room;
+}
+
+static void uixfers(Gui *g)
+{
+    f32 height = xfersheight(g);
+    if (height <= 0) {
+        return;
+    }
+    QueueTask *q = g->q;
+    Arena      a = g->frame;
+
+    // Counts for the header
+    i32 count[G_COUNT] = {};
+    i64 left = 0;
+    i32 fetching = 0;
+    for (iz i = 0; i < q->items.len; i++) {
+        Item *it = q->items.data + i;
+        if (it->gone) continue;
+        count[xgroup(it)]++;
+        for (iz k = 0; k < it->members.len; k++) {
+            Member *m = it->members.data + k;
+            fetching += m->job && m->jobkind==JOB_FETCH;
+            if (it->state!=I_DONE && (m->state==M_TODO || m->job)) {
+                left += m->rec.bytes - (m->job && m->jobkind==JOB_FETCH ? m->done : m->kept);
+            }
+        }
+    }
+    i32 verifying = 0;
+    for (iz i = 0; i < q->verifies.len; i++) {
+        verifying += q->verifies[i].state < V_DONE;
+    }
+    verifying += (i32)g->verifywait.len;
+
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    f32    w = ImGui::GetContentRegionAvail().x;
+    dl->AddRectFilled(p, ImVec2(p.x+w, p.y+height), g->pal->xfer, px(g, 4));
+    ImGui::SetCursorScreenPos(ImVec2(p.x+px(g, 4), p.y+px(g, 3)));
+    ImGui::BeginGroup();
+    ImGui::PushStyleColor(ImGuiCol_Button, 0);
+    if (ImGui::Button(g->xfersopen ? ICON_DOWN "##xf" : ICON_RIGHT "##xf")) {
+        g->xfersopen = !g->xfersopen;
+    }
+    ImGui::PopStyleColor();
+    ImGui::SameLine();
+    ImGui::AlignTextToFramePadding();
+    ImGui::PushFont(g->fonts.mono, 0);
+    Buf hb(&a, 256);
+    print(&hb, "==> Transfers");
+    if (q->paused) {
+        print(&hb, "  paused");
+    }
+    print(&hb, "  ");
+    print(&hb, (i64)fetching);
+    print(&hb, " active");
+    if (count[G_NEEDS]) {
+        print(&hb, " \xc2\xb7 ");
+        print(&hb, (i64)count[G_NEEDS]);
+        print(&hb, " need you");
+    }
+    if (count[G_QUEUED]) {
+        print(&hb, " \xc2\xb7 ");
+        print(&hb, (i64)count[G_QUEUED]);
+        print(&hb, " queued");
+    }
+    if (verifying) {
+        print(&hb, " \xc2\xb7 ");
+        print(&hb, (i64)verifying);
+        print(&hb, " verifying");
+    }
+    if (fetching && g->rate>0) {
+        print(&hb, " \xc2\xb7 ");
+        printsize(&hb, g->rate);
+        print(&hb, "/s \xc2\xb7 about ");
+        printspan(&hb, left/g->rate);
+        print(&hb, " left");
+    }
+    text(finish(&hb));
+    ImGui::PopFont();
+    ImGui::SameLine(w - px(g, 230));
+    if (queuepausable(q)) {
+        if (ImGui::SmallButton(q->paused ? ICON_PLAY " Resume all" : ICON_PAUSE " Pause all")) {
+            queuepause(q, !q->paused);
+        }
+        ImGui::SameLine();
+    }
+    b32 anydone = count[G_DONE] > 0;
+    for (iz i = 0; i < q->verifies.len; i++) {
+        anydone |= q->verifies[i].state >= V_DONE;
+    }
+    ImGui::BeginDisabled(!anydone);
+    if (ImGui::SmallButton("Clear done")) {
+        queuecleardone(q);
+        Slice<Verify> keep = {};
+        for (iz i = 0; i < q->verifies.len; i++) {
+            if (q->verifies[i].state < V_DONE) keep = push(&q->mem, keep, q->verifies[i]);
+        }
+        q->verifies = keep;
+        q->changes++;
+    }
+    ImGui::EndDisabled();
+    ImGui::EndGroup();
+
+    if (g->xfersopen) {
+        ImGui::SetCursorScreenPos(ImVec2(p.x+px(g, 4), ImGui::GetCursorScreenPos().y));
+        ImGuiTableFlags tf = ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit;
+        ImVec2 size = ImVec2(w - px(g, 8), p.y + height - px(g, 4) - ImGui::GetCursorScreenPos().y);
+        ImGui::PushStyleColor(ImGuiCol_TableRowBg, 0);
+        ImGui::PushStyleColor(ImGuiCol_TableRowBgAlt, 0);
+        if (ImGui::BeginTable("xfers", XC_COUNT, tf, size)) {
+            // The fixed columns shrink in a narrow window, so the name
+            // keeps a third of it
+            f32 fixed = px(g, 170+130+140+70+56+92);
+            f32 k     = size.x*2/3 / fixed;
+            k = k<1 ? k : 1;
+            ImGui::TableSetupColumn("##i", 0, ImGui::GetTextLineHeight());
+            ImGui::TableSetupColumn("##n", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn("##s", 0, k*px(g, 170));
+            ImGui::TableSetupColumn("##b", 0, k*px(g, 130));
+            ImGui::TableSetupColumn("##p", 0, k*px(g, 140));
+            ImGui::TableSetupColumn("##v", 0, k*px(g, 70));
+            ImGui::TableSetupColumn("##e", 0, k*px(g, 56));
+            ImGui::TableSetupColumn("##a", 0, px(g, 92));
+            i32 id    = 0;
+            i32 heads = 0;
+            for (i32 grp = 0; grp < G_COUNT; grp++) {
+                if (grp == G_ACTIVE) {
+                    for (iz i = 0; i < q->verifies.len; i++) {
+                        if (q->verifies[i].state < V_DONE) vline(g, q->verifies.data+i, id++);
+                    }
+                }
+                if (!count[grp]) {
+                    continue;
+                }
+                if (grp==G_QUEUED || grp==G_DONE) {
+                    // Collapsed to a count
+                    i64 bytes = 0;
+                    for (iz i = 0; i < q->items.len; i++) {
+                        Item *it = q->items.data + i;
+                        if (it->gone || xgroup(it)!=grp) continue;
+                        for (iz k = 0; k < it->members.len; k++) {
+                            bytes += it->members[k].state==M_KEEP ? 0 : it->members[k].rec.bytes;
+                        }
+                    }
+                    ImGui::TableNextRow();
+                    heads++;
+                    ImGui::TableSetColumnIndex(XC_ICON);
+                    textcolor(grp==G_DONE ? Str(ICON_DONE) : Str("\xe2\x8b\xaf"),
+                              grp==G_DONE ? g->pal->tone[TONE_OK] : g->pal->dim);
+                    ImGui::TableSetColumnIndex(XC_NAME);
+                    Buf cb(&a, 64);
+                    print(&cb, (i64)count[grp]);
+                    print(&cb, grp==G_DONE ? Str(" done") : Str(" queued"));
+                    textcolor(finish(&cb), g->pal->dim);
+                    ImGui::TableSetColumnIndex(XC_BYTES);
+                    pushsmall(g);
+                    textcolor(sizestr(&a, bytes), g->pal->dim);
+                    popfont();
+                    continue;
+                }
+                ImGui::TableNextRow();
+                heads++;
+                ImGui::TableSetColumnIndex(XC_NAME);
+                pushsmall(g);
+                textcolor(cstr((char *)groupnames[grp]), g->pal->dim);
+                popfont();
+                for (iz i = 0; i < q->items.len; i++) {
+                    Item *it = q->items.data + i;
+                    if (it->gone || xgroup(it)!=grp) {
+                        continue;
+                    }
+                    if (grp==G_ACTIVE && it->members.len>1) {
+                        for (iz k = 0; k < it->members.len; k++) {
+                            if (it->members[k].state == M_KEEP) continue;
+                            xline(g, it, it->members.data+k, grp, id++);
+                        }
+                    } else {
+                        xline(g, it, grp==G_ACTIVE ? it->members.data : 0, grp, id++);
+                    }
+                }
+            }
+            for (iz i = 0; i < q->verifies.len; i++) {
+                if (q->verifies[i].state >= V_DONE) vline(g, q->verifies.data+i, id++);
+            }
+            g->xfersrows = heads + id;
+            ImGui::EndTable();
+        }
+        ImGui::PopStyleColor(2);
+    }
+    ImGui::SetCursorScreenPos(ImVec2(p.x, p.y+height+px(g, 4)));
+    ImGui::Dummy(ImVec2(0, 0));
 }
 
 
@@ -1234,9 +2179,18 @@ static void uistatus(Gui *g)
         }
         textcolor(finish(&b), g->pal->dim);
         ImGui::SameLine();
-        if (ImGui::SmallButton(ICON_LOCK " Read-only")) {
-            g->allowdlg = 1;
+        if (ImGui::SmallButton(writable(g) ? "Changes allowed" : ICON_LOCK " Read-only")) {
+            openallow(g);
         }
+    }
+    if (g->qerr.len) {
+        ImGui::SameLine();
+        textcolor(concat(&a, "\xc2\xb7 ", g->qerr), g->pal->tone[TONE_BAD]);
+    }
+    if (g->notice.len) {
+        ImGui::SameLine();
+        textcolor(concat(&a, "\xc2\xb7 ", g->notice),
+                  g->noticetone==TONE_DIM ? g->pal->dim : g->pal->tone[g->noticetone]);
     }
     if (g->lock < 0) {
         ImGui::SameLine();
@@ -1267,7 +2221,13 @@ static b32 beginmodal(Gui *g, char *name, b32 *open, f32 width)
     if (!r) {
         return 0;
     }
-    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+    // Esc cancels, and so does Enter unless keyboard navigation put
+    // the focus on another button.
+    ImGuiIO &io = ImGui::GetIO();
+    b32 enter = !io.WantTextInput && !io.NavVisible &&
+                (ImGui::IsKeyPressed(ImGuiKey_Enter, false) ||
+                 ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false));
+    if (enter || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
         *open = 0;
         ImGui::CloseCurrentPopup();
     }
@@ -1279,27 +2239,279 @@ static void uiallow(Gui *g)
     if (!beginmodal(g, (char *)"Allow changes###allow", &g->allowdlg, 560)) {
         return;
     }
-    Arena a = g->frame;
+    Arena       a  = g->frame;
+    AllowCheck *ac = &g->allow;
+    b32         on = writable(g);
     ImGui::PushTextWrapPos(0);
-    text(concat(&a, "Allowing changes to ", concat(&a, g->root,
-         " would let magog:")));
+    text(concat(&a, on ? Str("magog may change ") : Str("Allowing changes to "),
+                concat(&a, g->root, on ? Str(". It may:") : Str(" lets magog:"))));
     text("  \xe2\x80\xa2 create game folders, and !Temp inside them for downloads");
     text("  \xe2\x80\xa2 place finished downloads in their game's folder");
-    text("  \xe2\x80\xa2 move a reissued file's old copy into old/<date>/, never deleting it");
-    ImGui::Spacing();
-    textcolor("This version only reads the folder: downloads come in the next "
-              "one, and so does this switch.", g->pal->dim);
+    text("  \xe2\x80\xa2 move a file a download replaces into old/<date>/ in its game folder");
+    text("It never replaces or deletes your files.");
+    if (!on) {
+        ImGui::Spacing();
+        Buf b(&a, 128);
+        print(&b, (i64)ac->games);
+        print(&b, " of its ");
+        print(&b, (i64)ac->dirs);
+        print(&b, ac->dirs==1 ? Str(" folder is a game") : Str(" folders are games"));
+        print(&b, " in your library.");
+        textcolor(finish(&b), g->pal->dim);
+        if (ac->why.len) {
+            textcolor(concat(&a, "magog can't change this folder, since ", concat(&a, ac->why, ".")),
+                      g->pal->tone[TONE_BAD]);
+        } else if (ac->doubtful) {
+            textcolor(ac->driveroot ? Str("That is a whole drive: is it the right folder?")
+                                    : Str("Few of its folders are games: is it the right folder?"),
+                      g->pal->tone[TONE_AMBER]);
+            checkbox("Yes, this is the folder with my GOG installers", &g->allowsure);
+        }
+        if (g->lock < 0) {
+            textcolor("Another magog is running: try again once it finishes.",
+                      g->pal->tone[TONE_AMBER]);
+        }
+    }
     ImGui::PopTextWrapPos();
     ImGui::Spacing();
+    b32 dflt = ImGui::Button(on ? "Close" : "Cancel");
     ImGui::SetItemDefaultFocus();
-    if (ImGui::Button("Cancel")) {
+    if (dflt) {
         g->allowdlg = 0;
         ImGui::CloseCurrentPopup();
     }
     ImGui::SameLine();
-    ImGui::BeginDisabled();
-    ImGui::Button("Allow changes");
-    ImGui::EndDisabled();
+    LibConfig *lc = findlib(&g->perm, &g->config, g->root);
+    if (on) {
+        b32 busy = g->q && queuebusy(g->q);
+        ImGui::BeginDisabled(busy);
+        b32 stop = ImGui::Button("Stop allowing changes");
+        ImGui::EndDisabled();
+        if (busy && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip|
+                                         ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::BeginTooltip();
+            text("Finish or remove the downloads first: they write here.");
+            ImGui::EndTooltip();
+        }
+        if (stop) {
+            lc->writable = 0;
+            if (!saveconfig(g->app, a, g->config)) {
+                notice(g, "Could not save config.json.", TONE_BAD);
+            }
+            refreshfs(g);
+            g->allowdlg = 0;
+            ImGui::CloseCurrentPopup();
+        }
+    } else {
+        b32 can = !ac->why.len && (!ac->doubtful || g->allowsure) && g->lock>=0;
+        if (primarybutton(g, (char *)"Allow changes", can)) {
+            lc->rootid   = ac->rootid;
+            lc->writable = 1;
+            if (!saveconfig(g->app, a, g->config)) {
+                lc->writable = 0;
+                notice(g, "Could not save config.json.", TONE_BAD);
+            } else {
+                notice(g, concat(&a, "magog may now change ", g->root), TONE_OK);
+            }
+            refreshfs(g);
+            g->allowdlg = 0;
+            ImGui::CloseCurrentPopup();
+        }
+    }
+    ImGui::EndPopup();
+}
+
+// Confirm a download: what it fetches, what moves into old/, the space.
+static void uiconfirm(Gui *g)
+{
+    if (g->confirmdlg && g->q!=g->confirmq) {
+        g->confirmdlg = 0;  // the folder changed: its plan is for another
+    }
+    if (!beginmodal(g, (char *)"Download###confirm", &g->confirmdlg, 700)) {
+        return;
+    }
+    ConfirmPlan *p = g->plan;
+    Arena        a = g->frame;
+    // What queued downloads will still allocate is as good as used
+    i64       freeb = g->freebytes<0 ? -1 : g->freebytes - p->owed;
+    b32       room  = freeb<0 || p->bytes<=freeb-SPACE_MARGIN;
+    ImGui::PushTextWrapPos(0);
+    Buf b(&a, 256);
+    if (!p->items) {
+        print(&b, "Nothing to fetch.");
+    } else if (!p->files && !p->sum.resumed) {
+        print(&b, "Nothing to fetch now.");
+    } else if (!p->files) {
+        print(&b, "Resume ");
+        print(&b, (i64)p->sum.resumed);
+        print(&b, p->sum.resumed==1 ? Str(" paused download.") : Str(" paused downloads."));
+    } else {
+        print(&b, "Fetch ");
+        print(&b, (i64)p->files);
+        print(&b, p->files==1 ? Str(" file, ") : Str(" files, "));
+        printsize(&b, p->bytes);
+        print(&b, ", into ");
+        print(&b, g->root);
+        if (p->sum.resumed) {
+            print(&b, ", and resume ");
+            print(&b, (i64)p->sum.resumed);
+            print(&b, p->sum.resumed==1 ? Str(" paused download") : Str(" paused downloads"));
+        }
+        print(&b, ".");
+    }
+    text(finish(&b));
+    if (p->moving) {
+        Buf c(&a, 256);
+        print(&c, (i64)p->moving);
+        print(&c, p->moving==1 ? Str(" of your files (") : Str(" of your files ("));
+        printsize(&c, p->moved);
+        print(&c, p->moving==1 ? Str(") moves") : Str(") move"));
+        print(&c, " into old/<date>/ in its game folder, kept as it is.");
+        text(finish(&c));
+    }
+    if (p->checks) {
+        Buf c(&a, 128);
+        print(&c, (i64)p->checks);
+        print(&c, p->checks==1 ? Str(" part you have is checked first, and kept if identical.")
+                               : Str(" parts you have are checked first, and kept if identical."));
+        textcolor(finish(&c), g->pal->dim);
+    }
+    if (freeb >= 0) {
+        Buf c(&a, 128);
+        printsize(&c, freeb);
+        print(&c, p->owed ? Str(" free once queued downloads are in, ") : Str(" free now, "));
+        printsize(&c, freeb - p->bytes);
+        print(&c, " after.");
+        textcolor(finish(&c), g->pal->dim);
+    }
+    if (!room) {
+        textcolor("Not enough free space: magog keeps 1 GB free beyond its downloads.",
+                  g->pal->tone[TONE_BAD]);
+    }
+    if (p->sum.galaxy) {
+        Buf c(&a, 128);
+        print(&c, (i64)p->sum.galaxy);
+        print(&c, p->sum.galaxy==1 ? Str(" set Galaxy is downloading is left to it.")
+                                   : Str(" sets Galaxy is downloading are left to it."));
+        textcolor(finish(&c), g->pal->tone[TONE_AMBER]);
+    }
+    if (p->sum.unresolved) {
+        Buf c(&a, 128);
+        print(&c, (i64)p->sum.unresolved);
+        print(&c, p->sum.unresolved==1 ? Str(" set with a file of unknown size is skipped (sync first).")
+                                       : Str(" sets with a file of unknown size are skipped (sync first)."));
+        textcolor(finish(&c), g->pal->dim);
+    }
+    if (p->sum.blocked) {
+        Buf c(&a, 128);
+        print(&c, (i64)p->sum.blocked);
+        print(&c, p->sum.blocked==1 ? Str(" set is queued but waits on you: a file of the same name is queued at another size.")
+                                    : Str(" sets are queued but wait on you: a file of the same name is queued at another size."));
+        textcolor(finish(&c), g->pal->tone[TONE_AMBER]);
+    }
+    if (p->sum.toolong) {
+        Buf c(&a, 256);
+        print(&c, (i64)p->sum.toolong);
+        print(&c, p->sum.toolong==1 ? Str(" set is refused: a path would pass ")
+                                    : Str(" sets are refused: a path would pass "));
+        print(&c, (i64)pathbudget(g->fs->faults));
+        print(&c, " characters, such as ");
+        print(&c, p->sum.longest);
+        textcolor(finish(&c), g->pal->tone[TONE_BAD]);
+    }
+    ImGui::PopTextWrapPos();
+    if (p->lines.len) {
+        f32 h = (f32)p->lines.len*ImGui::GetTextLineHeightWithSpacing()
+              + 2*ImGui::GetStyle().WindowPadding.y;
+        ImGui::BeginChild("list", ImVec2(0, h<px(g, 260) ? h : px(g, 260)),
+                          ImGuiChildFlags_Borders);
+        ImGuiListClipper clip;
+        clip.Begin((i32)p->lines.len);
+        while (clip.Step()) {
+            for (i32 i = clip.DisplayStart; i < clip.DisplayEnd; i++) {
+                text(p->lines[i]);
+            }
+        }
+        ImGui::EndChild();
+    }
+    ImGui::Spacing();
+    b32 dflt = ImGui::Button("Cancel");
+    ImGui::SetItemDefaultFocus();
+    if (dflt) {
+        g->confirmdlg = 0;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    b32 can = p->items && room && writable(g);
+    if (primarybutton(g, (char *)ICON_DOWNLOAD "  Download", can)) {
+        if (g->confirmlib != g->libsnap) {
+            notice(g, "The library changed meanwhile: nothing was queued, try again.", TONE_AMBER);
+        } else {
+            AddSum r = queueadd(g->q, &g->view, g->confirmsets, g->confirmany);
+            Buf    c(&a, 256);
+            if (r.items) {
+                print(&c, "Queued ");
+                print(&c, (i64)r.files);
+                print(&c, r.files==1 ? Str(" file, ") : Str(" files, "));
+                printsize(&c, r.bytes);
+                if (r.resumed) {
+                    print(&c, ", resumed ");
+                    print(&c, (i64)r.resumed);
+                }
+            } else if (r.resumed) {
+                print(&c, "Resumed ");
+                print(&c, (i64)r.resumed);
+                print(&c, r.resumed==1 ? Str(" download") : Str(" downloads"));
+            } else {
+                print(&c, "Nothing new to queue");
+            }
+            if (r.queued) {
+                print(&c, " (");
+                print(&c, (i64)r.queued);
+                print(&c, " already queued)");
+            }
+            if (r.blocked) {
+                print(&c, "; ");
+                print(&c, (i64)r.blocked);
+                print(&c, r.blocked==1 ? Str(" waits on you") : Str(" wait on you"));
+            }
+            if (r.toolong) {
+                print(&c, "; some were refused");
+            }
+            notice(g, finish(&c), r.toolong||r.blocked ? TONE_AMBER : TONE_DIM);
+            g->xfersopen = 1;
+            g->viewdirty = 1;
+            scheddirty(&g->sched);  // the next frame pumps the queue
+        }
+        g->confirmdlg = 0;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
+// Closing while downloads run.
+static void uiquit(Gui *g)
+{
+    if (!beginmodal(g, (char *)"Quit magog?###quit", &g->quitdlg, 480)) {
+        return;
+    }
+    ImGui::PushTextWrapPos(0);
+    text("Downloads are running. Quitting pauses them, keeping what has "
+         "arrived; they continue the next time magog starts.");
+    ImGui::PopTextWrapPos();
+    ImGui::Spacing();
+    b32 dflt = ImGui::Button("Cancel");
+    ImGui::SetItemDefaultFocus();
+    if (dflt) {
+        g->quitdlg = 0;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Pause and quit")) {
+        g->quitdlg = 0;
+        g->quit    = 1;
+        ImGui::CloseCurrentPopup();
+    }
     ImGui::EndPopup();
 }
 
@@ -1348,7 +2560,7 @@ static void uiwould(Gui *g, Slice<i32> games)
             u8  sc   = v->setcat[si];
             b32 want = sel ? setcheckable(v, si) && issetselected(g, si)
                      : g->tab==VIEW_UPDATES
-                     ? sc==CAT_REISSUE || sc==CAT_NEWVERSION || sc==CAT_UNVERIFIED
+                     ? updating(sc)
                      : sc==CAT_NEW;
             if (!want) continue;
             FileSet *st = &lib->sets[si];
@@ -1374,8 +2586,9 @@ static void uiwould(Gui *g, Slice<i32> games)
         }
     }
     ImGui::EndChild();
+    b32 dflt = ImGui::Button("Close");
     ImGui::SetItemDefaultFocus();
-    if (ImGui::Button("Close")) {
+    if (dflt) {
         g->readonlydlg = 0;
         ImGui::CloseCurrentPopup();
     }
@@ -1414,8 +2627,29 @@ static void uisettings(Gui *g)
     }
     ImGui::Spacing();
     ImGui::TextDisabled("Downloads");
-    textcolor("Parallel downloads, and verifying after each, come with "
-              "downloads in the next version.", g->pal->dim);
+    ImGui::BeginDisabled(g->lock < 0);
+    i32 par = g->config.parallel ? g->config.parallel : 3;
+    ImGui::SetNextItemWidth(px(g, 200));
+    if (ImGui::SliderInt("Parallel downloads", &par, 1, XFER_MAX)) {
+        g->config.parallel = par;
+        if (g->q) g->q->xferlimit = par;
+    }
+    if (ImGui::IsItemDeactivatedAfterEdit() && !saveconfig(g->app, a, g->config)) {
+        notice(g, "Could not save config.json.", TONE_BAD);
+    }
+    ImGui::EndDisabled();
+    textcolor("Every download is checked against GOG's checksums before it "
+              "is placed.", g->pal->dim);
+    text(writable(g) ? Str("Changes to the folder are allowed.")
+                     : Str("The folder is read-only to magog."));
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!g->root.len || g->rooterr.len);
+    if (ImGui::SmallButton(writable(g) ? "Change\xe2\x80\xa6##allow" : "Allow changes\xe2\x80\xa6")) {
+        g->settings = 0;
+        ImGui::CloseCurrentPopup();
+        openallow(g);
+    }
+    ImGui::EndDisabled();
     ImGui::Spacing();
     ImGui::TextDisabled("About");
     Buf b(&a, 256);
@@ -1428,8 +2662,9 @@ static void uisettings(Gui *g)
               "magog itself is in the public domain.", g->pal->dim);
     ImGui::PopTextWrapPos();
     ImGui::Spacing();
+    b32 dflt = ImGui::Button("Close");
     ImGui::SetItemDefaultFocus();
-    if (ImGui::Button("Close")) {
+    if (dflt) {
         g->settings = 0;
         ImGui::CloseCurrentPopup();
     }
@@ -1459,10 +2694,15 @@ static void uiframe(Gui *g)
     ImGuiWindowFlags wf = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                           ImGuiWindowFlags_NoSavedSettings |
                           ImGuiWindowFlags_NoBringToFrontOnFocus;
+    i32 screen = uiscreen(g);
+    if (screen == SCREEN_MAIN) {
+        // Laid out to fit: only the table and panels inside it scroll
+        wf |= ImGuiWindowFlags_NoScrollWithMouse;
+        ImGui::SetNextWindowScroll(ImVec2(0, 0));
+    }
     ImGui::Begin("magog", 0, wf);
     ImGui::PushFont(g->fonts.body, 0);
 
-    i32 screen = uiscreen(g);
     switch (screen) {
     case SCREEN_SIGNIN:
         uisignin(g);
@@ -1475,17 +2715,25 @@ static void uiframe(Gui *g)
         uitoolbar(g, games);
         if (g->hasview) {
             uitabs(g);
-            ImGui::SameLine(contentright() - px(g, 260));
+            // The filters, right-aligned, when they fit beside the tabs
             pushsmall(g);
-            textcolor(filtersummary(g), g->pal->dim);
+            Str fs = filtersummary(g);
+            f32 fw = ImGui::CalcTextSize((char *)fs.data, (char *)fs.data+fs.len).x;
+            f32 fx = contentright() - fw;
+            if (ImGui::GetWindowPos().x+fx > g->tabsright+px(g, 16)) {
+                ImGui::SameLine(fx);
+                textcolor(fs, g->pal->dim);
+            }
             popfont();
         }
-        if (g->root.len && !g->rooterr.len) {
+        if (g->root.len && !g->rooterr.len && !writable(g)) {
             uibanner(g);
         }
         if (g->hasview) {
             uitable(g, games);
+            uixfers(g);
             uiwould(g, games);
+            uiconfirm(g);
         } else {
             ImGui::Dummy(ImVec2(0, px(g, 40)));
             centered(g, 480);
@@ -1515,6 +2763,7 @@ static void uiframe(Gui *g)
         uisettings(g);
     } break;
     }
+    uiquit(g);
 
     ImGui::PopFont();
     ImGui::End();

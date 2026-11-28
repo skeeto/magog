@@ -176,6 +176,8 @@ static Stat       os_stat(Os *, Arena, Str path);
 static FileId     os_fileid(Os *, Arena, Str path);
 // Bytes free to this user on the volume holding path, or -1.
 static i64        os_diskfree(Os *, Arena, Str path);
+// Whether the volume holding path has hard links and stable file IDs.
+static b32        os_volumeok(Os *, Arena, Str path);
 // Whether any component of path past its first from bytes is a link,
 // or a reparse point that can't be told apart from one. A missing
 // component ends the walk: nothing exists past it.
@@ -222,6 +224,14 @@ static Str        os_tempdir(Os *, Arena *);
 static Str        os_getenv(Os *, Arena *, Str name);
 // Whether a process with this executable name runs, in any letter case.
 static b32        os_running(Os *, Arena, Str exe);
+// End the process at once: no flushing, nothing more written. Only for
+// the fault plan's "exit", which stands in for a crash.
+[[noreturn]] static void os_exit(Os *, i32 code);
+// Whether Ctrl+C or Ctrl+Break was pressed in the console (the CLI).
+static b32        os_interrupted(Os *);
+// While transferring: keep the computer awake, and ask for full speed
+// rather than power-saving scheduling. Call from the coordinator only.
+static void       os_keepawake(Os *, b32 on);
 // Open a URL in the user's web browser.
 static b32        os_openurl(Os *, Arena, Str url);
 // Text on the clipboard, or null. Its sequence number changes whenever
@@ -356,6 +366,8 @@ struct Token {
     i64 expires;  // Unix epoch milliseconds
 };
 
+struct Faults;
+
 struct App {
     Os    *os;
     Out   *out;
@@ -371,21 +383,26 @@ struct App {
     Arena  tokenmem;
     byte  *tokenbase;
     i32    requests;  // made to GOG this run, for the report
-    iz     actlog;    // actions.log, when actlogok
+    Lock   fslock;    // held by every safefs primitive, from any thread
+    iz     actlog;    // actions.log, when actlogok, under fslock
     b32    actlogok;
-    i64    actseq;    // records written to it this run
+    i64    actseq;    // records written to it this run, under fslock
+    Lock   spacelock; // checking free space and allocating a partial
+    Faults *faults;   // the fault plan, under the temporary folder only
 };
 
 
 #include "mailbox.cpp"
 #include "config.cpp"
-#include "safefs.cpp"
 #include "faults.cpp"
+#include "safefs.cpp"
 #include "gog.cpp"
 #include "library.cpp"
 #include "scan.cpp"
 #include "image.cpp"
 #include "engine.cpp"
+#include "transfer.cpp"
+#include "finalize.cpp"
 #include "jobs.cpp"
 #include "sync.cpp"
 #include "selftest.cpp"
@@ -395,6 +412,7 @@ struct App {
 #include "langs.cpp"
 #include "theme.cpp"
 #include "view.cpp"
+#include "queue.cpp"
 #include "sched.cpp"
 #include "place.cpp"
 

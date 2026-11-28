@@ -198,7 +198,7 @@ static Scan scanfolder(Os *os, Arena *perm, Arena scratch, Library *lib, Filter 
     r.games = alloc<GameScan>(perm, lib->games.len);
 
     Dirent *list = os_list(os, perm, root);
-    r.listed = list != 0;
+    r.listed = list || os_stat(os, scratch, root).isdir;  // empty is listed
     Map<Dirent *> *folders = 0;
     for (Dirent *e = list; e; e = e->next) {
         if (e->isdir) addentry(&folders, perm, e);

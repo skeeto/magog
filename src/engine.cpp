@@ -24,6 +24,8 @@ enum : i32 {
     POOL_NET,   // GOG's API and CDN
     POOL_DISK,  // scans, and later downloads' file work
     POOL_AUX,   // snapshot builds and saves
+    POOL_XFER,  // downloads, each one file from the CDN to !Temp
+    POOL_BULK,  // reading whole files back: read-back checks, verify
     POOL_COUNT,
 };
 
@@ -42,8 +44,9 @@ enum : u32 {
 };
 
 enum : i32 {
-    STOP_USER = 1,
-    STOP_QUIT = 2,
+    STOP_USER  = 1,  // cancel
+    STOP_QUIT  = 2,
+    STOP_PAUSE = 3,  // keep everything for a later resume
 };
 
 static iz reservesize(iz big)
@@ -156,6 +159,8 @@ struct JobSpec {
     i64       n[JOB_NUMS];
     Str       s[JOB_STRS];  // copied into the queue, then the job's arena
     Snapshot *ref;          // retained for the job, released after it
+    Fs       *fs;           // the library folder it may change, which
+                            //   outlives the engine; copied by the job
     b32       dead;         // stopped before any worker claimed it
 };
 
@@ -371,7 +376,12 @@ static iz workersize(i32 pool)
     if (sizeof(void *) == 8) {
         return (iz)1<<30;
     }
-    return pool==POOL_NET ? (iz)48<<20 : (iz)64<<20;
+    switch (pool) {
+    case POOL_NET:  return (iz)48<<20;
+    case POOL_XFER: return (iz)40<<20;  // a chunk, a resolve, scratch
+    case POOL_BULK: return (iz)40<<20;
+    }
+    return (iz)64<<20;
 }
 
 static void enginequit(Engine *e, Arena scratch);
@@ -481,8 +491,9 @@ static void settlestopped(Engine *e, JobSpec *j)
     d.task        = j->task;
     d.out.err     = "stopped";
     d.out.stopped = 1;
-    d.out.n[0]    = j->n[0];  // an icon's game
-    d.out.n[3]    = j->n[3];  // the tag, as runjob echoes it
+    for (i32 i = 0; i < JOB_NUMS; i++) {
+        d.out.n[i] = j->n[i];  // inputs, for the tags and ids they hold
+    }
     deliver(e, &d);
 }
 
@@ -561,6 +572,32 @@ static b32 stopjob(Engine *e, u64 id, i32 why)
         os_unlock(&p->lock);
     }
     return 0;
+}
+
+// Progress of a running job of these pools, from its worker's Slot, or
+// not ok if no worker runs it now.
+struct Progress {
+    i64 done;
+    i64 total;
+    b32 ok;
+};
+
+static Progress slotof(Engine *e, i32 pool, u64 job)
+{
+    Progress r = {};
+    Pool    *p = e->pools + pool;
+    for (i32 i = 0; job && i < p->nworkers; i++) {
+        Slot *s = &p->workers[i].slot;
+        if (__atomic_load_n(&s->job, __ATOMIC_ACQUIRE) != job) {
+            continue;
+        }
+        r.done  = __atomic_load_n(&s->done, __ATOMIC_RELAXED);
+        r.total = __atomic_load_n(&s->total, __ATOMIC_RELAXED);
+        // Still that job's numbers only if it still runs it
+        r.ok    = __atomic_load_n(&s->job, __ATOMIC_ACQUIRE) == job;
+        break;
+    }
+    return r;
 }
 
 static void handlemail(Engine *e, Mail *m)

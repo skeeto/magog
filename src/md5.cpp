@@ -22,6 +22,8 @@ static Md5 md5init()
     return m;
 }
 
+// Optimized even in Debug builds, which must still keep up with a disk
+__attribute((optimize("O2")))
 static void md5block(u32 *h, u8 *p)
 {
     static u32 const k[64] = {

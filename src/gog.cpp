@@ -561,6 +561,9 @@ static HttpResp gogget(App *app, Arena *perm, Str url, iz maxbytes, Cancel *c)
     for (i32 attempt = 0; attempt < 2; attempt++) {
         Arena tmp = *perm;
         Token t   = tokennow(app, &tmp);
+        if (!attempt && faultat(app->faults, "token")=="expire") {
+            t.expires = 0;  // as if it ran out: renewed through the shared file
+        }
         if (!app->norenew && t.access.len && t.expires-os_time(app->os)<TOKEN_MARGIN) {
             tokenrenew(app, tmp, t.access, c);
             t = tokennow(app, &tmp);
@@ -786,6 +789,7 @@ struct Checksum {
     Chunk *chunks;
     i32    nchunks;
     b32    offered;    // available="1"
+    b32    valid;      // well formed, whether offered or not
     Str    err;        // null when valid and offered
 };
 
@@ -859,6 +863,7 @@ static Checksum parsexml(Arena *a, Str xml)
         r.err = "unexpected chunk size in checksum XML";
         return r;
     }
+    r.valid = 1;
     if (!r.offered) {
         r.err = "GOG no longer offers this file";
     }
@@ -1049,4 +1054,259 @@ static void resolve(App *app, Arena *perm, Arena scratch, ResolveJob *job, b32 f
 
     d->ok = 1;
     saveresolved(app, scratch, job);
+}
+
+// Downloads: a file's signed CDN address, its checksum XML, and how to
+// read the CDN's answers
+
+// "bytes A-B/T" from a Content-Range header.
+struct ContentRange {
+    i64 beg;
+    i64 end;    // inclusive
+    i64 total;
+    b32 ok;
+};
+
+static ContentRange parserange(Str v)
+{
+    ContentRange r = {};
+    v = trim(v);
+    if (!startswith(v, "bytes ")) {
+        return r;
+    }
+    Cut a = cut(cuthead(v, 6), '-');
+    Cut b = cut(a.tail, '/');
+    Int beg   = parseint(a.head);
+    Int end   = parseint(b.head);
+    Int total = parseint(b.tail);
+    r.ok    = a.ok && b.ok && beg.ok && end.ok && total.ok &&
+              beg.val>=0 && end.val>=beg.val && total.val>end.val;
+    r.beg   = beg.val;
+    r.end   = end.val;
+    r.total = total.val;
+    return r;
+}
+
+// An HTTP date ("Sun, 06 Nov 1994 08:49:37 GMT") in epoch ms, or -1.
+static i64 parsehttpdate(Str v)
+{
+    static char const months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    v = trim(v);
+    Cut c = cut(v, ',');
+    if (!c.ok) return -1;
+    Str f[5] = {};
+    Cut w = {{}, trim(c.tail), 1};
+    for (i32 i = 0; i < 5; i++) {
+        w = cut(trim(w.tail), ' ');
+        f[i] = w.head;
+    }
+    Int day  = parseint(f[0]);
+    Int year = parseint(f[2]);
+    i32 mon  = 0;
+    for (i32 m = 0; m < 12; m++) {
+        mon = f[1]==Str{(u8 *)months+3*m, 3} ? m+1 : mon;
+    }
+    Cut hh = cut(f[3], ':');
+    Cut mm = cut(hh.tail, ':');
+    Int h  = parseint(hh.head);
+    Int mi = parseint(mm.head);
+    Int se = parseint(mm.tail);
+    if (!day.ok || !year.ok || !mon || !h.ok || !mi.ok || !se.ok || f[4]!="GMT" ||
+            day.val<1 || day.val>31 || h.val>23 || mi.val>59 || se.val>60) {
+        return -1;
+    }
+    i64 days = epochdays(year.val, mon, day.val);
+    return ((days*24 + h.val)*60 + mi.val)*60000 + se.val*1000;
+}
+
+// How long a Retry-After header says to wait, in ms, or -1 if it can't
+// be read: delta seconds, or an HTTP date relative to now.
+static i64 retryafter(Str v, i64 now)
+{
+    Int n = parseint(trim(v));
+    if (n.ok) {
+        return n.val<0 ? -1 : n.val*1000;
+    }
+    i64 at = parsehttpdate(v);
+    return at<0 ? -1 : at>now ? at-now : 0;
+}
+
+// What identifies this version of a file at the CDN: its ETag, else its
+// Last-Modified, else null.
+static Str validator(Str headers)
+{
+    Str e = header(headers, "ETag");
+    return e.len ? e : header(headers, "Last-Modified");
+}
+
+// How a failed request is handled.
+enum : i32 {
+    FAIL_NONE,       // it didn't fail
+    FAIL_RETRY,      // transient: back off and try again
+    FAIL_RESOLVE,    // the signed address expired: resolve it again
+    FAIL_GONE,       // GOG no longer offers it
+    FAIL_RANGE,      // 416: the file isn't what it was
+    FAIL_HOLD,       // 429: wait as told
+    FAIL_FATAL,      // trying again won't help
+    FAIL_STOP,       // stopped by magog
+};
+
+static i32 httpclass(i32 status, i32 kind)
+{
+    switch (kind) {
+    case HTTP_OK:       break;
+    case HTTP_ECANCEL:  return FAIL_STOP;
+    case HTTP_ETRUST:   return FAIL_FATAL;
+    case HTTP_ECONNECT:
+    case HTTP_EIO:      return FAIL_RETRY;
+    default:            return FAIL_FATAL;
+    }
+    if (status/100==2 || status/100==3) {
+        return FAIL_NONE;
+    } else if (status==401 || status==403 || status==410) {
+        return FAIL_RESOLVE;
+    } else if (status == 404) {
+        return FAIL_GONE;
+    } else if (status == 416) {
+        return FAIL_RANGE;
+    } else if (status == 429) {
+        return FAIL_HOLD;
+    } else if (status==408 || status/100==5) {
+        return FAIL_RETRY;
+    }
+    return FAIL_FATAL;
+}
+
+// A kept checksum XML, by the whole file's MD5.
+static Checksum loadxml(App *app, Arena *perm, Str md5)
+{
+    Checksum c = {};
+    if (!ishex32(md5)) {
+        c.err = "no checksum XML";
+        return c;
+    }
+    Str xml = os_read(app->os, perm, xmlpath(app, perm, md5), 1<<22);
+    if (!xml.data) {
+        c.err = "no checksum XML";
+        return c;
+    }
+    c = parsexml(perm, xml);
+    if (!c.err.data && !equalfold(c.md5, md5)) {
+        c.err = "the checksum XML is for another file";
+    }
+    return c;
+}
+
+// A file's checksum XML beside it: ".xml" at the end of the path,
+// before any query, so a signature in the query stays whole.
+static Str xmlurl(Arena *a, Str url)
+{
+    iz i = 0;
+    for (; i<url.len && url[i]!='?' && url[i]!='#'; i++) {}
+    return concat(a, concat(a, takehead(url, i), ".xml"), cuthead(url, i));
+}
+
+// What the CDN says about a file just before downloading it.
+struct Cdn {
+    Str      url;        // signed: kept in the job's arena, never written
+    Checksum xml;        // when hasxml
+    b32      hasxml;
+    i64      total;      // from HEAD's Content-Length, -1 if unknown
+    Str      validator;  // from HEAD
+    i32      status;     // of the step that failed
+    i32      fail;       // FAIL_*
+    Str      err;
+    b32      ok;
+};
+
+static Cdn cdnfail(Cdn r, i32 status, i32 kind, Str err)
+{
+    r.status = status;
+    r.fail   = httpclass(status, kind);
+    r.fail   = r.fail==FAIL_NONE ? FAIL_FATAL : r.fail;
+    r.err    = err;
+    return r;
+}
+
+// Resolve manualurl to its signed CDN address, which must name filename,
+// and fetch its checksum XML: through embed.gog.com with the token, then
+// at most 3 more https redirects without it. Results go in perm.
+static Cdn cdnresolve(App *app, Arena *perm, Arena scratch, Str manualurl, Str filename, Cancel *c)
+{
+    Cdn r = {};
+    r.total = -1;
+    if (!startswith(manualurl, "/") || startswith(manualurl, "//")) {
+        return cdnfail(r, 0, HTTP_EINVALID, "unexpected manualUrl");
+    }
+    Str      url = concat(&scratch, "https://embed.gog.com", manualurl);
+    HttpResp e   = gogget(app, &scratch, url, 1<<16, c);
+    if (e.err.data) {
+        return cdnfail(r, e.status, e.kind ? e.kind : HTTP_EINVALID, clone(perm, e.err));
+    } else if (e.status == 401) {
+        r = cdnfail(r, e.status, HTTP_OK, "GOG refused the sign-in: sign in again");
+        r.fail = FAIL_FATAL;
+        return r;
+    } else if (e.status/100!=3 || !urlhost(e.location).len) {
+        r = cdnfail(r, e.status, HTTP_OK, "no redirect to the CDN");
+        r.fail = e.status/100==2 ? FAIL_FATAL : r.fail;
+        return r;
+    }
+
+    // Further redirects, without the token
+    Str cdn = e.location;
+    for (i32 hop = 0;; hop++) {
+        HttpReq req = {};
+        req.method  = "HEAD";
+        req.url     = cdn;
+        req.raw     = 1;
+        __atomic_fetch_add(&app->requests, 1, __ATOMIC_RELAXED);
+        HttpResp h = fetch(app->os, &scratch, req, 1<<16, c);
+        if (h.err.data) {
+            return cdnfail(r, 0, h.kind, clone(perm, h.err));
+        } else if (h.status/100 == 3) {
+            if (hop==3 || !urlhost(h.location).len) {
+                return cdnfail(r, h.status, HTTP_EINVALID, "too many redirects from the CDN");
+            }
+            cdn = h.location;
+            continue;
+        } else if (h.status != 200) {
+            Buf b(perm);
+            print(&b, "the CDN answered HTTP status ");
+            print(&b, (i64)h.status);
+            return cdnfail(r, h.status, HTTP_OK, finish(&b));
+        }
+        Int n = parseint(header(h.headers, "Content-Length"));
+        r.total     = n.ok ? n.val : -1;
+        r.validator = clone(perm, validator(h.headers));
+        break;
+    }
+    if (urldecode(&scratch, urlbasename(cdn), 0) != filename) {
+        return cdnfail(r, 0, HTTP_EINVALID, "the CDN names another file");
+    }
+
+    HttpReq req = {};
+    req.method  = "GET";
+    req.url     = xmlurl(&scratch, cdn);
+    req.raw     = 1;
+    __atomic_fetch_add(&app->requests, 1, __ATOMIC_RELAXED);
+    HttpResp x = fetch(app->os, &scratch, req, 1<<22, c);
+    if (!x.err.data && x.status==200) {
+        Checksum k = parsexml(perm, clone(perm, x.body));
+        if (!k.valid) {
+            return cdnfail(r, 0, HTTP_EINVALID, k.err);
+        } else if (k.name != filename) {
+            return cdnfail(r, 0, HTTP_EINVALID, "the checksum XML names another file");
+        }
+        r.xml    = k;  // k.err set: no longer offered
+        r.hasxml = 1;
+        if (!k.err.data) {
+            savexml(app, scratch, k.md5, x.body);
+        }
+    } else if (x.err.data || x.status!=404) {
+        return cdnfail(r, x.status, x.err.data ? x.kind : HTTP_OK,
+                       x.err.data ? clone(perm, x.err) : Str{"checksum XML unavailable"});
+    }
+    r.url = clone(perm, cdn);
+    r.ok  = 1;
+    return r;
 }

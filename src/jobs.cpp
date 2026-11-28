@@ -25,6 +25,14 @@ enum : i32 {
     JOB_ICON,      // s[0] image URL, n[0] game id: its icon, from
                    //   cache/icons/<id>.png or fetched into it, as
                    //   ICON_PX square RGBA pixels
+    JOB_FETCH,     // fs, s[0] folder, s[1] slug, ref a member's record:
+                   //   download it into its partial (transfer.cpp)
+    JOB_READBACK,  // likewise: read the partial back and stage it
+    JOB_DISCARD,   // likewise, n[0] keep folders: remove its own files
+    JOB_CHECK,     // fs, ref an item: hash its present parts (finalize.cpp)
+    JOB_VERIFY,    // fs, s[0] a path, s[1] its MD5: hash it in place
+    JOB_FINALIZE,  // fs, ref an item, n[0] may remove folders: place it
+    JOB_RECONCILE, // fs, ref an item: find its files after an unclean exit
 };
 
 enum : i32 {
@@ -280,6 +288,13 @@ static JobOut runjob(Worker *w, Arena *a, JobSpec *j)
         break;
     case JOB_SCAN:    jobscan(w, a, j, &o);    break;
     case JOB_ICON:    jobicon(w, a, j, &o);    break;
+    case JOB_FETCH:   jobfetch(w, a, j, &o);   break;
+    case JOB_READBACK:jobreadback(w, a, j, &o);break;
+    case JOB_DISCARD: jobdiscard(w, a, j, &o); break;
+    case JOB_CHECK:   jobcheck(w, a, j, &o);   break;
+    case JOB_VERIFY:  jobverify(w, a, j, &o);  break;
+    case JOB_FINALIZE:jobfinalize(w, a, j, &o);break;
+    case JOB_RECONCILE:jobreconcile(w, a, j, &o);break;
     case JOB_LOGIN:
         o.err = tokenlogin(app, *a, j->s[0]);
         o.err = o.err.data ? o.err : Str{};

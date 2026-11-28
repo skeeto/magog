@@ -18,6 +18,10 @@
 //               its own (phase 5)
 //   Unresolved  no exact size yet, so can't tell
 //   Suspect     a sparse local file: never OK
+//   Partial     magog's own partial download, in its queue
+//   Ignored     marked by the user: out of the counts and actions
+// A file whose latest Verify found another MD5 than GOG lists, at the
+// same size, is a Reissue too.
 //
 // Views: Updates (any Reissue, Unverified, New version or In Galaxy),
 // Missing (any New), Downloaded (local files, none of those and nothing
@@ -37,12 +41,14 @@ enum : u8 {
     CAT_GALAXY,
     CAT_UNRESOLVED,
     CAT_SUSPECT,
+    CAT_PARTIAL,
+    CAT_IGNORED,
     CAT_COUNT,
 };
 
 static Str catnames[] = {
     "", "OK", "Unverified", "Reissue", "New version", "New", "In Galaxy",
-    "Unresolved", "Suspect",
+    "Unresolved", "Suspect", "Partial", "Ignored",
 };
 static_assert(countof(catnames) == CAT_COUNT);
 
@@ -75,7 +81,83 @@ struct ViewFilter {
     b32        patches;
     b32        extras;
     b32        hidden;          // games GOG hides from its listing
+    b32        showignored;     // list ignored games in the views
 };
+
+// A file's latest Verify, by root, path, size and mtime.
+struct Verified {
+    Str md5;
+    i64 t;    // when (ms)
+};
+
+// What the view knows beyond the library and the scan.
+struct Marks {
+    Map<b32>      *queued;    // "<game id>:<folded filename>" of files
+                              //   unfinished items of the queue hold
+    Map<b32>      *ignored;   // "g:<game id>", "<game id>:<set key>",
+                              //   "<game id>:<folded filename>"
+    Map<Verified> *verified;  // verifykey
+};
+
+static Str filemark(Arena *a, i64 game, Str filename)
+{
+    Buf b(a);
+    print(&b, game);
+    putbyte(&b, ':');
+    print(&b, foldcase(a, filename));
+    return finish(&b);
+}
+
+static Str verifykey(Arena *a, Str root, Str rel, i64 size, i64 mtime)
+{
+    Buf b(a);
+    print(&b, foldcase(a, root));
+    putbyte(&b, '|');
+    print(&b, foldcase(a, rel));
+    putbyte(&b, '|');
+    print(&b, size);
+    putbyte(&b, '|');
+    print(&b, mtime);
+    return finish(&b);
+}
+
+static b32 marked(Map<b32> **m, Str key)
+{
+    return *m && upsert(m, key, 0);
+}
+
+// Whether the user ignores a file, its set or its game.
+static b32 ignored(Marks *mk, Arena scratch, Library *lib, i32 fi)
+{
+    if (!mk || !mk->ignored) {
+        return 0;
+    }
+    LibFile *f = &lib->files[fi];
+    Game    *g = &lib->games[f->game];
+    Buf b(&scratch);
+    print(&b, "g:");
+    print(&b, g->id);
+    if (marked(&mk->ignored, finish(&b))) {
+        return 1;
+    }
+    Buf s(&scratch);
+    print(&s, g->id);
+    putbyte(&s, ':');
+    print(&s, lib->sets[f->set].key);
+    return marked(&mk->ignored, finish(&s)) ||
+           (f->resolved && marked(&mk->ignored, filemark(&scratch, g->id, f->filename)));
+}
+
+static b32 gameignored(Marks *mk, Arena scratch, Game *g)
+{
+    if (!mk || !mk->ignored) {
+        return 0;
+    }
+    Buf b(&scratch);
+    print(&b, "g:");
+    print(&b, g->id);
+    return marked(&mk->ignored, finish(&b));
+}
 
 // Windows, English, installers, DLC and extras: patches, macOS and
 // Linux off.
@@ -203,14 +285,20 @@ static b32 langwanted(ViewFilter *flt, Str fallback, LibFile *f)
 // How pressing a category is, for a set's or a game's summary.
 static i32 catrank(u8 c)
 {
-    static i32 const rank[] = {0, 1, 5, 7, 6, 4, 3, 2, 8};
+    static i32 const rank[] = {0, 2, 6, 9, 7, 5, 4, 3, 10, 8, 1};
     static_assert(countof(rank) == CAT_COUNT);
     return rank[c];
 }
 
 static b32 fetchable(u8 c)
 {
-    return c==CAT_REISSUE || c==CAT_NEWVERSION || c==CAT_NEW;
+    return c==CAT_REISSUE || c==CAT_NEWVERSION || c==CAT_NEW || c==CAT_PARTIAL;
+}
+
+// What Update all takes: a set in one of these.
+static b32 updating(u8 c)
+{
+    return c==CAT_REISSUE || c==CAT_NEWVERSION || c==CAT_UNVERIFIED || c==CAT_PARTIAL;
 }
 
 static b32 present(FileState *fs)
@@ -218,7 +306,8 @@ static b32 present(FileState *fs)
     return fs->status==FILE_OK || fs->status==FILE_SIZE || fs->status==FILE_PARTIAL;
 }
 
-static View computeview(Arena *perm, Library *lib, Scan *scan, ViewFilter *flt)
+static View computeview(Arena *perm, Library *lib, Scan *scan, ViewFilter *flt,
+                        Marks *mk = 0)
 {
     View r = {};
     r.lib    = lib;
@@ -258,6 +347,16 @@ static View computeview(Arena *perm, Library *lib, Scan *scan, ViewFilter *flt)
             case FILE_SIZE:    c = CAT_REISSUE; break;
             case FILE_PARTIAL: c = CAT_GALAXY;  break;
             case FILE_MISSING: c = CAT_NEW;     break;
+            }
+            Arena scratch = *perm;
+            if (ignored(mk, scratch, lib, fi)) {
+                c = CAT_IGNORED;
+            } else if (c==CAT_GALAXY && mk && marked(&mk->queued, filemark(&scratch, g->id, f->filename))) {
+                c = CAT_PARTIAL;
+            } else if (c==CAT_OK && mk && mk->verified && f->md5.len) {
+                Str rel = concat(&scratch, concat(&scratch, g->slug, "/"), f->filename);
+                Verified *vf = upsert(&mk->verified, verifykey(&scratch, scan->root, rel, fs->size, fs->mtime), 0);
+                c = vf && !equalfold(vf->md5, f->md5) ? (u8)CAT_REISSUE : c;
             }
             r.cat[fi] = c;
         }
@@ -310,7 +409,7 @@ static View computeview(Arena *perm, Library *lib, Scan *scan, ViewFilter *flt)
                 bytes += lib->files[fi].bytes;
             }
         }
-        if (sc==CAT_REISSUE || sc==CAT_NEWVERSION || sc==CAT_UNVERIFIED) {
+        if (updating(sc)) {
             gv->updatesets++;
             gv->updatebytes += bytes;
         } else if (sc == CAT_NEW) {
@@ -360,8 +459,12 @@ static View computeview(Arena *perm, Library *lib, Scan *scan, ViewFilter *flt)
         gv->yours = yours;
         gv->nold  = (i32)gs->old.len;
 
+        if (!flt->showignored && gameignored(mk, *perm, g)) {
+            continue;
+        }
         b32 update = gv->ncat[CAT_REISSUE] || gv->ncat[CAT_UNVERIFIED] ||
-                     gv->ncat[CAT_NEWVERSION] || gv->ncat[CAT_GALAXY];
+                     gv->ncat[CAT_NEWVERSION] || gv->ncat[CAT_GALAXY] ||
+                     gv->ncat[CAT_PARTIAL];
         b32 missing = gv->ncat[CAT_NEW] > 0;
         gv->views |= 1u << VIEW_ALL;
         gv->views |= update ? 1u<<VIEW_UPDATES : 0;
@@ -555,8 +658,7 @@ static ActionSum actionsum(View *v, Slice<i32> games, i32 view)
         for (i32 si = v->setbeg[gi]; si < v->setbeg[gi+1]; si++) {
             FileSet *s  = &lib->sets[si];
             u8       sc = v->setcat[si];
-            b32 want = view==VIEW_UPDATES
-                     ? sc==CAT_REISSUE || sc==CAT_NEWVERSION || sc==CAT_UNVERIFIED
+            b32 want = view==VIEW_UPDATES ? updating(sc)
                      : view==VIEW_MISSING ? sc==CAT_NEW : 0;
             if (!want) {
                 r.galaxy += sc==CAT_GALAXY && view==VIEW_UPDATES;
@@ -768,6 +870,7 @@ static i32 cattone(u8 c)
     case CAT_NEW:        return TONE_UPDATE;
     case CAT_GALAXY:     return TONE_AMBER;
     case CAT_SUSPECT:    return TONE_BAD;
+    case CAT_PARTIAL:    return TONE_UPDATE;
     }
     return TONE_DIM;
 }

@@ -69,7 +69,7 @@ static Fs *fixfs(App *app, Arena *a)
     c.rootid   = os_fileid(app->os, *a, "/lib");
     c.writable = 1;
     Fs *fs = libfs(app, a, &c);
-    *upsert(&fs->newdirs, Str{"alpha"}, a) = 1;
+    fsnewdir(fs, "alpha");
     return fs;
 }
 
@@ -95,7 +95,7 @@ static Str fsscenario(App *app, Arena *a, Fs *fs)
     os_fsetsize(os, f, 6);
     os_fwrite(os, f, "abcdef", 0);
     os_fclose(os, f);
-    iz st = fscreate(fs, *a, "alpha/!Temp/alpha/setup.exe.state");
+    iz st = fscreate(fs, *a, "alpha/!Temp/alpha/setup.exe.magog-1fs");
     if (st == -1) {
         print(&b, "state failed\n");
         return finish(&b);
@@ -103,7 +103,9 @@ static Str fsscenario(App *app, Arena *a, Fs *fs)
     FileId sid = os_ffileid(os, st);
     os_fclose(os, st);
 
-    ok = fsstage(fs, *a, partial, "alpha/!Temp/alpha/setup.exe.download", id) &&
+    ok = fsstage(fs, *a, "alpha/!Temp/alpha/setup.exe.magog-1fs",
+                 "alpha/!Temp/alpha/setup.exe.state", sid) &&
+         fsstage(fs, *a, partial, "alpha/!Temp/alpha/setup.exe.download", id) &&
          fsstage(fs, *a, "alpha/!Temp/alpha/setup.exe.download",
                  "alpha/!Temp/alpha/setup.exe", id) &&
          fsremove(fs, *a, "alpha/!Temp/alpha/setup.exe.state", sid);
@@ -138,7 +140,7 @@ static void test_fsops(Test *t)
         c.root   = "/lib";
         c.rootid = os_fileid(os, a, "/lib");
         Fs *fs = libfs(app, &a, &c);
-        *upsert(&fs->newdirs, Str{"alpha"}, &a) = 1;
+        fsnewdir(fs, "alpha");
         Str before = vtree(os, &a, "/lib/");
         expect(t, "fs readonly", fsscenario(app, &a, fs), "dirs failed\n");
         FileId any = {};
@@ -186,7 +188,7 @@ static void test_fsops(Test *t)
         os->failat = n;
         Str got = fsscenario(app, &a, fs);
         if (os->mutations < n) {
-            expect(t, "fs fault count", istr(&a, n), "15");
+            expect(t, "fs fault count", istr(&a, n), "16");
             break;
         }
         Str name = concat(&a, "fs fault ", istr(&a, n));
@@ -334,7 +336,7 @@ static void test_fsops(Test *t)
         app->datadir = "/data";
 
         Fs *fs = libfs(app, &a, &c);
-        *upsert(&fs->newdirs, Str{"alpha"}, &a) = 1;
+        fsnewdir(fs, "alpha");
         expect(t, "fs before replace", istr(&a, fsmkdir(fs, a, "alpha")), "1");
         os_rmdir(os, a, "/lib/alpha");
         os_rmdir(os, a, "/lib/sub");

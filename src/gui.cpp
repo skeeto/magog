@@ -44,6 +44,26 @@ enum : i32 {
 
 struct Gui;
 
+// A verify waiting for room in BULK's queue
+struct PendingVerify {
+    Str path;
+    Str md5;
+    Str title;
+};
+
+// What confirming a download would do, worked out once as it opens
+struct ConfirmPlan {
+    Slice<Str> lines;   // one per file: game, file, what happens
+    AddSum     sum;     // the sets it skips, and why
+    i32        items;
+    i32        files;   // to fetch
+    i64        bytes;
+    i32        checks;  // present parts checked first
+    i32        moving;  // your files moving into old/<date>/
+    i64        moved;
+    i64        owed;    // what queued downloads will still allocate
+};
+
 struct GuiTask {
     Task t;
     Gui *g;
@@ -67,6 +87,10 @@ struct Gui {
     byte      *framebase;
     b32        quit;
     b32        wakelater;  // a wake arrived inside a frame
+    b32        cliplater;  // a clipboard change arrived inside a frame
+    i32        qremoved;   // the queue's removed count, last scanned for
+    f32        xfersroom;  // the most the transfers panel may take, this frame
+    f32        tabsright;  // the view tabs' right edge (screen), this frame
     b32        focused;
     f32        scale;
     f32        forcescale; // --scale, else 0
@@ -154,9 +178,37 @@ struct Gui {
     f32        rowh;       // and its height
     b32        focussearch;
     b32        allowdlg;
+    b32        allowsure;  // the doubtful folder's extra confirmation
     b32        readonlydlg;
     b32        settings;
     Icons      icons;
+
+    // Downloads: the root's queue, once engine.lock is held
+    Fs          *fs;
+    QueueTask   *q;
+    Str          qerr;       // why there is no queue, or null
+    i32          qchanges;   // q->changes when the view was computed
+    i32          qdone;      // done items when the folder was scanned
+    i64          ratet;      // the last tick's time (µs), for speeds
+    i64          ratebytes;  // bytes done by then
+    i64          rate;       // bytes/s over every download, smoothed
+    Slice<PendingVerify> verifywait;  // BULK had no room yet
+    Region      *actmem;     // the confirmation's sets
+    Slice<i32>   confirmsets;
+    b32          confirmany; // a file's set, outside the filter too
+    QueueTask   *confirmq;   // the queue it adds to
+    ConfirmPlan *plan;
+    Snapshot    *confirmlib; // the library the sets index
+    b32          confirmdlg;
+    AllowCheck   allow;      // as the Allow dialog opened
+    b32          quitdlg;
+    b32          xfersopen;  // the transfers panel, unfolded
+    i32          xfersrows;  // its rows, last frame
+    Str          notice;     // the last action's outcome, in words
+    i32          noticetone; // TONE_*
+    u8           noticebuf[512];
+    Map<Verified> *verified; // with the view: verify.log's latest
+    Map<Member *> *qfiles;   // this frame's: queued files by filemark
 };
 
 
@@ -177,6 +229,80 @@ static Str hexhash(Arena *a, Str s)
 static b32 syncing(Gui *g)
 {
     return g->sync && !g->sync->t.finished;
+}
+
+// Whether queue jobs run or wait: progress ticks while they do.
+static b32 transferring(Gui *g)
+{
+    return g->q && g->q->t.pending>0;
+}
+
+// Whether the queue holds unfinished work, running or not.
+static b32 queuebusy(QueueTask *q)
+{
+    if (!q) {
+        return 0;
+    } else if (q->t.pending) {
+        return 1;
+    }
+    for (iz i = 0; i < q->items.len; i++) {
+        Item *it = q->items.data + i;
+        if (!it->gone && it->state!=I_DONE) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Whether a queue-wide pause would stop anything: unfinished work
+// that isn't paused, failed or waiting on the user.
+static b32 queuepausable(QueueTask *q)
+{
+    if (!q) {
+        return 0;
+    } else if (q->paused) {
+        return 1;  // offers Resume
+    }
+    for (iz i = 0; i < q->items.len; i++) {
+        Item *it = q->items.data + i;
+        switch (it->state) {
+        case I_DONE: case I_PAUSED: case I_FAILED: case I_BLOCKED: continue;
+        }
+        if (!it->gone && !it->paused) {
+            return 1;
+        }
+    }
+    return 0;  // verifies don't pause
+}
+
+// Bytes the queue's items have yet to allocate in the folder: members
+// still to fetch whose partial (created at full size) doesn't exist yet.
+static i64 queueowed(QueueTask *q)
+{
+    i64 n = 0;
+    for (iz i = 0; q && i < q->items.len; i++) {
+        Item *it = q->items.data + i;
+        if (it->gone || it->state==I_DONE) {
+            continue;
+        }
+        for (iz k = 0; k < it->members.len; k++) {
+            Member *m = it->members.data + k;
+            // A running fetch may have made its partial already
+            if (m->state==M_TODO && !m->job && !m->rec.part.ok && m->rec.bytes>0) {
+                n += m->rec.bytes;
+            }
+        }
+    }
+    return n;
+}
+
+static i32 donecount(QueueTask *q)
+{
+    i32 n = 0;
+    for (iz i = 0; i < q->items.len; i++) {
+        n += !q->items[i].gone && q->items[i].state==I_DONE;
+    }
+    return n;
 }
 
 // An approximate size: 1.2 GB, 465.8 kB, 18 B.
@@ -215,6 +341,29 @@ static void textcolor(Str s, u32 color)
     ImGui::PushStyleColor(ImGuiCol_Text, color);
     text(s);
     ImGui::PopStyleColor();
+}
+
+// Text cut to the space left on the line with an ellipsis, the whole of
+// it in a tooltip when cut.
+static void textfit(Str s)
+{
+    char  *beg = (char *)s.data;
+    char  *end = beg + s.len;
+    ImVec2 sz  = ImGui::CalcTextSize(beg, end);
+    f32    w   = ImGui::GetContentRegionAvail().x;
+    if (sz.x <= w) {
+        text(s);
+        return;
+    }
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    ImVec2 q = ImVec2(p.x+w, p.y+sz.y);
+    ImGui::Dummy(ImVec2(w, sz.y));
+    ImGui::RenderTextEllipsis(ImGui::GetWindowDrawList(), p, q, q.x, beg, end, &sz);
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
+        ImGui::BeginTooltip();
+        text(s);
+        ImGui::EndTooltip();
+    }
 }
 
 static Str cstr(char *s)
@@ -445,9 +594,148 @@ static void viewupdate(Gui *g)
         g->viewmem = os_reserve(g->os, (iz)256<<20);
         if (!g->viewmem) return;
     }
-    Arena a = newarena(g->viewmem);  // the last view's memory, again
-    g->view    = computeview(&a, &g->libsnap->lib, &g->scansnap->scan, &g->filter);
-    g->hasview = 1;
+    Arena  a  = newarena(g->viewmem);  // the last view's memory, again
+    Marks *mk = alloc<Marks>(&a);
+    mk->ignored  = ignoremarks(&g->config, &a);
+    mk->verified = loadverified(g->app, &a);
+    if (g->q) {
+        mk->queued  = queuemarks(g->q, &a);
+        g->qchanges = g->q->changes;
+    }
+    g->verified = mk->verified;
+    g->view     = computeview(&a, &g->libsnap->lib, &g->scansnap->scan, &g->filter, mk);
+    g->hasview  = 1;
+}
+
+
+// The download queue, on the UI thread
+
+// The root's queue, once engine.lock is held and the root can be shown.
+// It picks up where the last run left off.
+static void startqueue(Gui *g)
+{
+    if (g->q || !g->engine || g->lock<0 || !g->root.len || g->rooterr.len ||
+            g->config.err.len) {
+        return;
+    }
+    App       *app = g->app;
+    LibConfig *lc  = findlib(&g->perm, &g->config, g->root);
+    Fs        *fs  = libfs(app, &g->perm, lc);
+    fs->err     = 0;  // no console: refusals show as notes instead
+    fs->faults  = loadfaults(app, &g->perm, fs->root);
+    app->faults = fs->faults;
+    QueueTask *q = newqueue(app, g->engine, fs, &g->perm);
+    if (!q) {
+        g->qerr = "Could not start the download queue.";
+        return;
+    }
+    q->xferlimit = g->config.parallel ? g->config.parallel : 3;
+    Str err = queueload(q);
+    if (err.data) {
+        g->qerr = keep(&g->perm, err);
+        endqueue(q);
+        return;
+    }
+    g->fs        = fs;
+    g->q         = q;
+    g->qerr      = {};
+    g->qdone     = donecount(q);
+    g->qremoved  = q->removed;
+    g->xfersopen = queuebusy(q);
+    g->viewdirty = 1;
+    queuefeed(q);
+}
+
+// Let go of the queue, for another root: refused while it has work.
+static b32 stopqueue(Gui *g)
+{
+    if (!g->q) {
+        return 1;
+    } else if (queuebusy(g->q)) {
+        return 0;
+    }
+    endqueue(g->q);
+    g->q          = 0;
+    g->fs         = 0;
+    g->verifywait = {};
+    return 1;
+}
+
+// After changes were allowed or stopped: the queue's folder anew. Jobs
+// running keep the one they started with.
+static void refreshfs(Gui *g)
+{
+    if (!g->q) {
+        startqueue(g);
+        return;
+    }
+    LibConfig *lc = findlib(&g->perm, &g->config, g->root);
+    Fs        *fs = libfs(g->app, &g->perm, lc);
+    fs->sh     = g->fs->sh;  // what it created, and may remove
+    fs->faults = g->fs->faults;
+    fs->err    = 0;
+    g->fs      = fs;
+    g->q->fs   = fs;
+}
+
+// Start what may start, and notice what changed: after outcomes, and at
+// the top of every frame.
+static void pumpqueue(Gui *g)
+{
+    QueueTask *q = g->q;
+    if (!q || g->quit) {
+        return;
+    }
+    iz n = 0;
+    for (; n < g->verifywait.len; n++) {
+        PendingVerify *p = g->verifywait.data + n;
+        if (!queueverify(q, p->path, p->md5, p->title)) {
+            break;
+        }
+    }
+    g->verifywait.data += n;
+    g->verifywait.len  -= n;
+    queuefeed(q);
+    if (q->changes != g->qchanges) {
+        g->viewdirty = 1;
+        g->qchanges  = q->changes;
+        i32 done = donecount(q);
+        if (done>g->qdone || q->removed!=g->qremoved) {
+            // Placed files, or removed partials: the folder changed
+            g->qremoved = q->removed;
+            startscan(g);
+            Arena a = g->frame;
+            g->freebytes = os_diskfree(g->os, a, g->root);
+        }
+        g->qdone = done;
+        scheddirty(&g->sched);
+    }
+}
+
+// The progress tick: copy the workers' progress, and the speeds.
+static void tickqueue(Gui *g, i64 now)
+{
+    QueueTask *q  = g->q;
+    i64        dt = g->ratet ? now-g->ratet : 0;
+    queueshown(q);
+    g->rate = 0;
+    for (iz i = 0; i < q->items.len; i++) {
+        Item *it = q->items.data + i;
+        for (iz k = 0; k < it->members.len; k++) {
+            Member *m = it->members.data + k;
+            if (!m->job || m->jobkind!=JOB_FETCH) {
+                m->seen = m->rate = 0;
+                continue;
+            }
+            if (m->seen && dt>0 && m->done>=m->seen) {
+                i64 inst = (m->done - m->seen) * 1000000 / dt;
+                m->rate = m->rate ? (m->rate*7 + inst*3)/10 : inst;
+            }
+            m->seen  = m->done ? m->done : 1;
+            g->rate += m->rate;
+        }
+    }
+    g->ratet = now;
 }
 
 // A new library (or null, to keep the one shown) and its scan go on
@@ -575,14 +863,17 @@ static void gui_wake(Gui *g)
         return;
     }
     while (enginepump(g->engine, 0)) {}
+    pumpqueue(g);
     if (g->sync && g->sync->t.finished) {
         syncended(g);
         scheddirty(&g->sched);
     }
     os_lock(&g->picklock);
     b32 picked = g->picked;
-    Str path   = {g->pickbuf, g->picklen};
-    path = clone(&g->frame, path);
+    // Only when picked: wakes come without frames while minimized, and
+    // nothing else resets the frame arena. It advances the arena, since
+    // uipicked's helpers take scratch copies of it.
+    Str path   = picked ? clone(&g->frame, Str{g->pickbuf, g->picklen}) : Str{};
     g->picked = 0;
     os_unlock(&g->picklock);
     if (picked) {
@@ -634,8 +925,15 @@ static void gui_minimized(Gui *g, b32 minimized)
     schedminimize(&g->sched, minimized);
 }
 
+// Closing while downloads run asks first: they pause, and continue the
+// next time magog starts.
 static void gui_close(Gui *g)
 {
+    if (transferring(g)) {
+        g->quitdlg = 1;
+        schedforce(&g->sched);
+        return;
+    }
     g->quit = 1;
 }
 
@@ -881,18 +1179,29 @@ static void gui_frame(Gui *g)
         io.ConfigInputTextCursorBlink = 0;
     }
 
-    // The progress tick: what a sync shows changes only here
+    // The progress tick: what a sync or a download shows changes only here
+    pumpqueue(g);
     i64 period = g->focused ? TICK_FOCUSED : TICK_UNFOCUSED;
-    if (syncing(g) && s->now-g->lasttick>=period) {
-        g->shown.on    = 1;
-        g->shown.stage = g->sync->stage;
-        g->shown.done  = g->sync->nresolved;
-        g->shown.total = g->sync->nwanted;
-        g->lasttick    = s->now;
+    b32 ticked = syncing(g) || transferring(g);
+    if (ticked && s->now-g->lasttick>=period) {
+        if (syncing(g)) {
+            g->shown.on    = 1;
+            g->shown.stage = g->sync->stage;
+            g->shown.done  = g->sync->nresolved;
+            g->shown.total = g->sync->nwanted;
+        }
+        if (transferring(g)) {
+            tickqueue(g, s->now);
+        }
+        g->lasttick = s->now;
+    }
+    if (!transferring(g)) {
+        g->ratet = 0;
     }
     if (g->lock<0 && s->now>=g->lockretry) {
         g->lock      = enginelock(g->app, g->frame);
         g->lockretry = s->now + LOCK_RETRY;
+        startqueue(g);
     }
     if (g->watching && s->now>=g->watchuntil) {
         g->watching = 0;
@@ -914,8 +1223,12 @@ static void gui_frame(Gui *g)
 
     u32 busy = uiscan();
     uideadlines(g, s);
-    if (syncing(g)) {
+    if (syncing(g) || transferring(g)) {
         schedat(s, g->lasttick + period, DUE_STREAM);
+    }
+    if (i64 at = g->q && !g->quit ? queuewake(g->q) : 0) {
+        i64 ms = at - os_time(g->os);
+        schedat(s, s->now + (ms>0 ? ms : 0)*1000, DUE_APP);  // held: may start
     }
     if (g->lock < 0) {
         schedat(s, g->lockretry, DUE_APP);
@@ -937,6 +1250,10 @@ static void gui_frame(Gui *g)
     if (g->wakelater) {
         g->wakelater = 0;
         gui_wake(g);
+    }
+    if (g->cliplater) {
+        g->cliplater = 0;
+        gui_clip(g);
     }
 }
 
@@ -969,8 +1286,9 @@ static b32 optval(Slice<Str> args, iz *i, Str name, Str *val)
 }
 
 // The window, with no command or "gui": options --theme light|dark,
-// --scale N, --root DIR (for this run, never saved), --fixture and
-// --metrics. Returns the exit status.
+// --scale N, --root DIR (this run's folder; as in the CLI, what is
+// allowed or ignored there is still saved), --fixture and --metrics.
+// Returns the exit status.
 static i32 gui_main(App *app, Arena a, Slice<Str> args)
 {
     Gui *g = alloc<Gui>(&a);
@@ -1048,12 +1366,15 @@ static i32 gui_main(App *app, Arena a, Slice<Str> args)
     counts[POOL_NET]  = 8;
     counts[POOL_DISK] = 1;
     counts[POOL_AUX]  = 1;
+    counts[POOL_XFER] = XFER_MAX;
+    counts[POOL_BULK] = 1;
     g->engine = newengine(app, counts, 1);
     if (!g->engine || !addtask(g->engine, &g->task.t, guidone)) {
         print(app->err, "magog: could not start the engine\n");
         return 1;
     }
     mailnotify(g->engine->mail, mailnotified, g);
+    g->actmem = os_reserve(g->os, (iz)64<<20);
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -1078,14 +1399,24 @@ static i32 gui_main(App *app, Arena a, Slice<Str> args)
     g->sched.pace = os_guirefresh(g->os);
     settitle(g);
     startbuild(g);
+    startqueue(g);
+    // Records posted before the window could be woken are waiting, and
+    // the mailbox notifies only when it goes from empty to non-empty.
+    os_wake(g->os);
 
     gui_run(g);
 
     g->geom = os_guiwhere(g->os).ok ? os_guiwhere(g->os) : g->geom;
     saveini(g, g->frame);
     g->quit = 1;   // from here outcomes only release what they carry
+    if (g->q) {
+        g->q->quitting = 1;  // downloads stop, kept for the next run
+    }
     os_guiclose(g->os);
     enginequit(g->engine, g->frame);  // its last outcomes release snapshots
+    if (g->q) {
+        endqueue(g->q);
+    }
     release(g->nextlib);
     release(g->scansnap);
     release(g->libsnap);

@@ -38,6 +38,17 @@ struct VFile {
     b32    reparse;  // a link: os_haslink sees it, primitives refuse it
 };
 
+// What one hit on a route does instead of the route's usual answer:
+// each field left zero (or null) keeps the route's own.
+struct VStep {
+    i32 status;
+    i32 err;        // fail before any response with this HTTP_* error
+    Str body;
+    Str location;
+    iz  cutat;      // a reset (HTTP_EIO) after this many body bytes, if > 0
+    b32 wrongrange; // a 206 one byte later than asked
+};
+
 // A canned HTTP response, for a request with its method and URL.
 struct VRoute {
     VRoute *next;
@@ -49,8 +60,14 @@ struct VRoute {
     Str     body;
     Str     err;       // a failure before any response (HTTP_ECONNECT)
     b32     prefix;    // matches any URL starting with url
-    b32     ranges;    // answer "Range: bytes=A-B" with 206
+    b32     ranges;    // answer "Range: bytes=A-B" or "A-" with 206,
+                       //   or 416 when A is past the end
     Str     validator; // with ranges: If-Range must match it, or 200
+    b32     ignoreifrange; // as GOG's CDN: If-Range changes nothing
+    b32     wrongrange;    // a 206 one byte later than asked
+    b32     autohead;  // add Content-Length, and ETag from validator
+    VStep  *steps;     // what the first nsteps hits do instead
+    i32     nsteps;
     i32     hits;
 };
 
@@ -76,10 +93,13 @@ struct Os {
     i64      now;       // Unix epoch milliseconds, advanced by tests
     i64      utcoffset;
     i64      diskfree;
+    b32      nolinks;   // os_volumeok: a volume without hard links
     u64      nextid;
     i32      requests;  // os_http calls
     iz       piece;     // body bytes per sink call, 0 for all at once
     Str      lastreq;   // headers of the latest request
+    Buf      reqlog;    // "METHOD url-without-query range\n" per request
+    Arena    reqmem;
     Buf      out;       // what was printed to fd 1
     Buf      err;       // and fd 2
     Arena    errmem;    // err's own, so it grows in place
@@ -94,6 +114,11 @@ struct Os {
     i32      failwrite; // make this one (from 1) fail, 0 for none
     i32      nfailwrite; // writes failing from there, at least one
     b32      failthread; // os_thread fails rather than trapping
+    void   **exitjmp;   // os_exit longjmps here (__builtin_setjmp), or traps
+    i32      exitcode;  // its code
+    i32      exits;     // os_exit calls
+    b32      interrupt; // os_interrupted's answer
+    i32      awake;     // os_keepawake(1) calls minus os_keepawake(0)
     iz       regionmax; // bytes a Region really gets, at most
     // Called at each sleep or timed wait (arg: ms), before the clock
     // moves, and before each piece of a response body (arg: offset)
@@ -429,6 +454,7 @@ static FileId os_fileid(Os *os, Arena, Str path)
 }
 
 static i64 os_diskfree(Os *os, Arena, Str) { return os->diskfree; }
+static b32 os_volumeok(Os *os, Arena, Str) { return !os->nolinks; }
 
 static b32 os_haslink(Os *os, Arena, Str path, iz from)
 {
@@ -735,6 +761,31 @@ static b32 os_running(Os *os, Arena, Str exe)
     return os->running.len && equalfold(os->running, exe);
 }
 
+[[noreturn]] static void os_exit(Os *os, i32 code)
+{
+    os->exits++;
+    os->exitcode = code;
+    // The process is gone, and its handles with it, but not what it
+    // wrote: that is a crash, not a power cut
+    for (i32 i = 0; i < countof(os->handles); i++) {
+        os->handles[i].open = 0;
+    }
+    if (!os->exitjmp) {
+        __builtin_trap();
+    }
+    __builtin_longjmp(os->exitjmp, 1);
+}
+
+static b32 os_interrupted(Os *os)
+{
+    return os->interrupt;
+}
+
+static void os_keepawake(Os *os, b32 on)
+{
+    os->awake += on ? 1 : -1;
+}
+
 static b32 os_openurl(Os *, Arena, Str) { return 0; }
 static u32 os_clipseq(Os *) { return 0; }
 static Str os_clipboard(Os *, Arena *) { return {}; }
@@ -755,7 +806,7 @@ static VRange vrange(Str headers)
     }
     Cut c = cut(cuthead(v, 6), '-');
     Int a = parseint(c.head);
-    Int b = parseint(c.tail);
+    Int b = c.tail.len ? parseint(c.tail) : Int{I64MAX, 1};
     if (c.ok && a.ok && b.ok && a.val<=b.val) {
         r.beg = a.val;
         r.end = b.val;
@@ -764,10 +815,36 @@ static VRange vrange(Str headers)
     return r;
 }
 
+static void vlogreq(Os *os, HttpReq *req)
+{
+    if (!os->reqmem.beg) {
+        os->reqmem = carve(&os->mem, 1<<20);
+        os->reqlog = Buf(&os->reqmem, 1<<10);
+    }
+    print(&os->reqlog, req->method);
+    putbyte(&os->reqlog, ' ');
+    print(&os->reqlog, cut(req->url, '?').head);
+    Str rg = header(req->headers, "Range");
+    if (rg.len) {
+        putbyte(&os->reqlog, ' ');
+        print(&os->reqlog, rg);
+    }
+    putbyte(&os->reqlog, '\n');
+}
+
+// The requests logged since the last call.
+static Str vreqs(Os *os)
+{
+    Str r = clone(&os->mem, Str{os->reqlog.data, os->reqlog.len});
+    os->reqlog.len = 0;
+    return r;
+}
+
 static HttpResult os_http(Os *os, Arena scratch, HttpReq req, HttpSink *sink, Cancel *c)
 {
     __atomic_fetch_add(&os->requests, 1, __ATOMIC_RELAXED);
     os->lastreq = clone(&os->mem, req.headers);
+    vlogreq(os, &req);
     HttpResult res = {};
     if (c && c->stop) {
         res.err = HTTP_ECANCEL;
@@ -780,8 +857,9 @@ static HttpResult os_http(Os *os, Arena scratch, HttpReq req, HttpSink *sink, Ca
         b32 url = r->prefix ? startswith(req.url, r->url) : r->url==req.url;
         if (url && r->method==req.method) break;
     }
-    HttpHead head = {};
-    Str      body = {};
+    HttpHead head  = {};
+    Str      body  = {};
+    iz       cutat = -1;
     if (!r) {
         head.status = 404;
     } else if (r->err.data) {
@@ -791,27 +869,60 @@ static HttpResult os_http(Os *os, Arena scratch, HttpReq req, HttpSink *sink, Ca
         return res;
     } else {
         r->hits++;
-        head.status   = r->status;
-        head.headers  = r->headers;
-        head.location = r->location;
-        body          = r->body;
-
-        VRange rg = vrange(req.headers);
-        Str    ir = header(req.headers, "If-Range");
-        if (r->ranges && rg.ok && (!ir.len || ir==r->validator) && rg.beg<body.len) {
-            i64 end = rg.end<body.len ? rg.end : body.len-1;
-            Buf h(&scratch);
-            print(&h, r->headers);
-            print(&h, "Content-Range: bytes ");
-            print(&h, rg.beg);
-            putbyte(&h, '-');
-            print(&h, end);
-            putbyte(&h, '/');
+        VStep st = r->hits<=r->nsteps ? r->steps[r->hits-1] : VStep{};
+        if (st.err) {
+            res.err = st.err;
+            res.msg = "failed by the test";
+            return res;
+        }
+        head.status   = st.status ? st.status : r->status;
+        head.location = st.location.data ? st.location : r->location;
+        body          = st.body.data ? st.body : r->body;
+        cutat         = st.cutat>0 ? st.cutat : -1;
+        Buf h(&scratch);
+        print(&h, r->headers);
+        if (r->autohead) {
+            print(&h, "Content-Length: ");
             print(&h, (i64)body.len);
             print(&h, "\r\n");
+            if (r->validator.len) {
+                print(&h, "ETag: ");
+                print(&h, r->validator);
+                print(&h, "\r\n");
+            }
+        }
+        head.headers = finish(&h);
+
+        b32    wrong = r->wrongrange || st.wrongrange;
+        VRange rg    = vrange(req.headers);
+        Str    ir    = header(req.headers, "If-Range");
+        b32    match = r->ignoreifrange || !ir.len || ir==r->validator;
+        if (head.status != 200) {
+            // as given
+        } else if (r->ranges && rg.ok && match && rg.beg>=body.len) {
+            head.status  = 416;
+            Buf h2(&scratch);
+            print(&h2, head.headers);
+            print(&h2, "Content-Range: bytes */");
+            print(&h2, (i64)body.len);
+            print(&h2, "\r\n");
+            head.headers = finish(&h2);
+            body         = {};
+        } else if (r->ranges && rg.ok && match) {
+            i64 beg = rg.beg + (wrong && rg.beg+1<body.len);
+            i64 end = rg.end<body.len ? rg.end : body.len-1;
+            Buf h2(&scratch);
+            print(&h2, head.headers);
+            print(&h2, "Content-Range: bytes ");
+            print(&h2, beg);
+            putbyte(&h2, '-');
+            print(&h2, end);
+            putbyte(&h2, '/');
+            print(&h2, (i64)body.len);
+            print(&h2, "\r\n");
             head.status  = 206;
-            head.headers = finish(&h);
-            body = takehead(cuthead(body, (iz)rg.beg), (iz)(end-rg.beg+1));
+            head.headers = finish(&h2);
+            body = takehead(cuthead(body, (iz)beg), (iz)(end-beg+1));
         }
     }
 
@@ -830,10 +941,15 @@ static HttpResult os_http(Os *os, Arena scratch, HttpReq req, HttpSink *sink, Ca
             res.err = HTTP_ECANCEL;
             res.msg = "cancelled";
             return res;
+        } else if (cutat>=0 && off>=cutat) {
+            res.err = HTTP_EIO;
+            res.msg = "connection reset";
+            return res;
         }
         // A copy, as a platform's buffer would be
         Arena t = scratch;
         iz    n = body.len-off<piece ? body.len-off : piece;
+        n = cutat>off && cutat<off+n ? cutat-off : n;
         Str   p = clone(&t, takehead(cuthead(body, off), n));
         if (!sink->body(sink->ctx, p)) {
             res.err = HTTP_EABORT;
@@ -992,6 +1108,9 @@ static Str istr(Arena *a, i64 v)
 #include "test/theme_test.cpp"
 #include "test/langs_test.cpp"
 #include "test/view_test.cpp"
+#include "test/transfer_test.cpp"
+#include "test/finalize_test.cpp"
+#include "test/queue_test.cpp"
 
 int main()
 {
@@ -1028,6 +1147,9 @@ int main()
     test_langs(&t);
     test_view(&t);
     test_viewdlc(&t);
+    test_transfer(&t);
+    test_finalize(&t);
+    test_queue(&t);
     char *cache = getenv("MAGOG_CACHE");
     if (cache) {
         test_realcache(&t, Str{(u8 *)cache, (iz)__builtin_strlen(cache)});

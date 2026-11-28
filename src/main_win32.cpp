@@ -177,6 +177,10 @@ W32(b32,    DeleteFileW(c16 *));
 W32(b32,    DeviceIoControl(uz, i32, void *, i32, void *, i32, i32 *, Overlapped *));
 W32(void,   EnterCriticalSection(void *));
 W32(void,   ExitProcess[[noreturn]](i32));
+W32(uz,     GetModuleHandleW(c16 *));
+W32(void *, GetProcAddress(uz, char *));
+W32(b32,    SetConsoleCtrlHandler(b32 (__stdcall *)(u32), b32));
+W32(u32,    SetThreadExecutionState(u32));
 W32(b32,    FileTimeToSystemTime(Filetime *, SystemTime *));
 W32(b32,    FindClose(uz));
 W32(uz,     FindFirstFileExW(c16 *, i32, FindData *, i32, uz, i32));
@@ -187,6 +191,8 @@ W32(u32,    GetClipboardSequenceNumber());
 W32(c16 *,  GetCommandLineW());
 W32(b32,    GetConsoleMode(uz, i32 *));
 W32(b32,    GetDiskFreeSpaceExW(c16 *, u64 *, u64 *, u64 *));
+W32(b32,    GetVolumePathNameW(c16 *, c16 *, u32));
+W32(b32,    GetVolumeInformationW(c16 *, c16 *, u32, u32 *, u32 *, u32 *, c16 *, u32));
 W32(i32,    GetEnvironmentVariableW(c16 *, c16 *, i32));
 W32(b32,    GetFileAttributesExW(c16 *, i32, FileAttributes *));
 W32(i32,    GetFileAttributesW(c16 *));
@@ -763,6 +769,24 @@ static i64 os_diskfree(Os *, Arena scratch, Str path)
         return -1;
     }
     return avail>(u64)0x7fffffffffffffff ? 0x7fffffffffffffff : (i64)avail;
+}
+
+static b32 os_volumeok(Os *, Arena scratch, Str path)
+{
+    Str16 p = widepath(&scratch, path);
+    if (!p.data) {
+        return 0;
+    }
+    c16 *s = alloc<c16>(&scratch, p.len+1);
+    copybytes(s, p.data, p.len*2);
+    c16 *vol = alloc<c16>(&scratch, p.len+2);
+    u32  flags = 0;
+    if (!GetVolumePathNameW(s, vol, (u32)p.len+2) ||
+            !GetVolumeInformationW(vol, 0, 0, 0, 0, &flags, 0, 0)) {
+        return 0;
+    }
+    u32 const HARD_LINKS = 0x400000, FILE_IDS = 0x1000000;
+    return (flags & HARD_LINKS) && (flags & FILE_IDS);
 }
 
 // Each component of p from offset from (in UTF-16 units) opened as itself
@@ -1355,6 +1379,47 @@ static b32 os_running(Os *, Arena scratch, Str exe)
     return found;
 }
 
+[[noreturn]] static void os_exit(Os *, i32 code)
+{
+    ExitProcess(code);
+}
+
+static i32 interrupted;  // atomic: set by the console's control handler
+
+static b32 __stdcall ctrlhandler(u32)
+{
+    __atomic_store_n(&interrupted, 1, __ATOMIC_RELEASE);
+    return 1;  // handled: the program stops on its own, cleanly
+}
+
+static b32 os_interrupted(Os *)
+{
+    return __atomic_load_n(&interrupted, __ATOMIC_ACQUIRE);
+}
+
+static void os_keepawake(Os *, b32 on)
+{
+    enum {
+        ES_SYSTEM_REQUIRED = 0x00000001,
+        ES_CONTINUOUS      = (i32)0x80000000,
+        ProcessPowerThrottling = 4,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 1,
+    };
+    SetThreadExecutionState(ES_CONTINUOUS | (on ? ES_SYSTEM_REQUIRED : 0));
+
+    // Windows 11's EcoQoS: off while transferring, the system's choice
+    // otherwise. Looked up, since older Windows lacks it.
+    typedef b32 __stdcall SetProcessInformationFn(uz, i32, void *, i32);
+    struct { u32 version, controlmask, statemask; } st = {
+        1, on ? (u32)PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0u, 0
+    };
+    uz    k32 = GetModuleHandleW((c16 *)u"kernel32.dll");
+    void *fn  = k32 ? GetProcAddress(k32, (char *)"SetProcessInformation") : 0;
+    if (fn) {
+        ((SetProcessInformationFn *)fn)((uz)-1, ProcessPowerThrottling, &st, sizeof(st));
+    }
+}
+
 static b32 os_openurl(Os *, Arena scratch, Str url)
 {
     c16 *w = towide(&scratch, url).data;
@@ -1747,6 +1812,7 @@ void mainCRTStartup()
     iz   len = 0;
     for (; cmd[len]; len++) {}
     Slice<Str> args = splitcmdline(&a, fromwide(&a, cmd, len));
+    SetConsoleCtrlHandler(ctrlhandler, 1);
     #if MAGOG_GUI
     if (!guiwanted(args)) {
         guiconsole(&os);

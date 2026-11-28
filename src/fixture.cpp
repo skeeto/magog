@@ -491,8 +491,9 @@ static i32 cmdfixture(App *app, Arena a, Slice<Str> args)
         i32 chunks = 0;
         if (f->built.len) {
             Str xml = fixxmldoc(&t, name, f->bytes, md5, f->built);
+            Str xp  = xmlpath(app, &t, md5);
             chunks  = (i32)((f->bytes + ((i64)10<<20) - 1) / ((i64)10<<20));
-            if (!savefile(app, t, xmlpath(app, &t, md5), xml)) {
+            if (!savefile(app, t, xp, xml)) {
                 return fixfail(app, "could not write the XML of ", name);
             }
         }
@@ -537,7 +538,8 @@ static i32 cmdfixture(App *app, Arena a, Slice<Str> args)
             Str   md5   = which ? Str{} : fixmd5(&t, name);
             if (!which) {
                 Str xml = fixxmldoc(&t, name, bytes, md5, "2022-10-10 10:10:10");
-                savefile(app, t, xmlpath(app, &t, md5), xml);
+                Str xp  = xmlpath(app, &t, md5);
+                savefile(app, t, xp, xml);
             }
             fixrecord(app, t, url, which ? Str("") : Str("1.0"), fixsize(&t, bytes),
                       name, bytes, md5, which ? 0 : 1);

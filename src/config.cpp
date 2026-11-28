@@ -65,6 +65,26 @@ static b32 savefile(App *app, Arena scratch, Str path, Str data)
 }
 
 // The data folder itself, for the logs and locks kept in it.
+static b32 makedatadir(App *app, Arena scratch);
+
+// Append one record, a line, to verify.log. Only the coordinator calls
+// this, so records never interleave.
+static b32 verifylog(App *app, Arena scratch, Str record)
+{
+    Str path = concat(&scratch, app->datadir, "/verify.log");
+    if (!indatadir(app, path) || !makedatadir(app, scratch)) {
+        return 0;
+    }
+    iz fd = os_logopen(app->os, scratch, path);
+    if (fd == -1) {
+        return 0;
+    }
+    Str line = endswith(record, "\n") ? record : concat(&scratch, record, "\n");
+    b32 ok   = os_logwrite(app->os, fd, line) && os_logsync(app->os, fd);
+    os_fclose(app->os, fd);
+    return ok;
+}
+
 static b32 makedatadir(App *app, Arena scratch)
 {
     return app->datadir.len && os_mkdirs(app->os, scratch, app->datadir);
@@ -75,6 +95,8 @@ static void appinit(App *app, Arena *perm)
 {
     os_lockinit(&app->tokenlock);
     os_lockinit(&app->renewlock);
+    os_lockinit(&app->fslock);
+    os_lockinit(&app->spacelock);
     app->tokenmem  = carve(perm, 1<<16);
     app->tokenbase = app->tokenmem.beg;
 }
@@ -223,7 +245,9 @@ struct LibConfig {
 
 struct Config {
     Slice<LibConfig> libs;
-    Str              err;  // why it couldn't be read, null if it could
+    Slice<Str>       ignore;  // keys the user ignores (view.cpp's Marks)
+    i32              parallel; // downloads at once, 1 to 6, or 0: the default
+    Str              err;     // why it couldn't be read, null if it could
 };
 
 static Str configpath(App *app, Arena *a)
@@ -279,6 +303,15 @@ static Config parseconfig(Arena *perm, Str src)
         }
         r.libs = push(perm, r.libs, c);
     }
+    i64 par = jsonint(jsonget(doc.root, "parallel"), 0);
+    r.parallel = par>=1 && par<=6 ? (i32)par : 0;
+    Json *ign = jsonget(doc.root, "ignore");
+    for (iz i = 0; i < jsonlen(ign); i++) {
+        Str k = jsonstr(jsonat(ign, i));
+        if (k.len) {
+            r.ignore = push(perm, r.ignore, k);
+        }
+    }
     return r;
 }
 
@@ -310,6 +343,17 @@ static Str renderconfig(Arena *a, Config c)
         putend(&w);
     }
     putend(&w);
+    if (c.parallel) {
+        putintkey(&w, "parallel", c.parallel);
+    }
+    if (c.ignore.len) {
+        putkey(&w, "ignore");
+        putarray(&w);
+        for (iz i = 0; i < c.ignore.len; i++) {
+            putstr(&w, c.ignore[i]);
+        }
+        putend(&w);
+    }
     putend(&w);
     putbyte(&b, '\n');
     return finish(&b);
@@ -330,7 +374,33 @@ static Config loadconfig(App *app, Arena *perm)
     return parseconfig(perm, src);
 }
 
+static b32 sameroot(Str a, Str b)
+{
+    for (; a.len>1 && a[a.len-1]=='/'; a.len--) {}
+    for (; b.len>1 && b[b.len-1]=='/'; b.len--) {}
+    return equalfold(a, b);
+}
+
+// The library folder in the config, or a new read-only entry for it.
+static LibConfig *findlib(Arena *perm, Config *c, Str root)
+{
+    for (iz i = 0; i < c->libs.len; i++) {
+        if (sameroot(c->libs[i].root, root)) {
+            return c->libs.data + i;
+        }
+    }
+    LibConfig l = {};
+    l.root  = root;
+    c->libs = push(perm, c->libs, l);
+    return c->libs.data + c->libs.len - 1;
+}
+
 static b32 saveconfig(App *app, Arena scratch, Config c)
 {
-    return savefile(app, scratch, configpath(app, &scratch), renderconfig(&scratch, c));
+    if (c.err.len) {
+        return 0;  // never write over a config.json that wasn't read
+    }
+    Str path = configpath(app, &scratch);
+    Str text = renderconfig(&scratch, c);
+    return savefile(app, scratch, path, text);
 }
