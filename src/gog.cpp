@@ -575,6 +575,9 @@ static Resolved loadresolved(App *app, Arena *perm, Str url, Str version, Str si
         return r;
     }
     Json *j = jsonparse(perm, src).root;
+    if (jsonstr(jsonget(j, "url")) != url) {
+        return r;  // another manualUrl with the same cache file name
+    }
     if (jsonstr(jsonget(j, "version"))!=version ||
             jsonstr(jsonget(j, "size"))!=size) {
         return r;  // GOG changed the file since

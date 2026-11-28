@@ -201,3 +201,17 @@ static void test_resolvexml(Test *t)
     Str k3 = xmlpath(app, &a, "33333333333333333333333333333333");
     expect(t, "import once", istr(&a, os_stat(os, a, k3).exists), "0");
 }
+
+// Cache file names fold '/' and '_' together, so a record must say
+// which manualUrl it belongs to
+static void test_resolvedurl(Test *t)
+{
+    Arena a   = t->perm;
+    App  *app = newapp(&a);
+    Arena tmp = a;
+    fixfile(app, tmp, "/downloads/a_b/en1installer0", "1", "1 KB", "ab.exe", 5);
+    Resolved r = loadresolved(app, &a, "/downloads/a/b/en1installer0", "1", "1 KB");
+    expect(t, "loadresolved other url", istr(&a, r.ok), "0");
+    r = loadresolved(app, &a, "/downloads/a_b/en1installer0", "1", "1 KB");
+    expect(t, "loadresolved own url", istr(&a, r.ok), "1");
+}

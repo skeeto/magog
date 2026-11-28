@@ -309,6 +309,7 @@ int main()
     test_safename(&t);
     test_resolvenames(&t);
     test_resolvexml(&t);
+    test_resolvedurl(&t);
     test_sets(&t);
     test_names(&t);
     test_state(&t);
