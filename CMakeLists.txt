@@ -48,3 +48,9 @@ if(WIN32)
 else()
   message(FATAL_ERROR "magog: only the Win32 layer exists so far")
 endif()
+
+# Unit tests: the core over an in-memory platform, with the C runtime
+# for printing and memory.
+enable_testing()
+add_executable(magog_test src/main_test.cpp)
+add_test(NAME unit COMMAND magog_test)

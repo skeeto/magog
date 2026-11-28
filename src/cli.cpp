@@ -161,7 +161,7 @@ static i32 cmdsync(App *app, Arena scratch, Opts *o)
     }
     Arena   tmp = carve(&scratch, (iz)64<<20);
     Library lib = listgames(app, &scratch, tmp, maxage);
-    if (!lib.games.len) {
+    if (!lib.ok) {
         return 1;
     }
     print(app->err, "library: ");

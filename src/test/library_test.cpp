@@ -1,0 +1,272 @@
+// Building the library from a fake cache: installer sets and the name
+// index
+
+// The listing, one page of products given as a JSON array's elements.
+static void fixlisting(App *app, Str products)
+{
+    Arena *m    = &app->os->mem;
+    Str    body = concat(m, "{\"totalPages\":1,\"products\":[", products);
+    body = concat(m, body, "]}");
+    vput(app->os, cachepath(app, m, listingurl(m, 1)), body);
+}
+
+static void fixdetails(App *app, i64 id, Str json)
+{
+    Arena *m = &app->os->mem;
+    vput(app->os, cachepath(app, m, detailsurl(m, id)), json);
+}
+
+// A resolved record, as sync saves it.
+static void fixfile(App *app, Arena scratch, Str url, Str version, Str size,
+                    Str filename, i64 bytes)
+{
+    ResolveJob j = {};
+    j.url        = url;
+    j.version    = version;
+    j.size       = size;
+    j.r.filename = filename;
+    j.r.bytes    = bytes;
+    j.r.ok       = 1;
+    saveresolved(app, scratch, &j);
+}
+
+// One download entry of a gameDetails JSON.
+static Str fixentry(Arena *a, Str url, Str name, Str version, Str size)
+{
+    Buf b(a, 256);
+    print(&b, "{\"manualUrl\":\"");
+    print(&b, url);
+    print(&b, "\",\"name\":\"");
+    print(&b, name);
+    print(&b, "\",\"version\":\"");
+    print(&b, version);
+    print(&b, "\",\"size\":\"");
+    print(&b, size);
+    print(&b, "\"}");
+    return finish(&b);
+}
+
+// A game's sets, one per line: key, members' file names, and "!" when
+// noted.
+static Str rendersets(Arena *a, Library *lib, i32 game)
+{
+    Buf b(a);
+    for (iz i = 0; i < lib->sets.len; i++) {
+        FileSet *s = &lib->sets[i];
+        if (s->game != game) continue;
+        print(&b, s->key);
+        print(&b, s->note ? Str(" ! ") : Str(" : "));
+        for (i32 k = 0; k < s->nmember; k++) {
+            LibFile *f = &lib->files[lib->members[s->member+k]];
+            if (k) putbyte(&b, ',');
+            print(&b, f->resolved ? f->filename : f->url);
+            if (f->set!=(i32)i || f->part!=k) print(&b, "?");
+        }
+        putbyte(&b, '\n');
+    }
+    return finish(&b);
+}
+
+static Library fixbuild(App *app, Arena *perm)
+{
+    Arena scratch = carve(perm, (iz)32<<20);
+    return buildlibrary(app, perm, scratch, I64MAX);
+}
+
+static void test_sets(Test *t)
+{
+    Arena a   = t->perm;
+    App  *app = newapp(&a);
+    Arena tmp = carve(&a, 1<<20);
+
+    fixlisting(app,
+        R"({"id":1,"slug":"witcher_2","title":"The Witcher 2"},)"
+        R"({"id":2,"slug":"titan_quest","title":"Titan Quest"},)"
+        R"({"id":3,"slug":"odd","title":"Odd Sets"})"
+    );
+
+    // Witcher 2: an exe with bins for Windows; for macOS a .pkg with
+    // GameData pieces sharing no stem, held together by "(Part N of M)",
+    // listed out of order and partly in lowercase.
+    struct { Str url, name, file; } w2[] = {
+        {"/downloads/witcher_2/en1installer0", "The Witcher 2 (Part 1 of 3)", "setup_witcher_2.exe"},
+        {"/downloads/witcher_2/en1installer1", "The Witcher 2 (Part 2 of 3)", "setup_witcher_2-1.bin"},
+        {"/downloads/witcher_2/en1installer2", "The Witcher 2 (Part 3 of 3)", "setup_witcher_2-2.bin"},
+        {"/downloads/witcher_2/en2installer0", "The Witcher 2 (Part 1 of 4)", "witcher2.pkg"},
+        {"/downloads/witcher_2/en2installer2", "The Witcher 2 (part 3 of 4)", "GameData_1_ab"},
+        {"/downloads/witcher_2/en2installer1", "The Witcher 2 (Part 2 of 4)", "GameData_1_aa"},
+        {"/downloads/witcher_2/en2installer3", "The Witcher 2 Part 4 of 4",   "GameData_1_ac"},
+    };
+    Buf d(&a);
+    print(&d, R"({"downloads":[["English",{"windows":[)");
+    for (i32 i = 0; i < 7; i++) {
+        if (i == 3) print(&d, R"(],"mac":[)");
+        else if (i) putbyte(&d, ',');
+        print(&d, fixentry(&a, w2[i].url, w2[i].name, "3.5", "1 GB"));
+        fixfile(app, tmp, w2[i].url, "3.5", "1 GB", w2[i].file, 100);
+    }
+    print(&d, R"(]}]],"extras":[)");
+    print(&d, R"j({"manualUrl":"/downloads/witcher_2/7001","name":"Soundtrack (Part 1 of 2)","type":"audio","size":"1 GB"},)j");
+    print(&d, R"j({"manualUrl":"/downloads/witcher_2/7002","name":"Soundtrack (Part 2 of 2)","type":"audio","size":"1 GB"},)j");
+    print(&d, R"({"manualUrl":"/downloads/witcher_2/7003","name":"Manual","type":"manuals","size":"5 MB"}],"dlcs":[]})");
+    fixdetails(app, 1, finish(&d));
+    fixfile(app, tmp, "/downloads/witcher_2/7001", "", "1 GB", "w2_ost_part_1.zip", 100);
+    fixfile(app, tmp, "/downloads/witcher_2/7002", "", "1 GB", "w2_ost_part_2.zip", 100);
+    fixfile(app, tmp, "/downloads/witcher_2/7003", "", "5 MB", "w2_manual.pdf", 100);
+
+    // Titan Quest: patches one per step, and one multi-part, beside the
+    // installer, and a DLC with its own slug whose files share the folder
+    struct { Str url, file; } tq[] = {
+        {"/downloads/titan_quest/en1installer0", "setup_tq.exe"},
+        {"/downloads/titan_quest/en1patch0",     "patch_tq_1.0_to_1.1.exe"},
+        {"/downloads/titan_quest/en1patch1",     "patch_tq_1.1_to_1.2.exe"},
+        {"/downloads/titan_quest/en1patch2",     "patch_tq_big.exe"},
+        {"/downloads/titan_quest/en1patch3",     "patch_tq_big-1.bin"},
+    };
+    d = Buf(&a);
+    print(&d, R"({"downloads":[["English",{"windows":[)");
+    for (i32 i = 0; i < 5; i++) {
+        if (i) putbyte(&d, ',');
+        print(&d, fixentry(&a, tq[i].url, "Titan Quest", "1.2", "1 GB"));
+        fixfile(app, tmp, tq[i].url, "1.2", "1 GB", tq[i].file, 100);
+    }
+    print(&d, R"(]}]],"extras":[],"dlcs":[{"title":" Ragnarok ","downloads":[["English",{"windows":[)");
+    print(&d, fixentry(&a, "/downloads/tq_ragnarok/en1installer0", "Ragnarok", "1.0", "2 GB"));
+    print(&d, R"(]}]],"extras":[],"dlcs":[]}]})");
+    fixdetails(app, 2, finish(&d));
+    fixfile(app, tmp, "/downloads/tq_ragnarok/en1installer0", "1.0", "2 GB", "setup_ragnarok.exe", 100);
+
+    // Odd: a gap, bins without their exe, versions and languages apart,
+    // an unresolved file, and part names that disagree with the stems
+    struct { Str lang, url, name, ver, file; } odd[] = {
+        {"English", "/downloads/odd/en1installer0", "Gap",          "1", "gap.exe"},
+        {"English", "/downloads/odd/en1installer1", "Gap",          "1", "gap-1.bin"},
+        {"English", "/downloads/odd/en1installer2", "Gap",          "1", "gap-3.bin"},
+        {"English", "/downloads/odd/en1installer3", "Headless",     "1", "headless-1.bin"},
+        {"English", "/downloads/odd/en1installer4", "Headless",     "1", "headless-2.bin"},
+        {"English", "/downloads/odd/en1installer5", "Split",        "1", "split.exe"},
+        {"English", "/downloads/odd/en1installer6", "Split",        "2", "split-1.bin"},
+        {"English", "/downloads/odd/en1installer7", "Lost",         "1", ""},
+        {"English", "/downloads/odd/en1installer8", "Odd (Part 1 of 3)", "1", "named.exe"},
+        {"English", "/downloads/odd/en1installer9", "Odd (Part 2 of 3)", "1", "named-1.bin"},
+        {"Deutsch", "/downloads/odd/de1installer0", "Gap",          "1", "gap.exe"},
+        {"Deutsch", "/downloads/odd/de1installer1", "Gap",          "1", "gap-1.bin"},
+    };
+    d = Buf(&a);
+    print(&d, R"({"downloads":[["English",{"windows":[)");
+    for (i32 i = 0; i < countof(odd); i++) {
+        if (i == 10) print(&d, R"(]}],["Deutsch",{"windows":[)");
+        else if (i) putbyte(&d, ',');
+        print(&d, fixentry(&a, odd[i].url, odd[i].name, odd[i].ver, "1 GB"));
+        if (odd[i].file.len) {
+            fixfile(app, tmp, odd[i].url, odd[i].ver, "1 GB", odd[i].file, 100);
+        }
+    }
+    print(&d, R"(]}]],"extras":[],"dlcs":[]})");
+    fixdetails(app, 3, finish(&d));
+
+    Library lib = fixbuild(app, &a);
+    expect(t, "sets games", istr(&a, lib.games.len), "3");
+    expect(t, "sets missing", istr(&a, lib.missing), "0");
+
+    expect(t, "sets witcher 2", rendersets(&a, &lib, 0),
+        "setup_witcher_2@3.5 : setup_witcher_2.exe,setup_witcher_2-1.bin,setup_witcher_2-2.bin\n"
+        "witcher2.pkg@3.5 : witcher2.pkg,GameData_1_aa,GameData_1_ab,GameData_1_ac\n"
+        "w2_ost@ : w2_ost_part_1.zip,w2_ost_part_2.zip\n"
+        "w2_manual.pdf@ : w2_manual.pdf\n"
+    );
+
+    expect(t, "sets titan quest", rendersets(&a, &lib, 1),
+        "setup_tq.exe@1.2 : setup_tq.exe\n"
+        "patch_tq_1.0_to_1.1.exe@1.2 : patch_tq_1.0_to_1.1.exe\n"
+        "patch_tq_1.1_to_1.2.exe@1.2 : patch_tq_1.1_to_1.2.exe\n"
+        "patch_tq_big@1.2 : patch_tq_big.exe,patch_tq_big-1.bin\n"
+        "setup_ragnarok.exe@1.0 : setup_ragnarok.exe\n"
+    );
+    Game *tqg = &lib.games[1];
+    expect(t, "titan quest products", istr(&a, tqg->nproduct), "2");
+    Product *dlc = &lib.products[tqg->product+1];
+    expect(t, "dlc title", dlc->title, "Ragnarok");
+    expect(t, "dlc slug", dlc->slug, "tq_ragnarok");
+    expect(t, "dlc game", istr(&a, dlc->game), "1");
+    Buf kinds(&a);
+    for (i32 k = 0; k < tqg->nfile; k++) {
+        print(&kinds, (i64)lib.files[tqg->file+k].kind);
+    }
+    expect(t, "titan quest kinds", finish(&kinds), "011110");
+
+    expect(t, "sets odd", rendersets(&a, &lib, 2),
+        "gap@1 ! gap.exe,gap-1.bin,gap-3.bin\n"
+        "headless@1 ! headless-1.bin,headless-2.bin\n"
+        "split.exe@1 : split.exe\n"
+        "split-1.bin@2 ! split-1.bin\n"
+        "/downloads/odd/en1installer7@1 : /downloads/odd/en1installer7\n"
+        "named@1 ! named.exe,named-1.bin\n"
+        "gap@1 : gap.exe,gap-1.bin\n"
+    );
+}
+
+static void test_names(Test *t)
+{
+    Arena a   = t->perm;
+    App  *app = newapp(&a);
+    Arena tmp = carve(&a, 1<<20);
+
+    // Fallout and Fallout Classic list the same names, a manual at
+    // different sizes; Master of Magic lists one .sh twice
+    fixlisting(app,
+        R"({"id":10,"slug":"fallout","title":"Fallout"},)"
+        R"({"id":11,"slug":"fallout_classic","title":"Fallout Classic"},)"
+        R"({"id":12,"slug":"master_of_magic","title":"Master of Magic"})"
+    );
+    fixdetails(app, 10,
+        R"({"downloads":[["English",{"windows":[)"
+        R"({"manualUrl":"/downloads/fallout/en1installer0","name":"Fallout","version":"1.2","size":"500 MB"}]}]],)"
+        R"("extras":[{"manualUrl":"/downloads/fallout/100","name":"manual","type":"manuals","size":"7 MB"}],"dlcs":[]})"
+    );
+    fixdetails(app, 11,
+        R"({"downloads":[["English",{"windows":[)"
+        R"({"manualUrl":"/downloads/fallout_classic/en1installer0","name":"Fallout","version":"2.1.0.18","size":"600 MB"}]}]],)"
+        R"("extras":[{"manualUrl":"/downloads/fallout_classic/200","name":"manual","type":"manuals","size":"7 MB"}],"dlcs":[]})"
+    );
+    fixdetails(app, 12,
+        R"({"downloads":[["English",{"linux":[)"
+        R"({"manualUrl":"/downloads/master_of_magic/en3installer0","name":"Master of Magic","version":"1.31","size":"40 MB"}]}]],)"
+        R"("extras":[{"manualUrl":"/downloads/master_of_magic/300","name":"Linux installer","type":"game add-ons","size":"40 MB"}],"dlcs":[]})"
+    );
+    fixfile(app, tmp, "/downloads/fallout/en1installer0", "1.2", "500 MB", "setup_fallout_1.2.exe", 500);
+    fixfile(app, tmp, "/downloads/fallout/100", "", "7 MB", "fallout_manual.zip", 7476613);
+    fixfile(app, tmp, "/downloads/fallout_classic/en1installer0", "2.1.0.18", "600 MB", "setup_fallout_2.1.0.18.exe", 600);
+    fixfile(app, tmp, "/downloads/fallout_classic/200", "", "7 MB", "fallout_manual.zip", 7570685);
+    fixfile(app, tmp, "/downloads/master_of_magic/en3installer0", "1.31", "40 MB", "master_of_magic.sh", 40);
+    fixfile(app, tmp, "/downloads/master_of_magic/300", "", "40 MB", "master_of_magic.sh", 40);
+
+    Library lib = fixbuild(app, &a);
+
+    // Each name's files as game:bytes
+    struct { Str name; Str want; } cases[] = {
+        {"FALLOUT_MANUAL.ZIP",         "0:7476613 1:7570685"},
+        {"setup_fallout_2.1.0.18.exe", "1:600"},
+        {"Setup_Fallout_1.2.EXE",      "0:500"},
+        {"master_of_magic.sh",         "2:40 2:40"},
+        {"nothing.exe",                ""},
+    };
+    for (iz i = 0; i < countof(cases); i++) {
+        Slice<i32> hits = lookupname(&lib, a, cases[i].name);
+        Buf b(&a);
+        for (iz k = 0; k < hits.len; k++) {
+            LibFile *f = &lib.files[hits[k]];
+            if (k) putbyte(&b, ' ');
+            print(&b, (i64)f->game);
+            putbyte(&b, ':');
+            print(&b, f->bytes);
+        }
+        expect(t, concat(&a, "lookupname ", cases[i].name), finish(&b), cases[i].want);
+    }
+
+    // The alias is two files, two sets, of different kinds
+    expect(t, "alias sets", rendersets(&a, &lib, 2),
+        "master_of_magic.sh@1.31 : master_of_magic.sh\n"
+        "master_of_magic.sh@ : master_of_magic.sh\n"
+    );
+}

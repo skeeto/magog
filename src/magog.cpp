@@ -14,6 +14,7 @@
 // This is free and unencumbered software released into the public domain.
 #include "base.cpp"
 #include "json.cpp"
+#include "md5.cpp"
 
 
 // Platform API

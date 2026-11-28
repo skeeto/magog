@@ -424,6 +424,7 @@ static void groupsets(Arena *perm, Arena scratch, Library *lib)
             s.member  = (i32)lib->members.len;
             s.nmember = (i32)parts.len;
             i32 base  = parts[0][1];
+            s.note    = base != 0;  // its first part is missing
             for (iz p = 0; p < parts.len; p++) {
                 i32      j = parts[p][0];
                 LibFile *f = files + j;
