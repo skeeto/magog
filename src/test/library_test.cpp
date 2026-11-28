@@ -269,4 +269,73 @@ static void test_names(Test *t)
         "master_of_magic.sh@1.31 : master_of_magic.sh\n"
         "master_of_magic.sh@ : master_of_magic.sh\n"
     );
+    expect(t, "names complete", lib.named ? Str("named") : Str("not"), "named");
+
+    // Fallout's folder holding Fallout Classic's manual, at the size
+    // that one lists: that file, never a reissue of Fallout's
+    struct { i64 size; Str want; } manuals[] = {
+        {7570685, "Listed elsewhere"},
+        {7476613, "OK"},
+        {7000000, "Reissue"},
+    };
+    for (iz i = 0; i < countof(manuals); i++) {
+        Arena  s = a;
+        VFile *f = vput(app->os, "/lib/fallout/fallout_manual.zip", "");
+        f->node->len = manuals[i].size;  // only listed, never read
+        Filter flt = {};
+        Scan   sc  = scanfolder(app->os, &s, tmp, &lib, &flt, "/lib");
+        ViewFilter vf = defaultfilter(&s);
+        View   v   = computeview(&s, &lib, &sc, &vf);
+        i32    fi  = lib.games[0].file + 1;  // fallout_manual.zip
+        expect(t, concat(&s, "shared name ", manuals[i].want), catnames[v.cat[fi]], manuals[i].want);
+        if (i == 0) {
+            expect(t, "shared name not an update", istr(&s, (v.games[0].views>>VIEW_UPDATES) & 1), "0");
+        }
+    }
+}
+
+// Name-only records: one request, never over a full record, replaced by
+// a full resolve; a 404 is settled as "gone".
+static void test_nameonly(Test *t)
+{
+    Arena a   = t->perm;
+    App  *app = newapp(&a);
+    Arena tmp = carve(&a, 1<<20);
+    Str   cdn = "https://cdn.gog.com/x/setup_beta_1.0.exe?sig=1";
+    app->token.access  = "test";
+    app->token.expires = I64MAX;
+    VRoute *rt = vroute(app->os, "GET", "https://embed.gog.com/downloads/beta/en1installer0", 302, "");
+    rt->location = cdn;
+
+    ResolveJob j = {};
+    j.url      = "/downloads/beta/en1installer0";
+    j.version  = "1.0";
+    j.size     = "1 MB";
+    j.nameonly = 1;
+    i32 before = app->requests;
+    resolve(app, &a, tmp, &j, 0, 0);
+    expect(t, "nameonly ok", j.r.ok&&j.r.nameonly ? Str("ok") : Str("not"), "ok");
+    expect(t, "nameonly one request", istr(&a, app->requests - before), "1");
+    expect(t, "nameonly name", j.r.filename, "setup_beta_1.0.exe");
+    Resolved r = loadresolved(app, &a, j.url, j.version, j.size);
+    expect(t, "nameonly saved", r.ok&&r.nameonly&&r.bytes<0 ? Str("ok") : Str("not"), "ok");
+
+    // A second name-only job finds it; a version change doesn't
+    before = app->requests;
+    resolve(app, &a, tmp, &j, 0, 0);
+    expect(t, "nameonly cached", istr(&a, app->requests - before), "0");
+    Resolved v2 = loadresolved(app, &a, j.url, "1.1", j.size);
+    expect(t, "nameonly version", v2.ok ? Str("ok") : Str("stale"), "stale");
+
+    // 404: gone, and a name-only job takes that as settled
+    vroute(app->os, "GET", "https://embed.gog.com/downloads/beta/en1installer1", 404, "");
+    ResolveJob g = j;
+    g.url = "/downloads/beta/en1installer1";
+    g.r   = {};
+    resolve(app, &a, tmp, &g, 0, 0);
+    expect(t, "nameonly 404", g.r.gone&&!g.r.ok ? Str("gone") : Str("not"), "gone");
+    before = app->requests;
+    g.r = {};
+    resolve(app, &a, tmp, &g, 0, 0);
+    expect(t, "nameonly gone settled", istr(&a, app->requests - before), "0");
 }

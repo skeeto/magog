@@ -20,6 +20,8 @@
 //   Suspect     a sparse local file: never OK
 //   Partial     magog's own partial download, in its queue
 //   Ignored     marked by the user: out of the counts and actions
+//   Another build  another size (or MD5) in one of the game's other
+//               folders (aliases): shown, never fetched
 // A file whose latest Verify found another MD5 than GOG lists, at the
 // same size, is a Reissue too.
 //
@@ -43,12 +45,15 @@ enum : u8 {
     CAT_SUSPECT,
     CAT_PARTIAL,
     CAT_IGNORED,
+    CAT_LISTED,      // another product lists this name at the local size
+    CAT_ELSEWHERE,   // another build, in one of the game's other folders
     CAT_COUNT,
 };
 
 static Str catnames[] = {
     "", "OK", "Unverified", "Reissue", "New version", "New", "In Galaxy",
-    "Unresolved", "Suspect", "Partial", "Ignored",
+    "Unresolved", "Suspect", "Partial", "Ignored", "Listed elsewhere",
+    "Another build",
 };
 static_assert(countof(catnames) == CAT_COUNT);
 
@@ -69,9 +74,10 @@ enum : u8 {
     OLD_SUPERSEDED,  // a current installer set for its OS is in place
     OLD_ONLYCOPY,    // none is: the only installer for that OS
     OLD_MAYBE,       // the library isn't fully named, so no verdict
+    OLD_ARCHIVED,    // in old/<date>/, where magog moved a reissued set
 };
 
-static Str oldnames[] = {"Superseded", "Only copy", "Old?"};
+static Str oldnames[] = {"Superseded", "Only copy", "Old?", "Archived"};
 
 struct ViewFilter {
     b32        os[OS_OTHER+1];  // by OS_*; extras (OS_NONE) always pass
@@ -92,8 +98,8 @@ struct Verified {
 
 // What the view knows beyond the library and the scan.
 struct Marks {
-    Map<b32>      *queued;    // "<game id>:<folded filename>" of files
-                              //   unfinished items of the queue hold
+    Map<b32>      *owned;     // idstr of the partial and staged files
+                              //   unfinished queue items recorded
     Map<b32>      *ignored;   // "g:<game id>", "<game id>:<set key>",
                               //   "<game id>:<folded filename>"
     Map<Verified> *verified;  // verifykey
@@ -178,7 +184,26 @@ struct OldRow {
     i32 index;   // in its GameScan's old
     u8  kind;    // OLD_*
     u8  os;      // OS_* by its name
+    b32 suspect; // sparse: never offered for recycling
 };
+
+// The file an Old row is about: its game's old, or archived files.
+static OldFile *oldfile(Scan *scan, OldRow *o)
+{
+    GameScan *gs = scan->games + o->game;
+    return o->kind==OLD_ARCHIVED ? gs->archived.data+o->index : gs->old.data+o->index;
+}
+
+// Its path relative to the library root.
+static Str oldrel(Arena *a, Scan *scan, OldRow *o)
+{
+    OldFile *f = oldfile(scan, o);
+    Str      r = concat(a, f->dir.len ? f->dir : scan->games[o->game].dirname, "/");
+    if (f->sub.len) {
+        r = concat(a, concat(a, r, f->sub), "/");
+    }
+    return concat(a, r, f->name);
+}
 
 struct GameView {
     u32 views;            // 1<<VIEW_* bits
@@ -285,7 +310,7 @@ static b32 langwanted(ViewFilter *flt, Str fallback, LibFile *f)
 // How pressing a category is, for a set's or a game's summary.
 static i32 catrank(u8 c)
 {
-    static i32 const rank[] = {0, 2, 6, 9, 7, 5, 4, 3, 10, 8, 1};
+    static i32 const rank[] = {0, 2, 6, 9, 7, 5, 4, 3, 10, 8, 1, 2, 3};
     static_assert(countof(rank) == CAT_COUNT);
     return rank[c];
 }
@@ -306,6 +331,25 @@ static b32 present(FileState *fs)
     return fs->status==FILE_OK || fs->status==FILE_SIZE || fs->status==FILE_PARTIAL;
 }
 
+// A file's category from its scan alone, before marks and sets.
+static u8 basecat(LibFile *f, FileState *fs)
+{
+    if (!f->resolved || f->nameonly || fs->status==FILE_UNKNOWN) {
+        return CAT_UNRESOLVED;
+    } else if (fs->sparse) {
+        return CAT_SUSPECT;
+    }
+    switch (fs->status) {
+    case FILE_OK:      return CAT_OK;
+    case FILE_SIZE:    return fs->listed    ? (u8)CAT_LISTED
+                            : fs->elsewhere ? (u8)CAT_ELSEWHERE
+                            :                 (u8)CAT_REISSUE;
+    case FILE_PARTIAL: return CAT_GALAXY;
+    case FILE_MISSING: return CAT_NEW;
+    }
+    return CAT_UNRESOLVED;
+}
+
 static View computeview(Arena *perm, Library *lib, Scan *scan, ViewFilter *flt,
                         Marks *mk = 0)
 {
@@ -318,7 +362,7 @@ static View computeview(Arena *perm, Library *lib, Scan *scan, ViewFilter *flt,
     r.setcat = alloc<u8>(perm, lib->sets.len);
     r.games  = alloc<GameView>(perm, lib->games.len);
     r.setbeg = alloc<i32>(perm, lib->games.len+1);
-    r.named  = lib->unnamed == 0;
+    r.named  = lib->named;
 
     // Sets come grouped by game, in game order
     for (iz gi = 0, si = 0; gi <= lib->games.len; gi++) {
@@ -337,26 +381,17 @@ static View computeview(Arena *perm, Library *lib, Scan *scan, ViewFilter *flt,
             FileState *fs = scan->files + fi;
             r.wanted[fi] = kindwanted(flt, lib, f) && langwanted(flt, fallback, f);
             if (!r.wanted[fi]) continue;
-            u8 c = CAT_UNRESOLVED;
-            if (!f->resolved || fs->status==FILE_UNKNOWN) {
-                c = CAT_UNRESOLVED;
-            } else if (fs->sparse) {
-                c = CAT_SUSPECT;
-            } else switch (fs->status) {
-            case FILE_OK:      c = CAT_OK;      break;
-            case FILE_SIZE:    c = CAT_REISSUE; break;
-            case FILE_PARTIAL: c = CAT_GALAXY;  break;
-            case FILE_MISSING: c = CAT_NEW;     break;
-            }
+            u8 c = basecat(f, fs);
             Arena scratch = *perm;
             if (ignored(mk, scratch, lib, fi)) {
                 c = CAT_IGNORED;
-            } else if (c==CAT_GALAXY && mk && marked(&mk->queued, filemark(&scratch, g->id, f->filename))) {
+            } else if (c==CAT_GALAXY && mk && fs->partid.ok && marked(&mk->owned, idstr(&scratch, fs->partid))) {
                 c = CAT_PARTIAL;
             } else if (c==CAT_OK && mk && mk->verified && f->md5.len) {
-                Str rel = concat(&scratch, concat(&scratch, g->slug, "/"), f->filename);
+                Str rel = filerel(&scratch, lib, scan, fi);
                 Verified *vf = upsert(&mk->verified, verifykey(&scratch, scan->root, rel, fs->size, fs->mtime), 0);
-                c = vf && !equalfold(vf->md5, f->md5) ? (u8)CAT_REISSUE : c;
+                c = !vf || equalfold(vf->md5, f->md5) ? c
+                  : fs->elsewhere ? (u8)CAT_ELSEWHERE : (u8)CAT_REISSUE;
             }
             r.cat[fi] = c;
         }
@@ -479,7 +514,7 @@ static View computeview(Arena *perm, Library *lib, Scan *scan, ViewFilter *flt,
 
     // Old files: Superseded when an installer set for its OS is wholly
     // in place, else Only copy; Old? until every file has a name
-    Slice<OldRow> sup = {}, only = {}, maybe = {};
+    Slice<OldRow> sup = {}, only = {}, maybe = {}, arch = {};
     for (iz gi = 0; gi < lib->games.len; gi++) {
         Game     *g  = &lib->games[gi];
         GameScan *gs = scan->games + gi;
@@ -489,6 +524,7 @@ static View computeview(Arena *perm, Library *lib, Scan *scan, ViewFilter *flt,
             o.game  = (i32)gi;
             o.index = (i32)k;
             o.os    = osfromfilename(gs->old[k].name);
+            o.suspect = gs->old[k].sparse;
             b32 current = 0;
             for (i32 si = r.setbeg[gi]; !current && si < r.setbeg[gi+1]; si++) {
                 // A complete, wanted installer set of the game itself:
@@ -502,7 +538,7 @@ static View computeview(Arena *perm, Library *lib, Scan *scan, ViewFilter *flt,
                 for (i32 m = 0; m < s->nmember; m++) {
                     i32 fi = lib->members[s->member+m];
                     any |= r.wanted[fi];
-                    all &= scan->files[fi].status == FILE_OK;
+                    all &= scan->files[fi].status==FILE_OK && !scan->files[fi].sparse;
                 }
                 all &= any;
                 current = all;
@@ -519,7 +555,22 @@ static View computeview(Arena *perm, Library *lib, Scan *scan, ViewFilter *flt,
             }
         }
     }
+    for (iz gi = 0; gi < lib->games.len; gi++) {
+        Game     *g  = &lib->games[gi];
+        GameScan *gs = scan->games + gi;
+        if (g->hidden && !flt->hidden) continue;
+        for (iz k = 0; k < gs->archived.len; k++) {
+            OldRow o  = {};
+            o.game    = (i32)gi;
+            o.index   = (i32)k;
+            o.kind    = OLD_ARCHIVED;
+            o.os      = osfromfilename(gs->archived[k].name);
+            o.suspect = gs->archived[k].sparse;
+            arch = push(perm, arch, o);
+        }
+    }
     for (iz i = 0; i < sup.len; i++)   r.old = push(perm, r.old, sup[i]);
+    for (iz i = 0; i < arch.len; i++)  r.old = push(perm, r.old, arch[i]);
     for (iz i = 0; i < only.len; i++)  r.old = push(perm, r.old, only[i]);
     for (iz i = 0; i < maybe.len; i++) r.old = push(perm, r.old, maybe[i]);
     r.counts[VIEW_OLD] = (i32)r.old.len;
@@ -871,6 +922,7 @@ static i32 cattone(u8 c)
     case CAT_GALAXY:     return TONE_AMBER;
     case CAT_SUSPECT:    return TONE_BAD;
     case CAT_PARTIAL:    return TONE_UPDATE;
+    case CAT_ELSEWHERE:  return TONE_AMBER;
     }
     return TONE_DIM;
 }

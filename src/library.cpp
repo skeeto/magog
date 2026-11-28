@@ -35,6 +35,8 @@ struct LibFile {
     i32 part;       // its place in that set, from 0
 
     b32 resolved;
+    b32 nameonly;   // resolved to a name alone: no size or MD5 yet
+    b32 gone;       // GOG has no file to name (a 404): never resolved
     Str filename;
     i64 bytes;      // exact size, or -1 if unknown
     Str md5;        // of the whole file, from the checksum XML
@@ -83,6 +85,10 @@ struct FileSet {
                     //   names that disagree with the grouping
 };
 
+enum : iz {
+    GONE_MAX = 16,  // downloads GOG won't name, yet the index is complete
+};
+
 struct Library {
     Slice<Game>      games;
     Slice<Product>   products;
@@ -92,7 +98,10 @@ struct Library {
     Map<i32>        *byslug;   // game slug to games index
     Map<Slice<i32>> *byname;   // case-folded file name to files indexes
     iz               missing;  // games whose details could not be loaded
-    iz               unnamed;  // files not resolved to a name
+    iz               unnamed;  // files not resolved to a name, but for
+    iz               gone;     //   those GOG has no file for
+    b32              named;    // every file named, every game's details
+                               //   loaded: the name index is complete
     Slice<Str>       errs;     // what failed while building it, as
                                //   "URL: why", in order
     b32              ok;       // the whole listing was loaded
@@ -487,6 +496,8 @@ static Slice<i32> lookupname(Library *lib, Arena scratch, Str name)
 static void setresolved(Arena *perm, LibFile *f, Resolved r)
 {
     f->resolved = r.ok;
+    f->nameonly = r.ok && r.nameonly;
+    f->gone     = r.gone;
     f->filename = keep(perm, r.filename);
     f->bytes    = r.bytes;
     f->md5      = keep(perm, r.md5);
@@ -570,7 +581,8 @@ static void loaddetails(App *app, Arena *perm, Arena scratch, Library *lib, i64 
         LibFile *f   = &lib->files[i];
         Arena    tmp = scratch;
         setresolved(perm, f, loadresolved(app, &tmp, f->url, f->version, f->size));
-        lib->unnamed += !f->resolved;
+        lib->unnamed += !f->resolved && !f->gone;
+        lib->gone    += f->gone;
         if (ishex32(f->md5)) {
             // The timestamp is in the first element, near the start
             Str head = os_readat(app->os, &tmp, xmlpath(app, &tmp, f->md5), 0, 1024);
@@ -581,6 +593,9 @@ static void loaddetails(App *app, Arena *perm, Arena scratch, Library *lib, i64 
 
     groupsets(perm, scratch, lib);
     indexnames(perm, scratch, lib);
+    // A few downloads GOG won't name don't hold verdicts back, but many
+    // means something else went wrong: their names might be any file's
+    lib->named = lib->ok && !lib->missing && !lib->unnamed && lib->gone<=GONE_MAX;
 }
 
 static Library buildlibrary(App *app, Arena *perm, Arena scratch, i64 maxage)

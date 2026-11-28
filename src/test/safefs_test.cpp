@@ -166,7 +166,9 @@ static void test_resolvexml(Test *t)
     resolve(app, &a, a, &j, 1, 0);
     expect(t, "xml 503", j.r.err, "checksum XML: HTTP status 503");
     expect(t, "xml 503 not ok", istr(&a, j.r.ok), "0");
-    expect(t, "xml 503 not cached", istr(&a, os->files!=0), "0");
+    // Not cached as a full record, only its name for the name index
+    Resolved rk = loadresolved(app, &a, j.url, j.version, j.size);
+    expect(t, "xml 503 name only", rk.ok&&rk.nameonly&&rk.bytes<0 ? Str("name") : Str("other"), "name");
     os->routes = 0;
 
     // Kept under its MD5; an existing one stays

@@ -4,8 +4,8 @@
 # - Library changes (one level, never replacing) and the open modes that
 #   write go through safefs.cpp; logs and lock files live in the data
 #   folder, so config.cpp may use those too.
-# - os_fopen elsewhere only with a literal FOPEN_READ or FOPEN_UNBUFFERED
-#   on the same line.
+# - os_fopen elsewhere only with a literal FOPEN_READ, FOPEN_UNBUFFERED or
+#   FOPEN_HOLD (reads, denying others changes) on the same line.
 # - os_write and the recursive os_mkdirs are for the data folder only:
 #   config.cpp's savefile and makedatadir.
 # - fixture.cpp (Debug builds) makes its test library in the temporary
@@ -67,7 +67,7 @@ foreach(rel IN LISTS files)
     # Any mode but a literal read-only one is a change
     if(line MATCHES "(^|[^A-Za-z0-9_])os_fopen([^A-Za-z0-9_]|$)" AND
        NOT name STREQUAL "safefs.cpp" AND NOT name STREQUAL "fixture.cpp" AND
-       NOT line MATCHES "os_fopen[ \t]*\([^;]*,[ \t]*FOPEN_(READ|UNBUFFERED)[ \t]*\)")
+       NOT line MATCHES "os_fopen[ \t]*\([^;]*,[ \t]*FOPEN_(READ|UNBUFFERED|HOLD)[ \t]*\)")
       message(SEND_ERROR "${rel}:${n}: os_fopen without a literal read-only mode: ${line}")
       set(bad 1)
     endif()

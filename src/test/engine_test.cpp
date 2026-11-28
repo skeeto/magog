@@ -552,7 +552,7 @@ static Str runsyncf(App *app, Arena *a, i32 *status, Filter *f)
     os->err.len   = 0;
     app->requests = 0;
     Engine   *e = testengine(app, a, 2);
-    SyncTask *s = startsync(e, a, app->err, f, 0);
+    SyncTask *s = startsync(e, a, app->err, f, 0, 0);
     runtask(e, &s->t);
     enginequit(e, *a);
     flush(app->err);

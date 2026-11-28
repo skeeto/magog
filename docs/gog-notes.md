@@ -133,3 +133,11 @@ Probed on one extra (`deus_ex_avatar.zip`, 23,728 bytes) served by
   `00 01 00 00 00 00`, `01 01 00 00 00 01` or `02 01 00 00 00 01`. The
   chunks match the checksum XML's, so they can be checked and resumed by
   MD5. An in-progress chunk holds part of its data.
+- Galaxy fetches chunks out of order and several at once. A partial of
+  80 Days paused on 2026-11-28 had chunks 0 and 2 done, 1, 3 and 6 in
+  progress, the rest not started and still zero. All three in-progress
+  chunks already matched their MD5s, so "in progress" may mean "written
+  but not yet confirmed".
+- On finishing a set (Tropico 4, 2026-11-28), Galaxy renamed each part
+  into the game folder (same file ID, so a rename, not a copy), deleted
+  the `.state` files and `!Temp/<slug>`, and left the empty `!Temp`.

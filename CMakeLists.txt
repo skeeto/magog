@@ -115,7 +115,7 @@ else()
   add_executable(magog src/main_win32.cpp)
   target_compile_definitions(magog PRIVATE MAGOG_GUI=0)
   target_link_libraries(magog PRIVATE magog_core_flags wuffs
-    kernel32 winhttp user32 shell32)
+    kernel32 advapi32 winhttp ole32 user32 shell32)
   target_link_options(magog PRIVATE -nostartfiles -static-libgcc
     -Wl,--disable-auto-import)
   if(HAS_NOSTDLIBXX)

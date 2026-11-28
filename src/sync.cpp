@@ -48,7 +48,9 @@ struct SyncJob {
     i32 file;     // in the library
     b32 force;
     b32 keep;     // a cached record stands if this fails
+    b32 nameonly; // an unwanted file, for the name index
     b32 ok;
+    b32 gone;     // GOG has no file to name: settled, not failed
     Str err;
 };
 
@@ -60,6 +62,7 @@ struct SyncTask {
     Filter    *filter;
     i64        maxage;
     b32        force;
+    b32        names;     // name every file, for the name index
     i32        stage;
     i32        status;    // the exit status, once finished
     iz         failed;
@@ -76,6 +79,10 @@ struct SyncTask {
 
     Map<Mark> *marks;     // by product id
     b32       *marked;    // by game
+    Map<b32>  *refetch;   // game ids (idkey) to refetch and resolve
+                          //   again as if marked: the trash check's
+    iz         nrefetch;  //   how many: each must be in the listing
+    b32        refetchok; // each of those was, every file resolved
     b32        marksdirty;
 
     iz         nextgame;
@@ -87,6 +94,10 @@ struct SyncTask {
     iz         nextjob;
     iz         nwanted;
     iz         nresolved; // wanted files done, for the progress lines
+    iz         nnames;    // unwanted files to name
+    iz         nnamed;    //   of which done
+    iz         namefail;  //   of which failed (not "gone")
+    iz         ngone;     // files GOG has nothing to name for
 
     Map<Str>  *icons;     // by product id
     Slice<Str> batches;
@@ -126,6 +137,19 @@ static void syncline(SyncTask *s, Str prefix, Str msg, Str suffix)
     print(s->err, msg);
     print(s->err, suffix);
     putbyte(s->err, '\n');
+}
+
+static void nameprogress(SyncTask *s)
+{
+    iz n = ++s->nnamed;
+    if (n%100==0 || n==s->nnames) {
+        print(s->err, "names ");
+        print(s->err, (i64)n);
+        putbyte(s->err, '/');
+        print(s->err, (i64)s->nnames);
+        putbyte(s->err, '\n');
+        flush(s->err);
+    }
 }
 
 static void syncprogress(SyncTask *s)
@@ -180,6 +204,7 @@ static void syncfeed(SyncTask *s)
             spec.s[2] = f->size;
             spec.n[0] = f->kind == KIND_EXTRA;
             spec.n[1] = j->force;
+            spec.n[2] = j->nameonly;
             spec.n[3] = s->nextjob;
             if (!enqueue(e, &s->t, POOL_NET, spec)) break;
             s->nextjob++;
@@ -216,6 +241,7 @@ static void syncmarks(SyncTask *s)
             s->marksdirty = 1;
         }
         s->marked[i] = k && k->seen>k->cleared;
+        s->marked[i] |= upsert(&s->refetch, key, 0) != 0;
     }
 }
 
@@ -298,7 +324,7 @@ static void syncplan(SyncTask *s)
     Slice<i64 *> cand = {};
     for (iz i = 0; i < lib->files.len; i++) {
         LibFile *f = &lib->files[i];
-        if (wanted(s->filter, f) && f->resolved && !s->force && !s->marked[f->game]) {
+        if (wanted(s->filter, f) && f->resolved && !f->nameonly && !s->force && !s->marked[f->game]) {
             i64 *pair = alloc<i64>(s->perm, 2);
             pair[0] = mtime[i];
             pair[1] = i;
@@ -316,19 +342,27 @@ static void syncplan(SyncTask *s)
         // can be cleared
         LibFile *f = &lib->files[i];
         if (!wanted(s->filter, f) && !s->marked[f->game]) {
+            // -f tries a refused one again: it may have been passing
+            if (s->names && !f->resolved && (!f->gone || s->force)) {
+                SyncJob *j = s->jobs + s->njobs++;
+                j->file     = (i32)i;
+                j->nameonly = 1;
+                j->force    = s->force;
+                s->nnames++;
+            }
             continue;
         }
         s->nwanted++;
         b32 force = s->force || s->marked[f->game] || refresh[i];
-        if (f->resolved && !force) {
+        if (f->resolved && !f->nameonly && !force) {
             continue;  // its record stands, as resolve would find
         }
         SyncJob *j = s->jobs + s->njobs++;
         j->file  = (i32)i;
         j->force = force;
-        j->keep  = f->resolved && !s->force;
+        j->keep  = f->resolved && !f->nameonly && !s->force;  // a whole record
     }
-    for (iz n = s->nwanted - s->njobs; n > 0; n--) {
+    for (iz n = s->nwanted - (s->njobs - s->nnames); n > 0; n--) {
         syncprogress(s);
     }
 }
@@ -374,7 +408,13 @@ static void syncclear(SyncTask *s)
         bad[lib->files[s->jobs[k].file].game] |= !s->jobs[k].ok;
     }
     i64 now = os_time(s->app->os);
+    iz  nrefetch = 0, nchecked = 0;
     for (iz i = 0; i < lib->games.len; i++) {
+        Arena t   = *s->perm;
+        b32   ref = upsert(&s->refetch, idkey(&t, lib->games[i].id), 0) != 0;
+        b32   ok  = s->detailnew[i] && !bad[i] && !lib->games[i].nodetails;
+        nrefetch += ref;
+        nchecked += ref && ok;
         if (s->marked[i] && s->detailnew[i] && !bad[i] && !lib->games[i].nodetails) {
             Arena t = *s->perm;
             Mark *k = upsert(&s->marks, idkey(&t, lib->games[i].id), 0);
@@ -384,6 +424,7 @@ static void syncclear(SyncTask *s)
             }
         }
     }
+    s->refetchok = nchecked==nrefetch && nrefetch==s->nrefetch;
 }
 
 static void syncfinish(SyncTask *s, i32 status)
@@ -485,7 +526,15 @@ static void syncadvance(SyncTask *s)
             Library *lib = &s->built->lib;
             for (iz k = 0; k < s->njobs; k++) {
                 SyncJob *j = s->jobs + k;
-                if (j->ok) continue;
+                if (j->ok) {
+                    continue;
+                } else if (j->gone) {
+                    s->ngone++;
+                    continue;  // reported below
+                } else if (j->nameonly) {
+                    s->namefail++;
+                    continue;
+                }
                 Str url = lib->files[j->file].url;
                 print(s->err, "magog: ");
                 print(s->err, url);
@@ -493,6 +542,17 @@ static void syncadvance(SyncTask *s)
                 print(s->err, j->err);
                 print(s->err, j->keep ? Str(" (kept the cached record)\n") : Str("\n"));
                 s->failed += !j->keep;
+            }
+            if (s->namefail) {
+                print(s->err, "magog: ");
+                print(s->err, (i64)s->namefail);
+                print(s->err, s->namefail==1 ? Str(" download could not be named, try: magog sync --names\n")
+                                             : Str(" downloads could not be named, try: magog sync --names\n"));
+            }
+            if (s->ngone) {
+                print(s->err, "magog: GOG has no file for ");
+                print(s->err, (i64)s->ngone);
+                print(s->err, s->ngone==1 ? Str(" download it lists\n") : Str(" downloads it lists\n"));
             }
             syncclear(s);
             syncicons(s);
@@ -565,9 +625,14 @@ static void syncdone(Task *t, JobDone *d)
 
     case JOB_RESOLVE: {
         SyncJob *j = s->jobs + tag;
-        j->ok  = o->ok;
-        j->err = keep(s->perm, o->err);
-        syncprogress(s);
+        j->ok   = o->ok;
+        j->gone = (b32)o->n[0];
+        j->err  = keep(s->perm, o->err);
+        if (j->nameonly) {
+            nameprogress(s);
+        } else {
+            syncprogress(s);
+        }
         syncfeed(s);
     } break;
 
@@ -598,7 +663,9 @@ static void syncdone(Task *t, JobDone *d)
 
 // A sync task, started: run the engine until it finishes, then read its
 // status. perm holds its state.
-static SyncTask *startsync(Engine *e, Arena *perm, Out *err, Filter *filter, b32 force)
+// With names, every file the filter leaves out is resolved to its name
+// alone, completing the name index Old verdicts need.
+static SyncTask *startsync(Engine *e, Arena *perm, Out *err, Filter *filter, b32 force, b32 names)
 {
     SyncTask *s = alloc<SyncTask>(perm);
     s->app    = e->app;
@@ -606,6 +673,7 @@ static SyncTask *startsync(Engine *e, Arena *perm, Out *err, Filter *filter, b32
     s->err    = err;
     s->filter = filter;
     s->force  = force;
+    s->names  = names;
     s->maxage = force ? 0 : (i64)MAXAGE;
     if (!addtask(e, &s->t, syncdone)) {
         s->status   = 1;

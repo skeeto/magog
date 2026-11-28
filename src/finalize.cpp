@@ -53,12 +53,14 @@ enum : i32 {
     OUT_CHECKED,    // check: members marked keep or todo
     OUT_VERIFIED,   // verify: out.data has the file's MD5s
     OUT_RECONCILED, // reconcile: out.data has the item as found
+    OUT_ADOPTED,    // adopt: out.data has the item, Galaxy's files taken
 };
 
 struct Member {
     Rec  rec;
     i32  state;
     b32  check;     // present in the folder: check it before fetching
+    b32  adopt;     // Galaxy's partial: take it over before fetching
     b32  changed;   // finalize's recheck found GOG changed it
     u64  job;       // the one job it has queued or running, or 0
     i32  jobkind;
@@ -92,6 +94,7 @@ struct Item {
     b32            reconcile; // to reconcile before anything else
     b32            removing;  // to discard, then drop
     b32            gone;      // removed: dropped at the next pump
+    i32            unheld;    // its state before a Galaxy hold
 };
 
 static Str renderitem(Arena *a, Item *it, b32 withrecs)
@@ -129,6 +132,10 @@ static Str renderitem(Arena *a, Item *it, b32 withrecs)
         if (m->rec.md5.len) putstrkey(&w, "md5", m->rec.md5);
         if (m->check) {
             putkey(&w, "check");
+            putbool(&w, 1);
+        }
+        if (m->adopt) {
+            putkey(&w, "adopt");
             putbool(&w, 1);
         }
         if (m->changed) {
@@ -194,6 +201,7 @@ static Item readitem(Arena *perm, Json *j, b32 *ok)
         Str md5     = jsonstr(jsonget(mj, "md5"));
         m.rec.md5   = md5.len ? md5 : m.rec.md5;
         m.check     = jsonbool(jsonget(mj, "check"), 0);
+        m.adopt     = jsonbool(jsonget(mj, "adopt"), 0);
         m.changed   = jsonbool(jsonget(mj, "changed"), 0);
         m.discard   = jsonbool(jsonget(mj, "discard"), 0);
         m.note      = jsonstr(jsonget(mj, "note"));
@@ -203,6 +211,15 @@ static Item readitem(Arena *perm, Json *j, b32 *ok)
     }
     *ok &= it.members.len > 0;
     return it;
+}
+
+// Whether Galaxy began any of an item's partials.
+static b32 itemadopted(Item *it)
+{
+    for (iz k = 0; k < it->members.len; k++) {
+        if (it->members[k].rec.adopted || it->members[k].adopt) return 1;
+    }
+    return 0;
 }
 
 static Item parseitem(Arena *perm, Str src, b32 *ok)
@@ -359,6 +376,205 @@ static void jobcheck(Worker *w, Arena *a, JobSpec *j, JobOut *o)
         }
     }
     o->status = OUT_CHECKED;
+    o->ok     = 1;
+    o->data   = renderitem(a, &it, 1);
+}
+
+
+// JOB_ADOPT: fs, ref an item, n[0] set to look only. Each member with
+// adopt set takes over what Galaxy left for it in !Temp/<slug>:
+//   - a finished file is hashed whole, and staged if it matches GOG's
+//   - a .download, with its .state if any (of a shape magog knows), is
+//     recorded, and the chunks Galaxy marked done or in progress are
+//     checked by MD5 to tell what will be kept
+// Nothing in the folder is written: the first fetch rewrites the .state
+// from the chunks it checks itself. A member with nothing of Galaxy's
+// is fetched as magog's own. Each member's note says what was found.
+// Refused (OUT_BLOCKED) if anything is of a shape magog doesn't know,
+// and OUT_GALAXY while Galaxy runs, before and after looking.
+
+// What adopting found for one member: n chunks, of which Galaxy marked
+// done and started, and of those, matched their MD5s.
+static Str adoptnote(Arena *a, i32 n, i32 done, i32 started, i32 matched, b32 hasxml)
+{
+    Buf b(a);
+    print(&b, "Galaxy's partial: ");
+    print(&b, (i64)done);
+    print(&b, " of ");
+    print(&b, (i64)n);
+    print(&b, " chunks done");
+    if (started) {
+        print(&b, ", ");
+        print(&b, (i64)started);
+        print(&b, " in progress");
+    }
+    if (!hasxml) {
+        print(&b, "; no checksums to check them by, so all are fetched");
+    } else if (done + started) {
+        print(&b, "; ");
+        print(&b, (i64)matched);
+        print(&b, " of ");
+        print(&b, (i64)(done + started));
+        print(&b, " match GOG's checksums");
+    }
+    print(&b, "; ");
+    print(&b, (i64)(n - matched));
+    print(&b, n-matched==1 ? Str{" chunk to fetch"} : Str{" chunks to fetch"});
+    return finish(&b);
+}
+
+static void jobadopt(Worker *w, Arena *a, JobSpec *j, JobOut *o)
+{
+    b32  ok = 0;
+    Item it = j->ref ? parseitem(a, j->ref->blob, &ok) : Item{};
+    if (!ok || !j->fs) {
+        o->status = OUT_FAILED;
+        o->err    = "an adoption without its item";
+        return;
+    }
+    App *app  = w->e->app;
+    Os  *os   = app->os;
+    b32  look = j->n[0] != 0;
+    Str  exe  = galaxyrunning(os, *a);
+    if (exe.data) {
+        o->status = OUT_GALAXY;
+        o->err    = concat(a, concat(a, "Galaxy is running (", exe), "): close it first");
+        return;
+    }
+    u8   *buf  = alloc<u8>(a, CHUNK_SIZE);
+    Arena work = carve(a, (iz)20<<20);  // reset per member, nothing kept
+    Str   why  = {};
+
+    for (iz i = 0; i < it.members.len; i++) {
+        Member *m = it.members.data + i;
+        Rec    *r = &m->rec;
+        if (!m->adopt) {
+            continue;
+        }
+        m->adopt   = 0;
+        r->adopted = 0;
+        Arena  t   = work;
+        Str    dir = concat(&t, tempfolder(&t, it.folder, it.slug), "/");
+        Str    fin = concat(&t, dir, r->file);
+        Str    dl  = concat(&t, fin, ".download");
+        Str    st  = concat(&t, fin, ".state");
+        FileId atfin = os_fileid(os, t, rootpath(&t, j->fs, fin));
+        FileId atdl  = os_fileid(os, t, rootpath(&t, j->fs, dl));
+        FileId atst  = os_fileid(os, t, rootpath(&t, j->fs, st));
+        if (!atdl.ok && !atfin.ok) {
+            m->note = "nothing of Galaxy's: fetched by magog";
+            continue;
+        }
+        Checksum xml    = memberxml(w, &t, r);
+        b32      hasxml = xml.valid && xml.size==r->bytes;
+        if (jobstopped(w)) {
+            o->err = "stopped";
+            return;
+        }
+
+        if (!atdl.ok) {
+            // Galaxy finished it, in !Temp
+            Hashed h = hashfile(w, &t, rootpath(&t, j->fs, fin), hasxml ? &xml : 0, 0);
+            Str    want = hasxml ? xml.md5 : r->md5;
+            if (!h.ok) {
+                why = concat(a, "could not read Galaxy's finished ", r->file);
+                break;
+            } else if (h.nbad || !want.len || !equalfold(h.md5, want) || h.id.size!=r->bytes) {
+                why = concat(a, r->file, ", finished by Galaxy, doesn't match GOG's checksum");
+                break;
+            }
+            r->staged  = h.id;
+            r->part    = {};
+            r->gotmd5  = clone(a, h.md5);
+            r->adopted = 1;
+            m->state   = M_STAGED;
+            m->note    = "finished by Galaxy: matches GOG's checksum";
+
+        } else {
+            if (atdl.isdir || atdl.reparse || atst.isdir || atst.reparse) {
+                why = concat(a, r->file, ": Galaxy's partial is not a plain file");
+                break;
+            } else if (atdl.size != r->bytes) {
+                why = concat(a, r->file, ".download, Galaxy's partial, is not this file's size");
+                break;
+            }
+            i32 n     = (i32)chunkcount(r->bytes);
+            u8 *state = alloc<u8>(&t, n);
+            if (!atst.ok) {
+                // Galaxy writes one at once: it may be making it now
+                why = concat(a, r->file, ".download, Galaxy's partial, has no .state: left to Galaxy");
+                break;
+            } else {
+                iz  max  = 5 + 6*(iz)n + 1;
+                Str text = os_read(os, &t, rootpath(&t, j->fs, st), max);
+                ChunkStates c = statedecode(&t, text);
+                if (!c.ok || !c.plain || c.n!=n) {
+                    why = concat(a, r->file, ".state, Galaxy's, has a shape magog doesn't know");
+                    break;
+                }
+                for (i32 k = 0; k < n; k++) state[k] = c.state[k];
+            }
+
+            i32 done = 0, started = 0, matched = 0;
+            i64 kept = 0;
+            iz  fd   = hasxml ? os_fopen(os, t, rootpath(&t, j->fs, dl), FOPEN_HOLD) : -1;
+            if (hasxml && (fd==-1 || !sameid(os_ffileid(os, fd), atdl))) {
+                os_fclose(os, fd);
+                why = concat(a, "could not read ", concat(a, r->file, ".download, Galaxy's partial"));
+                break;
+            }
+            for (i32 k = 0; k < n; k++) {
+                done    += state[k] == CHUNK_DONE;
+                started += state[k] == CHUNK_STARTED;
+                if (fd==-1 || state[k]==CHUNK_TODO) {
+                    continue;
+                } else if (jobstopped(w)) {
+                    os_fclose(os, fd);
+                    o->err = "stopped";
+                    return;
+                }
+                i64 len = chunklen(r->bytes, k);
+                iz  got = os_fread(os, fd, buf, (iz)len, k*CHUNK_SIZE);
+                Arena h  = t;
+                b32   eq = got==len &&
+                           equalfold(md5hex(&h, md5(Str{buf, (iz)len})), xml.chunks[k].md5);
+                matched += eq;
+                kept    += eq ? len : 0;
+                __atomic_store_n(&w->slot.done, (k+1)*CHUNK_SIZE, __ATOMIC_RELAXED);
+            }
+            os_fclose(os, fd);
+            r->part      = atdl;
+            r->statefile = atst.ok ? atst : FileId{};
+            r->staged    = {};
+            r->adopted   = 1;
+            m->state     = M_TODO;
+            m->kept      = kept;
+            m->note = adoptnote(a, n, done, started, matched, hasxml);
+        }
+    }
+    if (why.data) {
+        o->status = OUT_BLOCKED;
+        o->err    = why;
+        o->data   = renderitem(a, &it, 1);
+        return;
+    }
+
+    // Galaxy started meanwhile: nothing is taken, not even records
+    exe = galaxyrunning(os, *a);
+    if (exe.data) {
+        o->status = OUT_GALAXY;
+        o->err    = concat(a, concat(a, "Galaxy is running (", exe), "): close it first");
+        return;
+    }
+    for (iz i = 0; !look && i < it.members.len; i++) {
+        Rec *r = &it.members[i].rec;
+        if (r->adopted && !saverec(app, work, r)) {
+            o->status = OUT_FAILED;
+            o->err    = "could not record Galaxy's partial";
+            return;
+        }
+    }
+    o->status = OUT_ADOPTED;
     o->ok     = 1;
     o->data   = renderitem(a, &it, 1);
 }
@@ -574,7 +790,9 @@ static Plan fzplan(Finalizer *f, b32 rmdirs, Str *err)
             return {};
         }
         if (sameid(h.id, at) && equalfold(h.md5, m->rec.gotmd5) && h.id.size==m->rec.bytes) {
-            fzstep(&p, a, STEP_DROP, from, {}, m->rec.staged, (i32)i);
+            if (!m->rec.adopted) {  // Galaxy's is left where it is
+                fzstep(&p, a, STEP_DROP, from, {}, m->rec.staged, (i32)i);
+            }
             Step s = {};
             s.op = STEP_LINK; s.from = to; s.id = at; s.member = (i32)i;
             same = push(a, same, s);
@@ -795,6 +1013,11 @@ static void jobfinalize(Worker *w, Arena *a, JobSpec *j, JobOut *o)
     App *app  = f->app;
     Str  path = planpath(app, a, f->it.id);
     Str  err  = {};
+    b32  adopted = itemadopted(&f->it);
+    Str  why  = galaxygate(app->os, a, f->fs.root, f->it.folder, j->s[2], adopted);
+    if (why.data) {
+        return fzend(f, o, OUT_GALAXY, why, {});
+    }
 
     // The saved plan, if any, is the commit point
     Plan p    = {};
@@ -829,6 +1052,11 @@ static void jobfinalize(Worker *w, Arena *a, JobSpec *j, JobOut *o)
         if (faultat(f->fs.faults, "step") == "exit") {
             os_exit(app->os, 3);
         }
+        Arena t = f->tmp;
+        why = galaxygate(app->os, &t, f->fs.root, f->it.folder, j->s[2], adopted);
+        if (why.data) {
+            return fzend(f, o, OUT_GALAXY, clone(a, why), {});
+        }
         i32 r = fzrun(f, s, &err);
         if (r == RUN_BLOCKED) {
             return fzend(f, o, OUT_BLOCKED, clone(a, err), {});
@@ -837,8 +1065,8 @@ static void jobfinalize(Worker *w, Arena *a, JobSpec *j, JobOut *o)
             return fzend(f, o, OUT_FAILED, concat(a, concat(a, stepnames[s->op], ": "), why), {});
         }
         s->done = 1;
-        Arena t    = f->tmp;
-        Str   text = plantext(&t, f->it.id, &p);
+        t = f->tmp;
+        Str text = plantext(&t, f->it.id, &p);
         savefile(app, t, path, text);
     }
 
@@ -882,6 +1110,12 @@ static void jobreconcile(Worker *w, Arena *a, JobSpec *j, JobOut *o)
     Os  *os  = app->os;
     Fs   fs  = *j->fs;
     fs.err   = 0;
+    Str  why = galaxygate(os, a, fs.root, it.folder, j->s[2], itemadopted(&it));
+    if (why.data) {
+        o->status = OUT_GALAXY;
+        o->err    = why;
+        return;
+    }
     Arena mem = carve(a, (iz)8<<20);  // reading a file takes 4 MiB
 
     // A plan saved before the exit is the commit point, even if the
@@ -927,7 +1161,7 @@ static void jobreconcile(Worker *w, Arena *a, JobSpec *j, JobOut *o)
                 r->staged = r->part;
                 r->gotmd5 = clone(a, h.md5);
                 hasstaged = 1;
-            } else if (h.ok) {
+            } else if (h.ok && !r->adopted) {
                 fsdrop(&fs, t, staged, r->part);
             }
         }

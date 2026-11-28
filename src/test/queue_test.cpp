@@ -141,6 +141,20 @@ static i32 qrun(QWorld *w, i32 steps)
     return i;
 }
 
+// Pump until nothing runs, leaving the fake clock alone, so held
+// items stay held.
+static void qsettle(QWorld *w)
+{
+    for (i32 i = 0; i < 1000; i++) {
+        queuefeed(w->q);
+        if (!w->q->t.pending) {
+            break;
+        }
+        enginepump(w->e, 0);
+    }
+    queuefeed(w->q);
+}
+
 static Slice<i32> qsets(QWorld *w, Str url)
 {
     Slice<i32> r = {};
@@ -192,6 +206,200 @@ static Str qsame(Os *os, Arena *a, Str path, Str want)
     Str got = os_read(os, a, path, (iz)64<<20);
     if (!got.data) return "missing";
     return got==want ? Str{"same"} : Str{"differs"};
+}
+
+// The MD5 of a file, or "missing".
+static Str qmd5(QWorld *w, Arena *a, Str path)
+{
+    Arena t = *a;
+    Str   d = os_read(w->os, &t, path, (iz)64<<20);
+    return d.data ? clone(a, md5hex(&t, md5(d))) : Str{"missing"};
+}
+
+// Galaxy's partial of Beta, as Galaxy leaves one: allocated at full
+// size, chunk 0 done, chunk 1 written but only marked in progress, chunk
+// 2 not started (zeros). Returns the .download's MD5.
+static Str qgalaxy(QWorld *w, Arena *a, Str body)
+{
+    Arena t   = *a;
+    i64   c2  = 2 * CHUNK_SIZE;
+    u8   *dl  = alloc<u8>(&t, body.len);  // zero past chunk 1
+    copybytes(dl, body.data, (iz)c2);
+    Str download = {dl, body.len};
+    static u8 const st[] = {
+        2, 3, 0, 0, 0,
+        2, 1, 0, 0, 0, 1,
+        1, 1, 0, 0, 0, 1,
+        0, 1, 0, 0, 0, 0,
+    };
+    vput(w->os, "/lib/beta/!Temp/beta/setup_beta.exe.download", download);
+    vput(w->os, "/lib/beta/!Temp/beta/setup_beta.exe.state", Str{(u8 *)st, countof(st)});
+    return clone(a, md5hex(&t, md5(download)));
+}
+
+static Str qlooks(QWorld *w)
+{
+    Buf b(w->a);
+    for (iz i = 0; i < w->q->looks.len; i++) {
+        AdoptLook *l = w->q->looks.data + i;
+        print(&b, l->status==OUT_ADOPTED ? Str{"adopted"} :
+                  l->status==OUT_GALAXY  ? Str{"galaxy"}  :
+                  l->status==OUT_BLOCKED ? Str{"blocked"} : Str{"other"});
+        for (iz k = 0; k < l->it.members.len; k++) {
+            if (l->it.members[k].note.len) {
+                print(&b, ": ");
+                print(&b, l->it.members[k].note);
+            }
+        }
+        if (l->err.len) {
+            print(&b, " err=");
+            print(&b, l->err);
+        }
+    }
+    return finish(&b);
+}
+
+static void test_adopt(Test *t)
+{
+    Str const DL = "/lib/beta/!Temp/beta/setup_beta.exe.download";
+    Str const ST = "/lib/beta/!Temp/beta/setup_beta.exe.state";
+
+    // A look changes nothing; adopting fetches only what Galaxy lacks
+    {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        Str body  = xbytes(&a, 21<<20, 6);
+        qfile(w, Q_BETA, "1", "beta", "setup_beta.exe", body);
+        Str dl = qgalaxy(w, &a, body);
+        qrestart(w, {});
+        qview(w);
+        expect(t, "adopt galaxy cat", catcodes(&a, &w->view, 1), "In Galaxy");
+        AddSum s = queueadd(w->q, &w->view, qsets(w, Q_BETA), 0);
+        expect(t, "adopt skipped", istr(&a, s.galaxy), "1");
+
+        i32 before = w->os->mutations;
+        expect(t, "adopt look starts", istr(&a, queueadoptlook(w->q, &w->view, qsets(w, Q_BETA))), "1");
+        qrun(w, 50);
+        expect(t, "adopt look", qlooks(w),
+               "adopted: Galaxy's partial: 1 of 3 chunks done, 1 in progress; "
+               "2 of 2 match GOG's checksums; 1 chunk to fetch");
+        expect(t, "adopt look changes nothing", istr(&a, w->os->mutations - before), "0");
+        expect(t, "adopt look download", qmd5(w, &a, DL), dl);
+        expect(t, "adopt look queue", qstates(w), "");
+
+        s = queueadopt(w->q, &w->view, qsets(w, Q_BETA));
+        expect(t, "adopt add", istr(&a, s.adopted), "1");
+        expect(t, "adopt saved", find(os_read(w->os, &a, queuepath(w->app, &a), 1<<20), "\"adopt\":true")>=0 ? Str("adopt") : Str("not"), "adopt");
+        vreqs(w->os);
+        qrun(w, 300);
+        expect(t, "adopt done", qstates(w), "1:done(placed)");
+        expect(t, "adopt file", qsame(w->os, &a, "/lib/beta/setup_beta.exe", body), "same");
+        Rec r = w->q->items[0].members[0].rec;
+        expect(t, "adopt fetched", istr(&a, r.fetched), "1");
+        expect(t, "adopt adopted", istr(&a, r.adopted), "1");
+        expect(t, "adopt state gone", os_fileid(w->os, a, ST).ok ? Str("left") : Str("gone"), "gone");
+        qstop(w);
+    }
+
+    // Galaxy running: the look and the adoption wait, changing nothing
+    {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        Str body  = xbytes(&a, 21<<20, 6);
+        qfile(w, Q_BETA, "1", "beta", "setup_beta.exe", body);
+        Str dl = qgalaxy(w, &a, body);
+        qrestart(w, {});
+        qview(w);
+        w->os->running = "GalaxyClient.exe";
+        queueadoptlook(w->q, &w->view, qsets(w, Q_BETA));
+        qsettle(w);
+        expect(t, "adopt look galaxy", qlooks(w), "galaxy err=Galaxy is running (GalaxyClient.exe): close it first");
+        i32 before = w->os->mutations;
+        queueadopt(w->q, &w->view, qsets(w, Q_BETA));
+        before = w->os->mutations;  // queue.json and nothing else
+        qsettle(w);
+        expect(t, "adopt held", qstates(w), "1:held(todo) why=Galaxy is running (GalaxyClient.exe): close it first");
+        expect(t, "adopt held changes nothing", istr(&a, w->os->mutations - before), "0");
+        expect(t, "adopt held download", qmd5(w, &a, DL), dl);
+        w->os->running = {};
+        qrun(w, 300);
+        expect(t, "adopt after galaxy", qstates(w), "1:done(placed)");
+        expect(t, "adopt after galaxy file", qsame(w->os, &a, "/lib/beta/setup_beta.exe", body), "same");
+        qstop(w);
+    }
+
+    // Removing an adopted item leaves Galaxy's files where they are
+    {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        Str body  = xbytes(&a, 21<<20, 6);
+        qfile(w, Q_BETA, "1", "beta", "setup_beta.exe", body);
+        Str dl = qgalaxy(w, &a, body);
+        Str st = qmd5(w, &a, ST);
+        qrestart(w, {});
+        qview(w);
+        queueadopt(w->q, &w->view, qsets(w, Q_BETA));
+        for (i32 i = 0; i < 40 && w->q->items[0].members[0].adopt; i++) {
+            queuefeed(w->q);
+            enginepump(w->e, 0);
+        }
+        expect(t, "adopt remove taken", istr(&a, w->q->items[0].members[0].rec.adopted), "1");
+        expect(t, "adopt remove", queueremove(w->q, w->q->items[0].id), Str{});
+        qrun(w, 50);
+        expect(t, "adopt removed", qstates(w), "");
+        expect(t, "adopt removed download", qmd5(w, &a, DL), dl);
+        expect(t, "adopt removed state", qmd5(w, &a, ST), st);
+        qstop(w);
+    }
+
+    // GOG changed the file since Galaxy began it: blocked, partial kept
+    {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        Str body  = xbytes(&a, 21<<20, 6);
+        qfile(w, Q_BETA, "1", "beta", "setup_beta.exe", body);
+        Str dl = qgalaxy(w, &a, body);
+        qrestart(w, {});
+        qview(w);
+        queueadopt(w->q, &w->view, qsets(w, Q_BETA));
+        for (i32 i = 0; i < 40 && w->q->items[0].members[0].adopt; i++) {
+            queuefeed(w->q);
+            enginepump(w->e, 0);
+        }
+        Str rebuilt = xbytes(&a, 3<<20, 7);
+        qfile(w, Q_BETA, "1", "beta", "setup_beta.exe", rebuilt);  // newest routes win
+        qrun(w, 100);
+        expect(t, "adopt reissue", qstates(w), concat(&a, "1:blocked(todo) why=", ADOPTED_CHANGED));
+        expect(t, "adopt reissue kept", qmd5(w, &a, DL), dl);
+        qstop(w);
+    }
+
+    // Galaxy running, and its file in Beta's !Temp: Beta waits, Alpha not
+    {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        Str body  = xbytes(&a, 3<<20, 8);
+        qfile(w, Q_BETA, "1", "beta", "setup_beta.exe", body);
+        Str exe   = xbytes(&a, 3<<20, 9);
+        qfile(w, Q_ALPHA, "2", "alpha", "setup_alpha.exe", exe);
+        Str bin   = xbytes(&a, 2<<20, 10);
+        qfile(w, Q_ALPHA1, "2", "alpha", "setup_alpha-1.bin", bin);
+        vput(w->os, "/lib/beta/!Temp/beta/other.bin.download", "x");
+        qrestart(w, {});
+        qview(w);
+        w->os->running = "GalaxyCommunication.exe";
+        queueadd(w->q, &w->view, qsets(w, Q_BETA), 0);
+        queueadd(w->q, &w->view, qsets(w, Q_ALPHA), 0);
+        qsettle(w);
+        expect(t, "gate held", qstates(w),
+               "1:held(todo) why=waiting for Galaxy to close (GalaxyCommunication.exe is running) "
+               "2:done(placed,placed)");
+        expect(t, "gate nothing made", os_fileid(w->os, a, "/lib/beta/setup_beta.exe").ok ? Str("made") : Str("none"), "none");
+        w->os->running = {};
+        qrun(w, 300);
+        expect(t, "gate released", qstates(w), "1:done(placed) 2:done(placed,placed)");
+        qstop(w);
+    }
 }
 
 static void test_queue(Test *t)
@@ -641,7 +849,7 @@ static void test_queue(Test *t)
         qrun(w, 50);
         qview(w);
         mk = {};
-        mk.queued = queuemarks(w->q, &a);
+        mk.owned = queuemarks(w->q, &a);
         v = computeview(&a, &w->lib, &w->scan, &flt, &mk);
         expect(t, "marks partial", catcodes(&a, &v, 1), "Partial");
         expect(t, "marks partial updates", istr(&a, (v.games[1].views >> VIEW_UPDATES) & 1), "1");
@@ -651,4 +859,5 @@ static void test_queue(Test *t)
         expect(t, "marks partial resumes", addstr(&a, again), "0 items 0 files 0 bytes 0 checks 1 queued 0 resumed");
         qstop(w);
     }
+    test_adopt(t);
 }

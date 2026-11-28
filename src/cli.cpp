@@ -20,21 +20,33 @@ static void usage(Out *o)
         "  fetch SEL...      queue and download: updates, missing, a game's\n"
         "                    slug, a file name, or a manualUrl\n"
         "  queue [CMD]       list, resume, pause, remove ID, retry ID, clear-done\n"
+        "  adopt SEL...      check Galaxy's partials of SEL against GOG's\n"
+        "                    checksums; --yes continues them in magog\n"
         "  verify SEL...     check files against GOG's checksums (all: every one)\n"
+        "  recycle PATH...   move old installers (as scan lists them) to the\n"
+        "                    Recycle Bin, after checking with GOG; --yes does it\n"
+        "  delete PATH...    delete old installers for good; --yes does it\n"
         "  ignore KEY        leave a game or file out of updates (--undo)\n"
+        "  alias [FOLDER GAME]  list folders matching no game, or confirm\n"
+        "                    FOLDER as GAME's (slug or id); --undo forgets it\n"
         #if MAGOG_DEBUG
         "  fixture DIR       a test library and data folder in DIR, a new\n"
         "                    folder in the temporary folder (Debug builds)\n"
         #endif
         "options:\n"
         "  -f                ignore the cache (sync)\n"
+        "  --names           also name every file the filter leaves out,\n"
+        "                    which Old verdicts need (sync)\n"
         "  -o OS,...         only windows, mac, linux (default: all)\n"
         "  -l LANG,...       only these languages (default: English)\n"
         "  -x                skip extras\n"
         "  -j N              parallel requests (default: 8)\n"
         "  -v                list every file, not only differences (scan)\n"
         "  --root DIR        the library folder (default: the first allowed)\n"
-        "  --yes, --force    confirm allow; allow a doubtful folder\n"
+        "  --yes, --force    confirm allow, adopt, recycle or delete; allow a\n"
+        "                    doubtful folder\n"
+        "  --only-copy       recycle or delete an old installer that is the only\n"
+        "                    one present for its OS and language\n"
         "  --datadir DIR     keep data in DIR, not in LOCALAPPDATA/magog\n"
         "  --tokendir DIR    keep the sign-in in DIR, not in the data folder\n"
     );
@@ -52,6 +64,8 @@ struct Opts {
     b32        off;
     b32        undo;
     b32        verbose;
+    b32        names;  // --names
+    b32        onlycopy; // --only-copy
     b32        ok;
 };
 
@@ -69,6 +83,10 @@ static Opts parseopts(Arena *a, Out *err, Slice<Str> args)
             o.root = args[++i];
         } else if (arg == "--yes") {
             o.yes = 1;
+        } else if (arg == "--names") {
+            o.names = 1;
+        } else if (arg == "--only-copy") {
+            o.onlycopy = 1;
         } else if (arg == "--force") {
             o.sure = 1;
         } else if (arg == "--off") {
@@ -223,7 +241,9 @@ static i32 cmdsync(App *app, Arena scratch, Opts *o)
         os_fclose(app->os, lock);
         return 1;
     }
-    SyncTask *s = startsync(e, &scratch, app->err, &o->filter, o->force);
+    Config    cfg   = loadconfig(app, &scratch);
+    b32       names = o->names || cfg.names;
+    SyncTask *s     = startsync(e, &scratch, app->err, &o->filter, o->force, names);
     runtask(e, &s->t);
     enginequit(e, scratch);
     os_fclose(app->os, lock);
@@ -231,6 +251,25 @@ static i32 cmdsync(App *app, Arena scratch, Opts *o)
 }
 
 // Print what a scan found, as every version of magog has.
+// The window's filter from the options: windows and English unless
+// they say otherwise, or every OS with alloses.
+static ViewFilter clifilter(Arena *a, Opts *o, b32 alloses)
+{
+    ViewFilter flt = defaultfilter(a);
+    if (o->filter.oses.len || alloses) {
+        for (i32 k = 0; k <= OS_OTHER; k++) flt.os[k] = alloses && !o->filter.oses.len;
+        for (iz i = 0; i < o->filter.oses.len; i++) {
+            Str n = o->filter.oses[i];
+            flt.os[OS_WINDOWS] |= n == "windows";
+            flt.os[OS_MAC]     |= n == "mac";
+            flt.os[OS_LINUX]   |= n == "linux";
+        }
+    }
+    flt.langs  = o->filter.langs;
+    flt.extras = !o->filter.noextras;
+    return flt;
+}
+
 static i32 scanreport(App *app, Arena scratch, Opts *o, Library *lib, Scan *s)
 {
     Str   dir = s->root;
@@ -249,6 +288,23 @@ static i32 scanreport(App *app, Arena scratch, Opts *o, Library *lib, Scan *s)
     i64 oldbytes  = 0;
     iz  nofolder  = 0;
     iz  current   = 0;
+
+    // Old verdicts are the view's: by game, each old file's row
+    ViewFilter flt  = clifilter(&scratch, o, 1);
+    View       v    = computeview(&scratch, lib, s, &flt);
+    OldRow   **olds = alloc<OldRow *>(&scratch, lib->games.len);
+    for (iz gi = 0; gi < lib->games.len; gi++) {
+        olds[gi] = alloc<OldRow>(&scratch, s->games[gi].old.len);
+        for (iz k = 0; k < s->games[gi].old.len; k++) {
+            olds[gi][k].kind = OLD_MAYBE;
+        }
+    }
+    for (iz i = 0; i < v.old.len; i++) {
+        if (v.old[i].kind != OLD_ARCHIVED) {
+            olds[v.old[i].game][v.old[i].index] = v.old[i];
+        }
+    }
+
     for (iz gi = 0; gi < lib->games.len; gi++) {
         Game     *g  = &lib->games[gi];
         GameScan *gs = s->games + gi;
@@ -281,10 +337,17 @@ static i32 scanreport(App *app, Arena scratch, Opts *o, Library *lib, Scan *s)
                     putbyte(&nb, '/');
                     print(&nb, (i64)fs->partial.chunks);
                     print(&nb, " chunks done");
+                    if (fs->partial.started) {
+                        print(&nb, ", ");
+                        print(&nb, (i64)fs->partial.started);
+                        print(&nb, " in progress");
+                    }
                 }
                 note = finish(&nb);
             } else if (status == FILE_PARTIAL) {
                 note = "finished in !Temp, not moved";
+            } else if (fs->elsewhere) {
+                note = concat(&t, "in ", fs->dir);
             }
 
             static Str marks[] = {"ok     ", "missing", "size   ", "partial", "unknown"};
@@ -307,14 +370,29 @@ static i32 scanreport(App *app, Arena scratch, Opts *o, Library *lib, Scan *s)
             putbyte(&report, '\n');
         }
 
-        // Unnamed downloads (never synced, as with other languages) might
-        // be one of these files, so then they're only probably old
+        // Until every download has a name, one might be any of these
+        // files, so then they're only probably old
         for (iz k = 0; k < gs->old.len; k++) {
+            static Str words[] = {"    superseded ", "    only copy  ", "    old?       "};
+            OldRow *r = &olds[gi][k];
             nold++;
             oldbytes += gs->old[k].size;
-            print(&report, gs->allnamed ? Str("    old      ") : Str("    old?     "));
+            print(&report, words[r->kind]);
+            if (gs->old[k].dir.len) {
+                print(&report, gs->old[k].dir);
+                putbyte(&report, '/');
+            }
             print(&report, gs->old[k].name);
-            putbyte(&report, '\n');
+            print(&report, r->suspect ? Str("  (sparse: suspect)\n") : Str("\n"));
+        }
+        for (iz k = 0; k < gs->archived.len; k++) {
+            nold++;
+            oldbytes += gs->archived[k].size;
+            print(&report, "    archived   ");
+            print(&report, gs->archived[k].sub);
+            putbyte(&report, '/');
+            print(&report, gs->archived[k].name);
+            print(&report, gs->archived[k].sparse ? Str("  (sparse: suspect)\n") : Str("\n"));
         }
 
         for (iz k = 0; k < gs->elsewhere.len; k++) {
@@ -332,6 +410,14 @@ static i32 scanreport(App *app, Arena scratch, Opts *o, Library *lib, Scan *s)
             print(app->out, g->title);
             print(app->out, "  (");
             print(app->out, g->slug);
+            if (gs->aliased) {
+                print(app->out, ", in ");
+                print(app->out, gs->dirname);
+            }
+            for (iz k = 0; k < gs->others.len; k++) {
+                print(app->out, k ? Str(", ") : Str(", also "));
+                print(app->out, gs->others[k]);
+            }
             print(app->out, gs->folder ? Str(")\n") : Str(", no folder)\n"));
             print(app->out, finish(&report));
         }
@@ -373,11 +459,26 @@ static i32 scanreport(App *app, Arena scratch, Opts *o, Library *lib, Scan *s)
         print(app->out, (i64)nlisted);
         print(app->out, " installer files listed by other games\n");
     }
-    if (lib->unnamed) {
+    if (!lib->named) {
         // An unnamed file of another game might be any local file, so
         // no verdict of "old" is final until every file has a name
-        print(app->out, (i64)lib->unnamed);
-        print(app->out, " files in the library have no name yet, so \"old\" is provisional\n");
+        print(app->out, "\"old?\" until every download has a name: ");
+        if (lib->unnamed) {
+            print(app->out, (i64)lib->unnamed);
+            print(app->out, lib->unnamed==1 ? Str(" file") : Str(" files"));
+        }
+        if (lib->missing) {
+            print(app->out, lib->unnamed ? Str(" and ") : Str(""));
+            print(app->out, (i64)lib->missing);
+            print(app->out, lib->missing==1 ? Str(" game's details") : Str(" games' details"));
+        }
+        print(app->out, lib->unnamed||lib->missing ? Str(" missing (magog sync --names)\n")
+                                                   : Str(" the listing is incomplete (magog sync)\n"));
+    }
+    if (lib->gone) {
+        print(app->out, "GOG has no file for ");
+        print(app->out, (i64)lib->gone);
+        print(app->out, lib->gone==1 ? Str(" download it lists\n") : Str(" downloads it lists\n"));
     }
     return 0;
 }
@@ -386,20 +487,8 @@ static i32 scanreport(App *app, Arena scratch, Opts *o, Library *lib, Scan *s)
 // for "magog status": filters from the options, else the window's.
 static i32 statusreport(App *app, Arena scratch, Opts *o, Library *lib, Scan *s)
 {
-    ViewFilter flt = defaultfilter(&scratch);
-    if (o->filter.oses.len) {
-        for (i32 k = 0; k <= OS_OTHER; k++) flt.os[k] = 0;
-        for (iz i = 0; i < o->filter.oses.len; i++) {
-            Str n = o->filter.oses[i];
-            flt.os[OS_WINDOWS] |= n == "windows";
-            flt.os[OS_MAC]     |= n == "mac";
-            flt.os[OS_LINUX]   |= n == "linux";
-        }
-    }
-    flt.langs  = o->filter.langs;
-    flt.extras = !o->filter.noextras;
-
-    View v = computeview(&scratch, lib, s, &flt);
+    ViewFilter flt = clifilter(&scratch, o, 0);
+    View       v   = computeview(&scratch, lib, s, &flt);
     for (i32 i = 0; i < VIEW_COUNT; i++) {
         print(app->out, viewkeys[i]);
         putbyte(app->out, ' ');
@@ -484,6 +573,14 @@ static i32 cmdscan(App *app, Arena scratch, Opts *o, b32 status)
     sc.s[1] = status ? Str{} : joinlist(&scratch, o->filter.oses);
     sc.s[2] = status ? Str{} : joinlist(&scratch, o->filter.langs);
     sc.n[0] = status ? 0 : o->filter.noextras;
+    Config cfg = loadconfig(app, &scratch);
+    sc.s[3] = rootaliases(&scratch, &cfg, dir);
+    if (sc.s[0].len+sc.s[1].len+sc.s[2].len+sc.s[3].len > JOB_BYTES) {
+        print(app->err, "magog: the folder's path, aliases and filter are too long\n");
+        release(lo.snap);
+        enginequit(e, scratch);
+        return 1;
+    }
     JobOut so = runone(e, &scratch, POOL_DISK, sc);
     i32    r  = 1;
     if (so.snap) {
@@ -740,6 +837,14 @@ static i32 app_main(Os *os, Arena a, Slice<Str> args)
         r = cmdqueue(&app, a, &o);
     } else if (cmd == "verify") {
         r = cmdverify(&app, a, &o);
+    } else if (cmd == "adopt") {
+        r = cmdadopt(&app, a, &o);
+    } else if (cmd == "recycle") {
+        r = cmdtrash(&app, a, &o, 0);
+    } else if (cmd == "delete") {
+        r = cmdtrash(&app, a, &o, 1);
+    } else if (cmd == "alias") {
+        r = cmdalias(&app, a, &o);
     } else if (cmd == "ignore") {
         r = cmdignore(&app, a, &o);
     #if MAGOG_DEBUG

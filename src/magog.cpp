@@ -5,7 +5,7 @@
 // file includes the modules in dependency order.
 //   $ cmake -B build && cmake --build build
 //   $ c++ -std=c++20 -nostartfiles -o magog.exe src/main_win32.cpp
-//         -lwinhttp -luser32 -lshell32
+//         -lwinhttp -luser32 -lshell32 -lole32 -ladvapi32
 //
 // So far a command line: sign in, fetch and cache the library, and
 // compare it with a download folder, which it only ever reads. Everything
@@ -30,12 +30,12 @@
 //
 // No primitive ever replaces or copies a file. The ones that change a
 // file system (os_mkdir, os_move, os_hardlink, os_remove, os_rmdir,
-// os_fopen with FOPEN_CREATE or FOPEN_UPDATE, os_logopen, os_lockfile,
-// and the data folder's os_write and os_mkdirs) are called only from
-// safefs.cpp and config.cpp, which the lint test enforces. With the
-// development guard compiled in (MAGOG_DEVGUARD), each of them refuses
-// any path outside the temporary folder and the default data folder, or
-// through a link below either.
+// os_trash, os_fopen with FOPEN_CREATE or FOPEN_UPDATE, os_logopen,
+// os_lockfile, and the data folder's os_write and os_mkdirs) are called
+// only from safefs.cpp and config.cpp, which the lint test enforces.
+// With the development guard compiled in (MAGOG_DEVGUARD), each of them
+// refuses any path outside the temporary folder and the default data
+// folder, or through a link below either. FOPEN_HOLD changes nothing.
 
 // On unless the build says otherwise: only the build used on real
 // libraries turns it off (cmake -DMAGOG_DEVGUARD=OFF).
@@ -109,6 +109,35 @@ enum : i32 {
                        //   write, other writers and deleters denied
     FOPEN_UPDATE,      // an existing regular file, never a link: read
                        //   and write, other writers and deleters denied
+    FOPEN_HOLD,        // an existing regular file, never a link: read
+                       //   only, other writers, renamers and deleters
+                       //   denied, so it stays put while held
+};
+
+struct TrashInfo {   // the Recycle Bin of the volume holding a path
+    i64 capacity;    // bytes, -1 if unknown
+    i64 used;        // bytes in it now, -1 if unknown
+    i64 items;       // items in it now, -1 if unknown
+    i64 volsize;     // bytes on the volume, -1 if unknown
+    b32 nuke;        // it deletes at once: NukeOnDelete, the NoRecycleFiles
+                     //   policy, or no bin (not a fixed drive)
+    b32 ok;          // the volume was identified
+};
+
+enum : i32 {
+    TRASH_OK,
+    TRASH_NOTFILE,  // not want's regular file, or not there
+    TRASH_TOOLONG,  // a path the shell can't take (MAX_PATH)
+    TRASH_TOOBIG,   // it wouldn't fit the bin, or the bin wouldn't take it
+    TRASH_NUKE,     // the bin deletes at once
+    TRASH_NOBIN,    // the bin's capacity is unknown
+    TRASH_NUKED,    // deleted for good rather than recycled
+    TRASH_FAIL,
+};
+
+enum : i32 {
+    TRASHF_SINKONLY = 1,  // skip the size and nuke pre-checks: the
+                          //   selftest's only, on a held file
 };
 
 struct HttpReq {
@@ -203,6 +232,14 @@ static b32        os_hardlink(Os *, Arena, Str existing, Str link);
 static b32        os_remove(Os *, Arena, Str path, FileId want);
 // An empty directory only.
 static b32        os_rmdir(Os *, Arena, Str path);
+// The Recycle Bin of the volume holding path: reads only, any thread.
+static TrashInfo  os_trashinfo(Os *, Arena, Str path);
+// Recycle one regular file, want's (sameid): a TRASH_* code. Refuses a
+// file that wouldn't fit the bin, and a bin that deletes at once, unless
+// TRASHF_SINKONLY; then only the shell's own answer stops a deletion for
+// good, which TRASH_NUKED reports if it happened anyway. (The selftest
+// finds Windows 11 doesn't refuse a too-big file there: don't rely on it.)
+static i32        os_trash(Os *, Arena, Str path, FileId want, i32 flags);
 
 // Append-only logs: each record lands whole at the end. os_fclose
 // closes one; os_logsync puts what was written on the disk.
@@ -223,7 +260,7 @@ static Str        os_tempdir(Os *, Arena *);
 // An environment variable, or null if unset.
 static Str        os_getenv(Os *, Arena *, Str name);
 // Whether a process with this executable name runs, in any letter case.
-static b32        os_running(Os *, Arena, Str exe);
+static b32        os_running(Os *, Arena, Str exe);  // 1 if unsure
 // End the process at once: no flushing, nothing more written. Only for
 // the fault plan's "exit", which stands in for a crash.
 [[noreturn]] static void os_exit(Os *, i32 code);
@@ -413,6 +450,7 @@ struct App {
 #include "theme.cpp"
 #include "view.cpp"
 #include "queue.cpp"
+#include "trash.cpp"
 #include "sched.cpp"
 #include "place.cpp"
 

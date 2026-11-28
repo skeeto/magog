@@ -113,6 +113,8 @@ struct FsShared {
     Map<b32> *newdirs;   // game folders magog may create (folded names)
     Map<b32> *created;   // directories magog created, which alone may be
                          //   removed (folded relative paths)
+    Map<b32> *doomed;    // files the user confirmed recycling or deleting
+                         //   (folded relative paths), each one attempt
 };
 
 struct Fs {
@@ -219,14 +221,14 @@ static b32 partialname(Str n)
 
 enum : i32 {
     FS_MKDIR, FS_CREATE, FS_UPDATE, FS_STAGE, FS_PLACE, FS_ARCHIVE,
-    FS_LINK, FS_REMOVE, FS_RMDIR, FS_DROP,
+    FS_LINK, FS_REMOVE, FS_RMDIR, FS_DROP, FS_TRASH, FS_DELETE,
 };
 
 static Str fsopname(i32 op)
 {
     static Str names[] = {
         "mkdir", "create", "update", "stage", "place", "archive",
-        "link", "remove", "rmdir", "drop",
+        "link", "remove", "rmdir", "drop", "trash", "delete",
     };
     return names[op];
 }
@@ -306,6 +308,17 @@ static Str fsrule(Fs *fs, Arena *a, i32 op, Slice<Str> p, Slice<Str> to, b32 has
             return {};
         }
         return "not a file going into old/<date>/";
+    case FS_TRASH:
+    case FS_DELETE:
+        // Only files the user confirmed, which fsbegin checks
+        if (!hasid) {
+            return "not a file magog identified";
+        } else if (n==2 && !istemp(p[1]) && p[1]!="old") {
+            return {};
+        } else if (n==4 && p[1]=="old" && olddate(p[2])) {
+            return {};
+        }
+        return "not a file in a game folder or its old/";
     }
     return "unknown operation";
 }
@@ -414,6 +427,12 @@ static FsAct fsbegin(Fs *fs, Arena *a, i32 op, Str rel, Str to, FileId id)
     }
     if (!why.data && op==FS_RMDIR && !upsert(&fs->sh->created, foldcase(a, rel), 0)) {
         why = "not a folder this plan created";
+    }
+    if (!why.data && (op==FS_TRASH || op==FS_DELETE)) {
+        b32 *d = upsert(&fs->sh->doomed, foldcase(a, rel), 0);
+        if (!d || !*d) {
+            why = "not a file you confirmed";
+        }
     }
     if (!why.data) {
         FileId now = os_fileid(app->os, *a, fs->root);
@@ -543,12 +562,30 @@ static b32 fsend(Fs *fs, Arena a, i32 op, FsAct *act, b32 ok)
     return ok;
 }
 
+// Set a path's mark in one of the shared maps. The shared arena is
+// fixed and lasts the session, so a path already there costs nothing
+// and a cleared mark is never added.
+static void fsmark(FsShared *sh, Map<b32> **m, Str rel, b32 on)
+{
+    byte *mark = sh->mem.beg;
+    Str   key  = foldcase(&sh->mem, rel);
+    b32  *v    = upsert(m, key, 0);
+    if (v) {
+        sh->mem.beg = mark;  // already present: the copy is dropped
+        *v = on;
+    } else if (on) {
+        *upsert(m, key, &sh->mem) = 1;
+    } else {
+        sh->mem.beg = mark;
+    }
+}
+
 // A game folder magog may create, for the planner.
 static void fsnewdir(Fs *fs, Str folder)
 {
     os_lock(&fs->app->fslock);
     FsShared *sh = fs->sh;
-    *upsert(&sh->newdirs, foldcase(&sh->mem, folder), &sh->mem) = 1;
+    fsmark(sh, &sh->newdirs, folder, 1);
     os_unlock(&fs->app->fslock);
 }
 
@@ -558,7 +595,7 @@ static void fscreated(Fs *fs, Str rel)
 {
     os_lock(&fs->app->fslock);
     FsShared *sh = fs->sh;
-    *upsert(&sh->created, foldcase(&sh->mem, rel), &sh->mem) = 1;
+    fsmark(sh, &sh->created, rel, 1);
     os_unlock(&fs->app->fslock);
 }
 
@@ -569,7 +606,7 @@ static b32 fsmkdir(Fs *fs, Arena scratch, Str rel)
     b32   ok  = act.ok && os_mkdir(fs->app->os, scratch, act.rel);
     if (ok) {
         FsShared *sh = fs->sh;
-        *upsert(&sh->created, foldcase(&sh->mem, rel), &sh->mem) = 1;
+        fsmark(sh, &sh->created, rel, 1);
     }
     ok = act.ok && fsend(fs, scratch, FS_MKDIR, &act, ok);
     os_unlock(&fs->app->fslock);
@@ -673,6 +710,65 @@ static b32 fsremove(Fs *fs, Arena scratch, Str rel, FileId want)
 static b32 fsdrop(Fs *fs, Arena scratch, Str rel, FileId want)
 {
     return fsdelete(fs, scratch, FS_DROP, rel, want);
+}
+
+// Confirm (on) or withdraw a file the user chose to recycle or delete.
+static void fsdoomed(Fs *fs, Str rel, b32 on)
+{
+    os_lock(&fs->app->fslock);
+    FsShared *sh = fs->sh;
+    fsmark(sh, &sh->doomed, rel, on);
+    os_unlock(&fs->app->fslock);
+}
+
+static Str trashwhy(i32 r)
+{
+    switch (r) {
+    case TRASH_OK:      return {};
+    case TRASH_NOTFILE: return "not the file that was confirmed";
+    case TRASH_TOOLONG: return "path too long for the Recycle Bin";
+    case TRASH_TOOBIG:  return "too big for the Recycle Bin";
+    case TRASH_NUKE:    return "the Recycle Bin on this drive deletes at once";
+    case TRASH_NOBIN:   return "the Recycle Bin's size is unknown";
+    case TRASH_NUKED:   return "DELETED FOR GOOD, NOT RECYCLED";
+    }
+    return "the Recycle Bin refused it";
+}
+
+// Recycle a file the user confirmed, which must be the file want names:
+// a TRASH_* code, or -1 if refused (fs->why says why). Its confirmation
+// is used up either way.
+static i32 fstrash(Fs *fs, Arena scratch, Str rel, FileId want)
+{
+    os_lock(&fs->app->fslock);
+    FsAct act = fsbegin(fs, &scratch, FS_TRASH, rel, {}, want);
+    i32   r   = -1;
+    if (act.ok) {
+        r = os_trash(fs->app->os, scratch, act.rel, want, 0);
+        Str why = trashwhy(r);
+        Str rec = fsrecord(&scratch, fs, FS_TRASH, act.seq,
+                           r==TRASH_OK ? Str{"ok"} : Str{"fail"}, {}, {}, {}, why);
+        actlog(fs->app, scratch, rec);
+        fs->why = why;
+    }
+    FsShared *sh = fs->sh;
+    fsmark(sh, &sh->doomed, rel, 0);
+    os_unlock(&fs->app->fslock);
+    return r;
+}
+
+// Delete for good a file the user confirmed twice, which must be the
+// file want names. Its confirmation is used up either way.
+static b32 fsdeletefile(Fs *fs, Arena scratch, Str rel, FileId want)
+{
+    os_lock(&fs->app->fslock);
+    FsAct act = fsbegin(fs, &scratch, FS_DELETE, rel, {}, want);
+    b32   ok  = act.ok && os_remove(fs->app->os, scratch, act.rel, want);
+    ok = act.ok && fsend(fs, scratch, FS_DELETE, &act, ok);
+    FsShared *sh = fs->sh;
+    fsmark(sh, &sh->doomed, rel, 0);
+    os_unlock(&fs->app->fslock);
+    return ok;
 }
 
 // An empty directory magog created.

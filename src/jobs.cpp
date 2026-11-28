@@ -16,11 +16,12 @@ enum : i32 {
                    //   icons.json, as a snapshot
     JOB_LIBRARY,   // n[0] maxage, n[1] with record times: the library
     JOB_RESOLVE,   // s[0] manualUrl, s[1] version, s[2] size, n[0] extra,
-                   //   n[1] force
+                   //   n[1] force, n[2] only its name
     JOB_ICONS,     // s[0] product ids, comma-separated: "id url" lines
     JOB_SAVE,      // s[0] path, ref a blob: save it in the data folder
     JOB_SCAN,      // ref a library, s[0] root, s[1] OSes, s[2] languages,
-                   //   n[0] no extras: a scan snapshot
+                   //   n[0] no extras, s[3] aliases (renderaliases): a
+                   //   scan snapshot
     JOB_LOGIN,     // s[0] a login code: sign in, saving token.json
     JOB_ICON,      // s[0] image URL, n[0] game id: its icon, from
                    //   cache/icons/<id>.png or fetched into it, as
@@ -33,6 +34,14 @@ enum : i32 {
     JOB_VERIFY,    // fs, s[0] a path, s[1] its MD5: hash it in place
     JOB_FINALIZE,  // fs, ref an item, n[0] may remove folders: place it
     JOB_RECONCILE, // fs, ref an item: find its files after an unclean exit
+    JOB_ADOPT,     // fs, ref an item, n[0] look only: take over Galaxy's
+                   //   partials of its members marked adopt
+    JOB_TRASHSTAT, // fs, s[0] relative paths, one per line: each one's
+                   //   identity as a data line, and the Recycle Bin:
+                   //   n[0] capacity, n[1] used, n[2] items, status nuke
+    JOB_TRASH,     // fs, s[0] relative path, s[1] its game folder, n[0]
+                   //   and n[1] its volume and index, n[2] 1 to delete
+                   //   for good: status TRASH_*, or -1 refused (err)
 };
 
 enum : i32 {
@@ -141,11 +150,13 @@ static void jobresolve(Worker *w, Arena *a, JobSpec *j, JobOut *o)
     r.url     = j->s[0];
     r.version = j->s[1];
     r.size    = j->s[2];
-    r.extra   = (b32)j->n[0];
+    r.extra    = (b32)j->n[0];
+    r.nameonly = (b32)j->n[2];
     Arena scratch = carve(a, (iz)16<<20);
     resolve(w->e->app, a, scratch, &r, (b32)j->n[1], &w->cancel);
-    o->ok  = r.r.ok;
-    o->err = r.r.err;
+    o->ok   = r.r.ok;
+    o->err  = r.r.err;
+    o->n[0] = r.r.gone;
 }
 
 // The icon of each product: images.icon, or else its sidebar icon,
@@ -190,6 +201,68 @@ static void jobicons(Worker *w, Arena *a, JobSpec *j, JobOut *o)
     o->ok   = 1;
 }
 
+// One line per path: "-" for one that isn't a plain file, else
+// "<volume> <index> <size> <mtime> <links> <sparse>". Reads only.
+static void jobtrashstat(Worker *w, Arena *a, JobSpec *j, JobOut *o)
+{
+    Os   *os = w->e->app->os;
+    Arena t  = carve(a, 1<<20);
+    Buf   b(a);
+    for (Str rest = j->ref ? j->ref->blob : j->s[0]; rest.len;) {
+        Cut c = cut(rest, '\n');
+        rest  = c.tail;
+        Arena  u  = t;
+        FileId id = os_fileid(os, u, concat(&u, concat(&u, j->fs->root, "/"), c.head));
+        if (!id.ok || id.isdir || id.reparse) {
+            print(&b, "-\n");
+            continue;
+        }
+        print(&b, (i64)id.volume);  putbyte(&b, ' ');
+        print(&b, (i64)id.index);   putbyte(&b, ' ');
+        print(&b, id.size);         putbyte(&b, ' ');
+        print(&b, id.mtime);        putbyte(&b, ' ');
+        print(&b, (i64)id.links);   putbyte(&b, ' ');
+        print(&b, (i64)id.sparse);  putbyte(&b, '\n');
+    }
+    o->data = finish(&b);
+    TrashInfo bin = os_trashinfo(os, t, j->fs->root);
+    o->n[0]   = bin.capacity;
+    o->n[1]   = bin.used;
+    o->n[2]   = bin.items;
+    o->status = bin.nuke;
+    o->ok     = 1;
+    if (!bin.ok) {
+        o->n[0] = -1;  // unknown: nothing can be recycled
+    }
+}
+
+// Recycle or delete one confirmed file, unless Galaxy is at work in its
+// folder.
+static void jobtrash(Worker *w, Arena *a, JobSpec *j, JobOut *o)
+{
+    Fs fs  = *j->fs;
+    fs.err = 0;
+    FileId want = {};
+    want.volume = (u64)j->n[0];
+    want.index  = (u64)j->n[1];
+    want.ok     = 1;
+    o->status   = -1;
+    Str why = galaxygate(w->e->app->os, a, fs.root, j->s[1], {}, 0);
+    if (why.data) {
+        o->err = why;
+        return;
+    }
+    if (j->n[2]) {
+        b32 ok = fsdeletefile(&fs, *a, j->s[0], want);
+        o->status = ok ? TRASH_OK : -1;
+        o->err    = ok ? Str{} : fs.why.data ? fs.why : Str{"it could not be deleted"};
+    } else {
+        o->status = fstrash(&fs, *a, j->s[0], want);
+        o->err    = o->status==TRASH_OK ? Str{} : fs.why;
+    }
+    o->ok = o->status == TRASH_OK;
+}
+
 static void jobscan(Worker *w, Arena *a, JobSpec *j, JobOut *o)
 {
     Snapshot *lib = j->ref;
@@ -200,7 +273,8 @@ static void jobscan(Worker *w, Arena *a, JobSpec *j, JobOut *o)
     f.langs    = splitlist(&s->mem, j->s[2]);
     f.noextras = (b32)j->n[0];
     s->base = retain(lib);
-    s->scan = scanfolder(w->e->app->os, &s->mem, *a, &lib->lib, &f, keep(&s->mem, j->s[0]));
+    Slice<Alias> al = parsealiases(&s->mem, keep(&s->mem, j->s[3]));
+    s->scan = scanfolder(w->e->app->os, &s->mem, *a, &lib->lib, &f, keep(&s->mem, j->s[0]), al);
     o->ok   = 1;
     o->snap = s;
 }
@@ -295,6 +369,9 @@ static JobOut runjob(Worker *w, Arena *a, JobSpec *j)
     case JOB_VERIFY:  jobverify(w, a, j, &o);  break;
     case JOB_FINALIZE:jobfinalize(w, a, j, &o);break;
     case JOB_RECONCILE:jobreconcile(w, a, j, &o);break;
+    case JOB_ADOPT:   jobadopt(w, a, j, &o);   break;
+    case JOB_TRASHSTAT:jobtrashstat(w, a, j, &o);break;
+    case JOB_TRASH:   jobtrash(w, a, j, &o);   break;
     case JOB_LOGIN:
         o.err = tokenlogin(app, *a, j->s[0]);
         o.err = o.err.data ? o.err : Str{};

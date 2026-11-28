@@ -1,10 +1,12 @@
 // Win32 platform layer: no CRT and no headers
 // $ c++ -std=c++20 -nostartfiles -o magog.exe src/main_win32.cpp
-//       -lwinhttp -luser32 -lshell32
+//       -lwinhttp -luser32 -lshell32 -lole32 -ladvapi32
 //
-// Imports only system DLLs: kernel32, winhttp, user32 (clipboard), and
-// shell32 (opening the browser). HTTP is WinHTTP in synchronous mode
-// through one session, so connections to a host are reused.
+// Imports only system DLLs: kernel32, winhttp, user32 (clipboard),
+// shell32 (opening the browser, and the Recycle Bin), ole32 (the shell's
+// IFileOperation, which recycles), and advapi32 (the Recycle Bin's
+// settings in the registry). HTTP is WinHTTP in synchronous mode through
+// one session, so connections to a host are reused.
 //
 // Paths are UTF-8 with either separator. Each is made absolute and
 // extended-length (\\?\) before use, so MAX_PATH never applies.
@@ -15,8 +17,13 @@
 
 enum : i32 {
     CF_UNICODETEXT                 = 13,
+    CLSCTX_INPROC_SERVER           = 1,
+    COINIT_APARTMENTTHREADED       = 2,
+    COINIT_DISABLE_OLE1DDE         = 4,
     CREATE_NEW                     = 1,
     DELETE_ACCESS                  = 0x00010000,
+    DRIVE_FIXED                    = 3,
+    E_NOINTERFACE                  = (i32)0x80004002,
     ERROR_FILE_NOT_FOUND           = 2,
     ERROR_PATH_NOT_FOUND           = 3,
     ERROR_ACCESS_DENIED            = 5,
@@ -38,6 +45,9 @@ enum : i32 {
     FileDispositionInfo            = 4,
     FileEndOfFileInfo              = 6,
     FileRenameInfo                 = 3,
+    FOF_ALLOWUNDO                  = 0x40,
+    FOF_NO_UI                      = 0x614,  // SILENT|NOCONFIRMATION|NOERRORUI|NOCONFIRMMKDIR
+    FOFX_RECYCLEONDELETE           = 0x00080000,
     FindExInfoBasic                = 1,
     FindExSearchNameMatch          = 0,
     FSCTL_GET_REPARSE_POINT        = 0x000900a8,
@@ -46,6 +56,9 @@ enum : i32 {
     GENERIC_READ                   = (i32)0x80000000,
     GENERIC_WRITE                  = 0x40000000,
     GetFileExInfoStandard          = 0,
+    HRESULT_CANCELLED              = (i32)0x800704c7,  // from ERROR_CANCELLED
+    KEY_QUERY_VALUE                = 1,
+    KEY_WOW64_64KEY                = 0x100,
     INVALID_FILE_ATTRIBUTES        = -1,
     MAXIMUM_REPARSE_DATA_BUFFER_SIZE = 16*1024,
     MEM_COMMIT                     = 0x1000,
@@ -57,8 +70,11 @@ enum : i32 {
     OPEN_ALWAYS                    = 4,
     OPEN_EXISTING                  = 3,
     PAGE_READWRITE                 = 4,
+    REG_DWORD                      = 4,
+    SIGDN_FILESYSPATH              = (i32)0x80058000,
     SW_SHOWNORMAL                  = 1,
     TH32CS_SNAPPROCESS             = 2,
+    TSF_DELETE_RECYCLE_IF_POSSIBLE = 0x80,
     WAIT_OBJECT_0                  = 0,
     // WinHTTP
     ERROR_WINHTTP_OPERATION_CANCELLED       = 12017,
@@ -86,6 +102,8 @@ enum : i32 {
 
 enum : uz {
     INVALID_HANDLE_VALUE = (uz)-1,
+    HKEY_CURRENT_USER    = (uz)(iz)(i32)0x80000001,
+    HKEY_LOCAL_MACHINE   = (uz)(iz)(i32)0x80000002,
 };
 
 struct Filetime {
@@ -150,6 +168,29 @@ struct SystemTime {
     u16 year, month, dow, day, hour, minute, second, ms;
 };
 
+// SHQUERYRBINFO: shellapi.h packs it to 1 byte on i686 only
+#if __i386__
+#  pragma pack(push, 1)
+#endif
+struct RecycleInfo {
+    u32 size;
+    i64 bytes;
+    i64 items;
+};
+#if __i386__
+#  pragma pack(pop)
+static_assert(sizeof(RecycleInfo) == 20);
+#else
+static_assert(sizeof(RecycleInfo) == 24);
+#endif
+
+struct Guid {
+    u32 a;
+    u16 b;
+    u16 c;
+    u8  d[8];
+};
+
 struct ProcessEntry {  // PROCESSENTRY32W
     u32 size;
     u32 usage;
@@ -166,6 +207,10 @@ struct ProcessEntry {  // PROCESSENTRY32W
 #define W32(r, p) extern "C" __declspec(dllimport) r __stdcall p noexcept
 W32(b32,    CloseClipboard());
 W32(b32,    CloseHandle(uz));
+W32(i32,    CoCreateInstance(Guid *, void *, i32, Guid *, void **));
+W32(i32,    CoInitializeEx(void *, i32));
+W32(void,   CoTaskMemFree(void *));
+W32(void,   CoUninitialize());
 W32(i32,    CompareStringOrdinal(c16 *, i32, c16 *, i32, b32));
 W32(b32,    CreateDirectoryW(c16 *, uz));
 W32(uz,     CreateEventW(uz, b32, b32, c16 *));
@@ -192,6 +237,8 @@ W32(c16 *,  GetCommandLineW());
 W32(b32,    GetConsoleMode(uz, i32 *));
 W32(b32,    GetDiskFreeSpaceExW(c16 *, u64 *, u64 *, u64 *));
 W32(b32,    GetVolumePathNameW(c16 *, c16 *, u32));
+W32(b32,    GetVolumeNameForVolumeMountPointW(c16 *, c16 *, u32));
+W32(u32,    GetDriveTypeW(c16 *));
 W32(b32,    GetVolumeInformationW(c16 *, c16 *, u32, u32 *, u32 *, u32 *, c16 *, u32));
 W32(i32,    GetEnvironmentVariableW(c16 *, c16 *, i32));
 W32(b32,    GetFileAttributesExW(c16 *, i32, FileAttributes *));
@@ -221,11 +268,16 @@ W32(b32,    Process32NextW(uz, ProcessEntry *));
 W32(b32,    QueryPerformanceCounter(i64 *));
 W32(b32,    QueryPerformanceFrequency(i64 *));
 W32(b32,    ReadFile(uz, u8 *, i32, i32 *, Overlapped *));
+W32(i32,    RegCloseKey(uz));
+W32(i32,    RegOpenKeyExW(uz, c16 *, u32, i32, uz *));
+W32(i32,    RegQueryValueExW(uz, c16 *, u32 *, u32 *, void *, u32 *));
 W32(b32,    RemoveDirectoryW(c16 *));
 W32(b32,    SetEvent(uz));
 W32(b32,    SetFileInformationByHandle(uz, i32, void *, i32));
 W32(b32,    SetFilePointerEx(uz, i64, i64 *, i32));
 W32(void,   SetLastError(i32));
+W32(i32,    SHCreateItemFromParsingName(c16 *, void *, Guid *, void **));
+W32(i32,    SHQueryRecycleBinW(c16 *, RecycleInfo *));
 W32(uz,     ShellExecuteW(uz, c16 *, c16 *, c16 *, c16 *, i32));
 W32(void,   Sleep(i32));
 W32(b32,    SystemTimeToFileTime(SystemTime *, Filetime *));
@@ -889,6 +941,11 @@ static iz os_fopen(Os *os, Arena scratch, Str path, i32 mode)
         share  = FILE_SHARE_READ;
         flags |= FILE_FLAG_OPEN_REPARSE_POINT;
         break;
+    case FOPEN_HOLD:
+        p      = widepath(&scratch, path).data;
+        share  = FILE_SHARE_READ;
+        flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+        break;
     }
     if (!p) {
         return -1;
@@ -898,7 +955,8 @@ static iz os_fopen(Os *os, Arena scratch, Str path, i32 mode)
         return -1;
     }
     FileId id = fileid(h);
-    if (!id.ok || id.isdir || (mode==FOPEN_UPDATE && id.reparse)) {
+    b32 nolink = mode==FOPEN_UPDATE || mode==FOPEN_HOLD;
+    if (!id.ok || id.isdir || (nolink && id.reparse)) {
         CloseHandle(h);
         return -1;
     }
@@ -1068,6 +1126,450 @@ static b32 os_rmdir(Os *os, Arena scratch, Str path)
 {
     FileId any = {};
     return deletehandle(openfordelete(guardpath(os, &scratch, path), 1, any));
+}
+
+
+// The Recycle Bin
+//
+// Its settings are per volume, under the volume's GUID in the user's
+// registry, and policies override them. Recycling goes through the
+// shell's IFileOperation, one file at a time, which under FOF_NO_UI
+// deletes for good, without a word, whatever it won't recycle: a file
+// too big for the bin, or any file when the bin deletes at once. So a
+// progress sink watches each deletion and aborts any that the shell
+// doesn't mean to recycle, or that isn't the file asked for. Beware:
+// Windows 11 (26200) flags even a file too big for the bin as one to
+// recycle if possible (TSF_DELETE_RECYCLE_IF_POSSIBLE), so the sink
+// can't stop that one, and only os_trash's size check does: magog
+// selftest shows it, with the file held so nothing can happen to it.
+
+// A DWORD from the registry, or -1.
+static i64 regdword(uz root, c16 *key, c16 *name)
+{
+    uz k = 0;
+    if (RegOpenKeyExW(root, key, 0, KEY_QUERY_VALUE|KEY_WOW64_64KEY, &k)) {
+        return -1;
+    }
+    u32 type = 0;
+    u32 v    = 0;
+    u32 len  = sizeof(v);
+    i32 err  = RegQueryValueExW(k, name, 0, &type, &v, &len);
+    RegCloseKey(k);
+    return !err && type==REG_DWORD && len==sizeof(v) ? (i64)v : -1;
+}
+
+// A copy, null-terminated, without the extended-length prefix of a
+// drive or UNC path: \\?\C:\x becomes C:\x, and \\?\UNC\h\s becomes
+// \\h\s. Others are copied as they are.
+static Str16 plainpath(Arena *a, Str16 p)
+{
+    c16  *s     = p.data;
+    b32   ext   = p.len>=6 && s[0]=='\\' && s[1]=='\\' && s[2]=='?' && s[3]=='\\';
+    b32   drive = ext && s[5]==':';
+    b32   unc   = ext && p.len>=8 && s[4]=='U' && s[5]=='N' && s[6]=='C' && s[7]=='\\';
+    iz    skip  = unc ? 6 : drive ? 4 : 0;
+    Str16 r     = {alloc<c16>(a, p.len-skip+1), p.len-skip};
+    copybytes(r.data, s+skip, r.len*2);
+    if (unc) {
+        r.data[0] = '\\';  // was the C of UNC
+    }
+    return r;
+}
+
+// The volume's mount point comes from the extended-length path, so any
+// length works, then loses its prefix for the calls that want a root.
+static TrashInfo os_trashinfo(Os *, Arena scratch, Str path)
+{
+    TrashInfo r = {};
+    r.capacity = -1;
+    r.used     = -1;
+    r.items    = -1;
+    r.volsize  = -1;
+    Str16 p = widepath(&scratch, path);
+    if (!p.data) {
+        return r;
+    }
+
+    // As C:\ or \\host\share\, with its trailing backslash
+    iz   cap = p.len + 2;
+    c16 *vol = alloc<c16>(&scratch, cap);
+    if (!GetVolumePathNameW(p.data, vol, (u32)cap)) {
+        return r;
+    }
+    iz vlen = 0;
+    for (; vlen<cap && vol[vlen]; vlen++) {}
+    if (!vlen || vlen+1>=cap) {
+        return r;
+    } else if (vol[vlen-1] != '\\') {
+        vol[vlen++] = '\\';
+    }
+    c16 *root = plainpath(&scratch, {vol, vlen}).data;
+    r.ok   = 1;
+    r.nuke = GetDriveTypeW(root) != DRIVE_FIXED;
+
+    u64 total = 0;
+    if (GetDiskFreeSpaceExW(root, 0, &total, 0)) {
+        r.volsize = total>(u64)I64MAX ? I64MAX : (i64)total;
+    }
+    RecycleInfo bin = {};
+    bin.size = sizeof(bin);
+    if (SHQueryRecycleBinW(root, &bin) >= 0) {
+        r.used  = bin.bytes;
+        r.items = bin.items;
+    }
+
+    // Explorer's settings for this volume, under its {GUID}. Without
+    // them its default isn't known here, so the capacity stays unknown.
+    c16 name[64] = {};
+    if (GetVolumeNameForVolumeMountPointW(root, name, countof(name))) {
+        iz beg = 0;
+        for (; beg<countof(name) && name[beg] && name[beg]!='{'; beg++) {}
+        iz end = beg;
+        for (; end<countof(name) && name[end] && name[end]!='}'; end++) {}
+        if (end<countof(name) && name[end]=='}') {
+            Str  pre = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer"
+                       "\\BitBucket\\Volume\\";
+            c16 *key = alloc<c16>(&scratch, pre.len+countof(name));
+            for (iz i = 0; i < pre.len; i++) {
+                key[i] = pre[i];
+            }
+            copybytes(key+pre.len, name+beg, (end-beg+1)*2);
+            i64 mb = regdword(HKEY_CURRENT_USER, key, (c16 *)u"MaxCapacity");
+            r.capacity = mb>=0 ? mb<<20 : -1;
+            r.nuke |= regdword(HKEY_CURRENT_USER, key, (c16 *)u"NukeOnDelete") > 0;
+        }
+    }
+
+    // Policies, the user's and the machine's: either may turn the bin
+    // off, and the smaller size limit (a percentage of the volume) wins
+    c16 *pol    = (c16 *)u"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer";
+    uz   keys[] = {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    b32  set    = 0;
+    i64  limit  = -1;
+    for (iz i = 0; i < countof(keys); i++) {
+        r.nuke |= regdword(keys[i], pol, (c16 *)u"NoRecycleFiles") == 1;
+        i64 pct = regdword(keys[i], pol, (c16 *)u"RecycleBinSize");
+        if (pct >= 0) {
+            i64 c = r.volsize>=0 && pct<=100 ? r.volsize/100*pct : -1;
+            limit = !set ? c : c<0 || limit<0 ? -1 : c<limit ? c : limit;
+            set   = 1;
+        }
+    }
+    if (set) {
+        r.capacity = limit;
+    }
+    return r;
+}
+
+// The few COM interfaces recycling needs, as vtables in slot order
+// (shobjidl.h), with only the slots used typed.
+
+static Guid clsidfileop  = {0x3ad05575, 0x8857, 0x4850, {0x92,0x77,0x11,0xb8,0x5b,0xdb,0x8e,0x09}};
+static Guid iidfileop    = {0x947aab5f, 0x0a5c, 0x4c13, {0xb4,0xd6,0x4b,0xf7,0x83,0x6f,0xc9,0xf8}};
+static Guid iidsink      = {0x04b0f1a7, 0x9490, 0x44bc, {0x96,0xe1,0x42,0x96,0xa3,0x12,0x52,0xe2}};
+static Guid iidshellitem = {0x43826d1e, 0xe718, 0x42ee, {0xbc,0x55,0xa1,0xe2,0x61,0xc3,0x7b,0xfe}};
+static Guid iidunknown   = {0x00000000, 0x0000, 0x0000, {0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46}};
+
+static b32 sameguid(Guid *a, Guid *b)
+{
+    b32 same = a->a==b->a && a->b==b->b && a->c==b->c;
+    for (i32 i = 0; i < 8; i++) {
+        same &= a->d[i] == b->d[i];
+    }
+    return same;
+}
+
+struct ShellItem;
+struct ShellItemVtbl {  // IShellItem
+    void *queryinterface;
+    void *addref;
+    u32  (__stdcall *release)(ShellItem *);
+    void *bindtohandler;
+    void *getparent;
+    i32  (__stdcall *getdisplayname)(ShellItem *, i32 sigdn, c16 **);
+};
+struct ShellItem {
+    ShellItemVtbl *vtbl;
+};
+static_assert(__builtin_offsetof(ShellItemVtbl, getdisplayname) == 5*sizeof(void *));
+
+struct TrashSink;
+struct FileOp;
+struct FileOpVtbl {  // IFileOperation
+    void *queryinterface;
+    void *addref;
+    u32  (__stdcall *release)(FileOp *);
+    i32  (__stdcall *advise)(FileOp *, TrashSink *, u32 *cookie);
+    i32  (__stdcall *unadvise)(FileOp *, u32 cookie);
+    i32  (__stdcall *setoperationflags)(FileOp *, u32);
+    void *unused6[12];  // SetProgressMessage through CopyItems
+    i32  (__stdcall *deleteitem)(FileOp *, ShellItem *, TrashSink *);
+    void *unused19[2];  // DeleteItems, NewItem
+    i32  (__stdcall *performoperations)(FileOp *);
+    i32  (__stdcall *getanyoperationsaborted)(FileOp *, b32 *);
+};
+struct FileOp {
+    FileOpVtbl *vtbl;
+};
+static_assert(__builtin_offsetof(FileOpVtbl, advise)            ==  3*sizeof(void *));
+static_assert(__builtin_offsetof(FileOpVtbl, unadvise)          ==  4*sizeof(void *));
+static_assert(__builtin_offsetof(FileOpVtbl, setoperationflags) ==  5*sizeof(void *));
+static_assert(__builtin_offsetof(FileOpVtbl, deleteitem)        == 18*sizeof(void *));
+static_assert(__builtin_offsetof(FileOpVtbl, performoperations) == 21*sizeof(void *));
+static_assert(sizeof(FileOpVtbl) == 23*sizeof(void *));
+
+// IFileOperationProgressSink, all 19 slots. Each stub takes exactly its
+// slot's parameters, since on i686 the callee pops them.
+struct TrashSinkVtbl {
+    i32 (__stdcall *queryinterface)(TrashSink *, Guid *, void **);
+    u32 (__stdcall *addref)(TrashSink *);
+    u32 (__stdcall *release)(TrashSink *);
+    i32 (__stdcall *startoperations)(TrashSink *);
+    i32 (__stdcall *finishoperations)(TrashSink *, i32);
+    i32 (__stdcall *prerenameitem)(TrashSink *, u32, void *, c16 *);
+    i32 (__stdcall *postrenameitem)(TrashSink *, u32, void *, c16 *, i32, void *);
+    i32 (__stdcall *premoveitem)(TrashSink *, u32, void *, void *, c16 *);
+    i32 (__stdcall *postmoveitem)(TrashSink *, u32, void *, void *, c16 *, i32, void *);
+    i32 (__stdcall *precopyitem)(TrashSink *, u32, void *, void *, c16 *);
+    i32 (__stdcall *postcopyitem)(TrashSink *, u32, void *, void *, c16 *, i32, void *);
+    i32 (__stdcall *predeleteitem)(TrashSink *, u32, ShellItem *);
+    i32 (__stdcall *postdeleteitem)(TrashSink *, u32, ShellItem *, i32, ShellItem *);
+    i32 (__stdcall *prenewitem)(TrashSink *, u32, void *, c16 *);
+    i32 (__stdcall *postnewitem)(TrashSink *, u32, void *, c16 *, c16 *, u32, i32, void *);
+    i32 (__stdcall *updateprogress)(TrashSink *, u32, u32);
+    i32 (__stdcall *resettimer)(TrashSink *);
+    i32 (__stdcall *pausetimer)(TrashSink *);
+    i32 (__stdcall *resumetimer)(TrashSink *);
+};
+static_assert(__builtin_offsetof(TrashSinkVtbl, predeleteitem)  == 11*sizeof(void *));
+static_assert(__builtin_offsetof(TrashSinkVtbl, postdeleteitem) == 12*sizeof(void *));
+static_assert(sizeof(TrashSinkVtbl) == 19*sizeof(void *));
+
+// A stack object, never counted: the shell's references to it end with
+// the operation, before it goes out of scope.
+struct TrashSink {
+    TrashSinkVtbl *vtbl;
+    Str16 want;       // the plain path, null-terminated
+    c16  *full;       // the same path, long form, to open
+    FileId id;        // the file it must still be
+    u32   flags;      // the latest PreDeleteItem's
+    i32   pres;       // PreDeleteItem calls
+    i32   posts;      // PostDeleteItem calls
+    i32   hr;         // the latest PostDeleteItem's result
+    b32   norecycle;  // aborted: the shell wouldn't recycle it
+    b32   wrongitem;  // aborted: not the one file asked for
+    b32   recycled;   // deleted into the bin
+    b32   nuked;      // deleted for good
+};
+
+static i32 __stdcall sinkquery(TrashSink *s, Guid *iid, void **out)
+{
+    if (sameguid(iid, &iidunknown) || sameguid(iid, &iidsink)) {
+        *out = s;
+        return 0;
+    }
+    *out = 0;
+    return E_NOINTERFACE;
+}
+
+static u32 __stdcall sinkref(TrashSink *) { return 1; }
+static i32 __stdcall sinkok(TrashSink *) { return 0; }
+static i32 __stdcall sinkfinish(TrashSink *, i32) { return 0; }
+static i32 __stdcall sinkname(TrashSink *, u32, void *, c16 *) { return 0; }
+static i32 __stdcall sinkrenamed(TrashSink *, u32, void *, c16 *, i32, void *) { return 0; }
+static i32 __stdcall sinkto(TrashSink *, u32, void *, void *, c16 *) { return 0; }
+static i32 __stdcall sinkmoved(TrashSink *, u32, void *, void *, c16 *, i32, void *) { return 0; }
+static i32 __stdcall sinknewed(TrashSink *, u32, void *, c16 *, c16 *, u32, i32, void *) { return 0; }
+static i32 __stdcall sinkprogress(TrashSink *, u32, u32) { return 0; }
+
+// Only the one file, and only into the bin.
+__attribute((force_align_arg_pointer))
+static i32 __stdcall sinkpredelete(TrashSink *s, u32 flags, ShellItem *item)
+{
+    s->flags = flags;
+    if (++s->pres > 1) {
+        s->wrongitem = 1;
+        return HRESULT_CANCELLED;
+    } else if (!(flags & TSF_DELETE_RECYCLE_IF_POSSIBLE)) {
+        s->norecycle = 1;
+        return HRESULT_CANCELLED;
+    }
+    c16 *name = 0;
+    b32  same = item && item->vtbl->getdisplayname(item, SIGDN_FILESYSPATH, &name)>=0 &&
+                name && CompareStringOrdinal(name, -1, s->want.data, (i32)s->want.len, 1)==2;
+    CoTaskMemFree(name);
+    if (!same) {
+        s->wrongitem = 1;
+        return HRESULT_CANCELLED;
+    }
+    // The path was checked before the operation began, but another
+    // program may have put a different file there since: look again,
+    // as late as the shell allows
+    uz h = CreateFileW(
+        s->full, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL, 0, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT, 0
+    );
+    FileId id = {};
+    if (h != INVALID_HANDLE_VALUE) {
+        id = fileid(h);
+        CloseHandle(h);
+    }
+    if (!id.ok || id.isdir || id.reparse || !sameid(id, s->id) || id.size!=s->id.size) {
+        s->wrongitem = 1;
+        return HRESULT_CANCELLED;
+    }
+    return 0;
+}
+
+__attribute((force_align_arg_pointer))
+static i32 __stdcall sinkpostdelete(TrashSink *s, u32, ShellItem *, i32 hr, ShellItem *made)
+{
+    s->posts++;
+    s->hr        = hr;
+    s->recycled |= hr>=0 && made;
+    s->nuked    |= hr>=0 && !made;
+    return 0;
+}
+
+static TrashSinkVtbl trashsinkvtbl = {
+    sinkquery, sinkref, sinkref,
+    sinkok, sinkfinish,
+    sinkname, sinkrenamed,  // rename
+    sinkto, sinkmoved,      // move
+    sinkto, sinkmoved,      // copy
+    sinkpredelete, sinkpostdelete,
+    sinkname, sinknewed,    // new
+    sinkprogress, sinkok, sinkok, sinkok,
+};
+
+// Recycle plain (from plainpath) through the shell on this thread, in a
+// single-threaded apartment unless the thread already has another. The
+// same file's extended path w shows whether it is gone afterwards.
+static i32 shelltrash(Os *os, Arena scratch, Str16 plain, Str16 w, FileId id)
+{
+    i32        init    = CoInitializeEx(0, COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE);
+    FileOp    *op      = 0;
+    ShellItem *item    = 0;
+    u32        cookie  = 0;
+    b32        advised = 0;
+    b32        aborted = 0;
+    b32        ran     = 0;
+    TrashSink  sink    = {};
+    sink.vtbl = &trashsinkvtbl;
+    sink.want = plain;
+    sink.full = w.data;
+    sink.id   = id;
+
+    u32 flags = FOF_NO_UI | FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE;
+    if (CoCreateInstance(&clsidfileop, 0, CLSCTX_INPROC_SERVER, &iidfileop, (void **)&op)>=0 &&
+            op->vtbl->setoperationflags(op, flags)>=0 &&
+            (advised = op->vtbl->advise(op, &sink, &cookie)>=0) &&
+            SHCreateItemFromParsingName(plain.data, 0, &iidshellitem, (void **)&item)>=0 &&
+            op->vtbl->deleteitem(op, item, 0)>=0) {
+        op->vtbl->performoperations(op);  // fails when aborted
+        ran = op->vtbl->getanyoperationsaborted(op, &aborted) >= 0;
+    }
+    if (advised) {
+        op->vtbl->unadvise(op, cookie);
+    }
+    if (item) {
+        item->vtbl->release(item);
+    }
+    if (op) {
+        op->vtbl->release(op);
+    }
+    if (init >= 0) {
+        CoUninitialize();
+    }
+
+    i32 attr = GetFileAttributesW(w.data);
+    i32 err  = GetLastError();
+    b32 gone = attr==INVALID_FILE_ATTRIBUTES &&
+               (err==ERROR_FILE_NOT_FOUND || err==ERROR_PATH_NOT_FOUND);
+    i32 r = TRASH_FAIL;
+    if (sink.nuked) {
+        r = TRASH_NUKED;
+    } else if (sink.wrongitem) {
+        r = TRASH_NOTFILE;
+    } else if (ran && aborted && sink.norecycle) {
+        r = TRASH_TOOBIG;
+    } else if (sink.recycled && gone) {
+        r = TRASH_OK;
+    }
+
+#if MAGOG_DEBUG
+    // What the shell did, on standard error, for magog selftest
+    Buf b(&scratch, 256);
+    print(&b, "magog: trash: flags 0x");
+    printhex(&b, sink.flags, 8);
+    print(&b, ", pre ");
+    print(&b, (i64)sink.pres);
+    print(&b, ", post ");
+    print(&b, (i64)sink.posts);
+    print(&b, " hr 0x");
+    printhex(&b, (u32)sink.hr, 8);
+    print(&b, sink.recycled ? Str(", recycled") : Str(""));
+    print(&b, sink.nuked ? Str(", nuked") : Str(""));
+    print(&b, aborted ? Str(", aborted") : Str(""));
+    print(&b, gone ? Str(", gone") : Str(", still there"));
+    print(&b, ", init 0x");
+    printhex(&b, (u32)init, 8);
+    print(&b, "\n");
+    writeall(os->std[2], finish(&b));
+#else
+    (void)os;
+    (void)scratch;
+#endif
+    return r;
+}
+
+// The file is held open while the shell works, sharing everything, so
+// the shell can move it. Its identity is checked through that handle.
+static i32 os_trash(Os *os, Arena scratch, Str path, FileId want, i32 flags)
+{
+    Str16 w = widepath(&scratch, path);
+    if (!w.data || !guardok(os, scratch, w)) {
+        return TRASH_FAIL;
+    }
+    // The shell takes only plain paths, under MAX_PATH with terminator
+    Str16 plain = plainpath(&scratch, w);
+    if (plain.len >= 260) {
+        return TRASH_TOOLONG;
+    }
+
+    uz h = CreateFileW(
+        w.data, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL, 0, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT, 0
+    );
+    if (h == INVALID_HANDLE_VALUE) {
+        return TRASH_NOTFILE;
+    }
+    FileId id = fileid(h);
+    if (!id.ok || id.isdir || id.reparse || !sameid(id, want)) {
+        CloseHandle(h);
+        return TRASH_NOTFILE;
+    }
+
+    if (!(flags & TRASHF_SINKONLY)) {
+        TrashInfo t    = os_trashinfo(os, scratch, path);
+        i64       used = t.used>0 ? t.used : 0;
+        i32       r    = TRASH_OK;
+        if (t.nuke) {
+            r = TRASH_NUKE;
+        } else if (t.capacity < 0) {
+            r = TRASH_NOBIN;
+        } else if (id.size > t.capacity-used) {
+            r = TRASH_TOOBIG;
+        }
+        if (r != TRASH_OK) {
+            CloseHandle(h);
+            return r;
+        }
+    }
+
+    i32 r = shelltrash(os, scratch, plain, w, id);
+    CloseHandle(h);
+    return r;
 }
 
 // A mount point (REPARSE_DATA_BUFFER) on a new empty directory.
@@ -1360,17 +1862,28 @@ static Str os_getenv(Os *, Arena *a, Str name)
     return envvar(a, towide(a, name).data);
 }
 
+// Fails closed: if the processes can't be listed, it is running. The
+// Galaxy gates rely on that.
 static b32 os_running(Os *, Arena scratch, Str exe)
 {
     Str16 want = towide(&scratch, exe);
-    uz    snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    uz    snap = INVALID_HANDLE_VALUE;
+    for (i32 try_ = 0; try_<5 && snap==INVALID_HANDLE_VALUE; try_++) {
+        // ERROR_BAD_LENGTH comes and goes while processes churn
+        snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    }
     if (snap == INVALID_HANDLE_VALUE) {
-        return 0;
+        return 1;
     }
     ProcessEntry pe = {};
     pe.size = sizeof(pe);
     b32 found = 0;
-    for (b32 ok = Process32FirstW(snap, &pe); ok && !found; ok = Process32NextW(snap, &pe)) {
+    b32 ok    = Process32FirstW(snap, &pe);
+    if (!ok) {
+        CloseHandle(snap);
+        return 1;  // never empty: it lists this process at least
+    }
+    for (; ok && !found; ok = Process32NextW(snap, &pe)) {
         i32 len = 0;
         for (; len<countof(pe.exe) && pe.exe[len]; len++) {}
         found = CompareStringOrdinal(pe.exe, len, want.data, (i32)want.len, 1) == 2;

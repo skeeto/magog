@@ -910,6 +910,8 @@ struct Resolved {
     i64 bytes;   // exact size, or -1 if unknown
     i32 chunks;  // in the checksum XML, of 10 MiB each
     Str err;     // why it could not be resolved
+    b32 nameonly; // only the name is known: no size, MD5 or chunks
+    b32 gone;     // GOG has no file to name (not ok): a 404, say
     b32 ok;
 };
 
@@ -919,6 +921,7 @@ struct ResolveJob {
     Str      version;
     Str      size;     // as GOG states it
     b32      extra;
+    b32      nameonly; // only its name: one request, no XML or HEAD
     Resolved r;
 };
 
@@ -940,6 +943,12 @@ static Resolved loadresolved(App *app, Arena *perm, Str url, Str version, Str si
             jsonstr(jsonget(j, "size"))!=size) {
         return r;  // GOG changed the file since
     }
+    if (jsonbool(jsonget(j, "gone"), 0)) {
+        r.gone = 1;
+        r.err  = jsonstr(jsonget(j, "err"));
+        return r;
+    }
+    r.nameonly = jsonbool(jsonget(j, "nameonly"), 0);
     r.filename = jsonstr(jsonget(j, "filename"));
     r.bytes    = jsonint(jsonget(j, "bytes"), -1);
     r.md5      = jsonstr(jsonget(j, "md5"));
@@ -956,22 +965,52 @@ static void saveresolved(App *app, Arena scratch, ResolveJob *job)
     putstrkey(&w, "url",      job->url);
     putstrkey(&w, "version",  job->version);
     putstrkey(&w, "size",     job->size);
-    putstrkey(&w, "filename", job->r.filename);
-    putintkey(&w, "bytes",    job->r.bytes);
-    putstrkey(&w, "md5",      job->r.md5);
-    putintkey(&w, "chunks",   job->r.chunks);
+    if (job->r.gone) {
+        putkey(&w, "gone");
+        putbool(&w, 1);
+        putstrkey(&w, "err", job->r.err);
+    } else {
+        putstrkey(&w, "filename", job->r.filename);
+        putintkey(&w, "bytes",    job->r.bytes);
+        putstrkey(&w, "md5",      job->r.md5);
+        putintkey(&w, "chunks",   job->r.chunks);
+        if (job->r.nameonly) {
+            putkey(&w, "nameonly");
+            putbool(&w, 1);
+        }
+    }
     putend(&w);
     putbyte(&b, '\n');
     Str path = filecache(app, &scratch, job->url, ".json");
     savefile(app, scratch, path, finish(&b));
 }
 
+// A full resolve that failed after the CDN named the file still names
+// it for the name index: a name-only record, unless a record stands.
+static void keepname(App *app, Arena scratch, ResolveJob *job, Resolved prev)
+{
+    if (prev.ok) {
+        return;
+    }
+    ResolveJob k = *job;
+    k.r          = {};
+    k.r.filename = job->r.filename;
+    k.r.bytes    = -1;
+    k.r.nameonly = 1;
+    k.r.ok       = 1;
+    saveresolved(app, scratch, &k);
+}
+
 // Resolve one download, from the cache or the network. Results go in
-// perm; errors are recorded in job->r.err.
+// perm; errors are recorded in job->r.err. A name-only job never
+// replaces a full record, and takes a recorded "gone" as its answer.
 static void resolve(App *app, Arena *perm, Arena scratch, ResolveJob *job, b32 force, Cancel *cancel)
 {
     Resolved prev = loadresolved(app, perm, job->url, job->version, job->size);
-    if (!force && prev.ok) {
+    if (job->nameonly && (prev.ok || (prev.gone && !force))) {
+        job->r = prev;
+        return;
+    } else if (!force && prev.ok && !prev.nameonly) {
         job->r = prev;
         return;
     }
@@ -985,15 +1024,40 @@ static void resolve(App *app, Arena *perm, Arena scratch, ResolveJob *job, b32 f
     }
     Str      url = concat(&scratch, "https://embed.gog.com", job->url);
     HttpResp r   = gogget(app, &scratch, url, 1<<16, cancel);
-    if (r.err.data || r.status/100!=3 || !r.location.len) {
-        d->err = r.err.data ? clone(perm, r.err) : Str{"no redirect to the CDN"};
+    if (!r.err.data && (r.status==403 || r.status==404 || r.status==410)) {
+        // Definitive: GOG has no file here, or refuses this one, so
+        // there is no name to know
+        d->gone = 1;
+        d->err  = r.status==403 ? Str{"GOG refuses this download (HTTP 403)"} :
+                  r.status==404 ? Str{"GOG has no file here (HTTP 404)"}
+                                : Str{"GOG has no file here (HTTP 410)"};
+        saveresolved(app, scratch, job);
+        return;
+    } else if (r.err.data || r.status/100!=3 || !r.location.len) {
+        if (r.err.data) {
+            d->err = clone(perm, r.err);
+        } else {
+            Buf e(perm);
+            print(&e, "no redirect to the CDN (HTTP ");
+            print(&e, (i64)r.status);
+            print(&e, ")");
+            d->err = finish(&e);
+        }
         return;
     }
     Str cdn = r.location;
     d->filename = urldecode(perm, urlbasename(cdn), 0);
     d->bytes    = -1;
     if (!safename(d->filename)) {
-        d->err = "the CDN gave an unusable file name";
+        d->filename = {};
+        d->gone     = 1;
+        d->err      = "the CDN gave an unusable file name";
+        saveresolved(app, scratch, job);
+        return;
+    } else if (job->nameonly) {
+        d->nameonly = 1;
+        d->ok       = 1;
+        saveresolved(app, scratch, job);
         return;
     }
 
@@ -1007,9 +1071,11 @@ static void resolve(App *app, Arena *perm, Arena scratch, ResolveJob *job, b32 f
             Checksum c = parsexml(&scratch, x.body);
             if (c.err.data) {
                 d->err = c.err;
+                keepname(app, scratch, job, prev);
                 return;
             } else if (c.name != d->filename) {
                 d->err = "the checksum XML names another file";
+                keepname(app, scratch, job, prev);
                 return;
             }
             d->bytes  = c.size;
@@ -1028,6 +1094,7 @@ static void resolve(App *app, Arena *perm, Arena scratch, ResolveJob *job, b32 f
                 print(&e, (i64)x.status);
             }
             d->err = finish(&e);
+            keepname(app, scratch, job, prev);
             return;
         }
     }

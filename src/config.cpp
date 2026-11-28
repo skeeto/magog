@@ -235,18 +235,76 @@ static b32 belowdir(Str path, Str dir)
 // were allowed. An allow list, even an empty one, limits changes to
 // those game folders. A config that can't be read makes every folder read-only.
 
-struct LibConfig {
-    Str        root;
-    FileId     rootid;
-    Slice<Str> allow;
-    b32        limited;   // allow was given: only those, maybe none
-    b32        writable;
+// A folder of the library confirmed as a game's, though not named after
+// its slug: its write target if the slug folder doesn't exist, else one
+// of its other folders, which are scanned but never written to.
+struct Alias {
+    Str folder;  // as named on disk, one level below the root
+    i64 game;    // the game's id
 };
+
+struct LibConfig {
+    Str          root;
+    FileId       rootid;
+    Slice<Str>   allow;
+    b32          limited;   // allow was given: only those, maybe none
+    b32          writable;
+    Slice<Alias> aliases;
+};
+
+// The aliases as a scan job takes them: "<game id> <folder>" lines,
+// at most ALIAS_BYTES of them. With a root of at most ROOT_BYTES, they
+// fit a job (JOB_BYTES) with room for the filter's lists. Adding an
+// alias past that is refused (aliasroom), and so is a longer root.
+enum { ALIAS_BYTES = 2048, ROOT_BYTES = 1024 };
+
+static b32 aliasroom(Slice<Alias> as, Str folder)
+{
+    iz total = folder.len + 22;
+    for (iz i = 0; i < as.len; i++) {
+        total += as[i].folder.len + 22;  // id, space, newline
+    }
+    return total <= ALIAS_BYTES;
+}
+
+static Str renderaliases(Arena *a, Slice<Alias> as)
+{
+    Buf b(a);
+    iz  total = 0;
+    for (iz i = 0; i < as.len; i++) {
+        total += as[i].folder.len + 22;
+        if (total > ALIAS_BYTES) break;
+        print(&b, as[i].game);
+        putbyte(&b, ' ');
+        print(&b, as[i].folder);
+        putbyte(&b, '\n');
+    }
+    return finish(&b);
+}
+
+static Slice<Alias> parsealiases(Arena *a, Str s)
+{
+    Slice<Alias> r = {};
+    for (Str rest = s; rest.len;) {
+        Cut line = cut(rest, '\n');
+        rest = line.tail;
+        Cut w = cut(line.head, ' ');
+        Int id = parseint(w.head);
+        if (w.ok && id.ok && id.val>0 && w.tail.len) {
+            Alias al = {};
+            al.game   = id.val;
+            al.folder = w.tail;
+            r = push(a, r, al);
+        }
+    }
+    return r;
+}
 
 struct Config {
     Slice<LibConfig> libs;
     Slice<Str>       ignore;  // keys the user ignores (view.cpp's Marks)
     i32              parallel; // downloads at once, 1 to 6, or 0: the default
+    b32              names;   // syncs name every file (the Old view's index)
     Str              err;     // why it couldn't be read, null if it could
 };
 
@@ -301,10 +359,21 @@ static Config parseconfig(Arena *perm, Str src)
                 c.allow = push(perm, c.allow, e->str);
             }
         }
+        // Folder names are checked where they're used (safename)
+        for (Json *m = jsonget(j, "aliases")->child; m; m = m->next) {
+            i64 id = jsonint(m, 0);
+            if (m->key.len && id>0) {
+                Alias al = {};
+                al.folder = m->key;
+                al.game   = id;
+                c.aliases = push(perm, c.aliases, al);
+            }
+        }
         r.libs = push(perm, r.libs, c);
     }
     i64 par = jsonint(jsonget(doc.root, "parallel"), 0);
     r.parallel = par>=1 && par<=6 ? (i32)par : 0;
+    r.names    = jsonbool(jsonget(doc.root, "names"), 0);
     Json *ign = jsonget(doc.root, "ignore");
     for (iz i = 0; i < jsonlen(ign); i++) {
         Str k = jsonstr(jsonat(ign, i));
@@ -340,11 +409,23 @@ static Str renderconfig(Arena *a, Config c)
             }
             putend(&w);
         }
+        if (l->aliases.len) {
+            putkey(&w, "aliases");
+            putobject(&w);
+            for (iz k = 0; k < l->aliases.len; k++) {
+                putintkey(&w, l->aliases[k].folder, l->aliases[k].game);
+            }
+            putend(&w);
+        }
         putend(&w);
     }
     putend(&w);
     if (c.parallel) {
         putintkey(&w, "parallel", c.parallel);
+    }
+    if (c.names) {
+        putkey(&w, "names");
+        putbool(&w, 1);
     }
     if (c.ignore.len) {
         putkey(&w, "ignore");
@@ -376,9 +457,21 @@ static Config loadconfig(App *app, Arena *perm)
 
 static b32 sameroot(Str a, Str b)
 {
-    for (; a.len>1 && a[a.len-1]=='/'; a.len--) {}
-    for (; b.len>1 && b[b.len-1]=='/'; b.len--) {}
-    return equalfold(a, b);
+    for (; a.len>1 && (a[a.len-1]=='/' || a[a.len-1]=='\\'); a.len--) {}
+    for (; b.len>1 && (b[b.len-1]=='/' || b[b.len-1]=='\\'); b.len--) {}
+    if (a.len != b.len) {
+        return 0;
+    }
+    for (iz i = 0; i < a.len; i++) {
+        u8 x = a[i]=='\\' ? '/' : a[i];
+        u8 y = b[i]=='\\' ? '/' : b[i];
+        x = x>='A' && x<='Z' ? (u8)(x + 32) : x;
+        y = y>='A' && y<='Z' ? (u8)(y + 32) : y;
+        if (x != y) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 // The library folder in the config, or a new read-only entry for it.
@@ -393,6 +486,18 @@ static LibConfig *findlib(Arena *perm, Config *c, Str root)
     l.root  = root;
     c->libs = push(perm, c->libs, l);
     return c->libs.data + c->libs.len - 1;
+}
+
+// The library folder's aliases as a scan job takes them, if it is in
+// the config: unlike findlib, never adds it.
+static Str rootaliases(Arena *a, Config *c, Str root)
+{
+    for (iz i = 0; i < c->libs.len; i++) {
+        if (sameroot(c->libs[i].root, root)) {
+            return renderaliases(a, c->libs[i].aliases);
+        }
+    }
+    return {};
 }
 
 static b32 saveconfig(App *app, Arena scratch, Config c)

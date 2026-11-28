@@ -128,6 +128,7 @@ struct Gui {
     Region    *syncmem;
     Filter     syncfilter;
     SyncShown  shown;
+    b32        namesasked; // the Old view started a names sync
     i64        lasttick;
     i32        syncstatus; // the last sync's, -1 if none ran
     i64        syncedat;   // when it finished, os_time ms
@@ -202,6 +203,29 @@ struct Gui {
     b32          confirmdlg;
     AllowCheck   allow;      // as the Allow dialog opened
     b32          quitdlg;
+    // Recycling old installers: the Old view's checks, then the task
+    Map<b32>    *oldsel;     // by folded relative path
+    Region      *trashmem;
+    TrashTask   *trash;
+    b32          trashdlg;   // the check, the plan, then the run
+    b32          suredlg;    // the second confirmation: delete for good
+    b32          trashonly;  // the only copies too
+    i32          trashseen;  // its stage, as last drawn
+    // Continuing Galaxy's partials: the look, then the answer
+    b32          adoptdlg;
+    Slice<i32>   adoptsets;
+    Snapshot    *adoptlib;   // the library the sets index
+    b32          adoptseen;  // looksdone, as last drawn
+    // Choosing the game of a folder matching none
+    b32          aliasdlg;
+    Str          aliasfolder;
+    char         aliassearch[64];
+    b32          aliaswait;  // an alias changed: no queueing until the
+                             //   scan that follows it lands
+    i64          aliasretry; // ticks: when that scan was last started
+    i64          aliasgame;  // the game picked, by id (the library may
+                             //   be rebuilt meanwhile), or 0
+    i32          trashran;   // files it had run, as last drawn
     b32          xfersopen;  // the transfers panel, unfolded
     i32          xfersrows;  // its rows, last frame
     Str          notice;     // the last action's outcome, in words
@@ -372,10 +396,16 @@ static Str cstr(char *s)
 }
 
 // A NUL-terminated copy for ImGui's labels, in the frame arena.
+// A null-terminated copy, for ImGui. s may sit in a scratch copy of the
+// frame arena, where this copy lands on top of it: hence no zeroing, and
+// a move.
 static char *z(Gui *g, Str s)
 {
-    char *r = (char *)alloc<u8>(&g->frame, s.len+1);
-    copybytes(r, s.data, s.len);
+    char *r = (char *)allocbytes(&g->frame, s.len+1);
+    if (s.len) {
+        __builtin_memmove(r, s.data, (uz)s.len);
+    }
+    r[s.len] = 0;
     return r;
 }
 
@@ -563,6 +593,8 @@ static void startscan(Gui *g)
     j.kind = JOB_SCAN;
     j.ref  = lib;
     j.s[0] = g->root;
+    Arena a = g->frame;  // enqueue copies it
+    j.s[3] = rootaliases(&a, &g->config, g->root);
     j.n[3] = g->scangen;
     if (enqueue(g->engine, &g->task.t, POOL_DISK, j)) {
         g->scanning = 1;
@@ -599,7 +631,7 @@ static void viewupdate(Gui *g)
     mk->ignored  = ignoremarks(&g->config, &a);
     mk->verified = loadverified(g->app, &a);
     if (g->q) {
-        mk->queued  = queuemarks(g->q, &a);
+        mk->owned   = queuemarks(g->q, &a);
         g->qchanges = g->q->changes;
     }
     g->verified = mk->verified;
@@ -696,6 +728,10 @@ static void pumpqueue(Gui *g)
     g->verifywait.data += n;
     g->verifywait.len  -= n;
     queuefeed(q);
+    if (looksdone(q) != g->adoptseen) {
+        g->adoptseen = looksdone(q);
+        scheddirty(&g->sched);  // a look ended: the adoption dialog shows it
+    }
     if (q->changes != g->qchanges) {
         g->viewdirty = 1;
         g->qchanges  = q->changes;
@@ -748,7 +784,8 @@ static void swapin(Gui *g, Snapshot *lib, Snapshot *scan)
         iconsfor(&g->icons, g->app, g->frame, &lib->lib);
     }
     release(g->scansnap);
-    g->scansnap = scan;
+    g->scansnap  = scan;
+    g->aliaswait = g->aliaswait && !scan;
     viewupdate(g);
 }
 
@@ -817,9 +854,22 @@ static void guidone(Task *t, JobDone *d)
 }
 
 // A sync, if engine.lock can be had and the session is signed in.
-static void startsyncgui(Gui *g)
+// With names (or once the config says so), every file is named too.
+// The filter a sync resolves files for: the view's.
+static void guisyncfilter(Gui *g, Arena *a, Filter *f)
 {
-    if (syncing(g) || !g->signedin || g->lock<0) {
+    *f = {};
+    Str osnames[] = {"", "windows", "mac", "linux"};
+    for (i32 os = OS_WINDOWS; os <= OS_LINUX; os++) {
+        if (g->filter.os[os]) f->oses = push(a, f->oses, osnames[os]);
+    }
+    f->langs    = g->filter.langs;
+    f->noextras = !g->filter.extras;
+}
+
+static void startsyncgui(Gui *g, b32 names)
+{
+    if (syncing(g) || g->trash || !g->signedin || g->lock<0) {
         return;
     }
     if (!g->syncmem) {
@@ -829,14 +879,8 @@ static void startsyncgui(Gui *g)
     Arena *a = alloc<Arena>(&g->perm);
     *a = newarena(g->syncmem);
     Filter *f = &g->syncfilter;
-    *f = {};
-    Str names[] = {"", "windows", "mac", "linux"};
-    for (i32 os = OS_WINDOWS; os <= OS_LINUX; os++) {
-        if (g->filter.os[os]) f->oses = push(a, f->oses, names[os]);
-    }
-    f->langs    = g->filter.langs;
-    f->noextras = !g->filter.extras;
-    g->sync     = startsync(g->engine, a, g->app->err, f, 0);
+    guisyncfilter(g, a, f);
+    g->sync     = startsync(g->engine, a, g->app->err, f, 0, names || g->config.names);
     g->shown    = {};
     g->shown.on = 1;
     g->lasttick = 0;
@@ -853,6 +897,7 @@ static void syncended(Gui *g)
 }
 
 static void uipicked(Gui *, Str);   // ui.cpp
+static void pumptrash(Gui *);
 static void uicheckroot(Gui *);
 
 // Pump the engine: deliver whatever arrived.
@@ -864,6 +909,7 @@ static void gui_wake(Gui *g)
     }
     while (enginepump(g->engine, 0)) {}
     pumpqueue(g);
+    pumptrash(g);
     if (g->sync && g->sync->t.finished) {
         syncended(g);
         scheddirty(&g->sched);
@@ -1166,6 +1212,22 @@ static void settitle(Gui *g)
 
 static void uiframe(Gui *g);  // ui.cpp
 
+enum : i64 { ALIAS_RETRY = 2000000 };  // us
+
+// After an alias change, the scan that shows it: started again while
+// it couldn't be queued or failed, until one lands (swapin).
+static void pumpalias(Gui *g)
+{
+    if (!g->aliaswait) {
+        return;
+    } else if (!g->root.len || g->rooterr.len) {
+        g->aliaswait = 0;  // nothing to scan, and nothing to queue into
+    } else if (!g->scanning && g->sched.now-g->aliasretry>=ALIAS_RETRY) {
+        g->aliasretry = g->sched.now;
+        startscan(g);
+    }
+}
+
 static void gui_frame(Gui *g)
 {
     Sched *s = &g->sched;
@@ -1181,14 +1243,16 @@ static void gui_frame(Gui *g)
 
     // The progress tick: what a sync or a download shows changes only here
     pumpqueue(g);
+    pumptrash(g);
+    pumpalias(g);
     i64 period = g->focused ? TICK_FOCUSED : TICK_UNFOCUSED;
     b32 ticked = syncing(g) || transferring(g);
     if (ticked && s->now-g->lasttick>=period) {
         if (syncing(g)) {
             g->shown.on    = 1;
             g->shown.stage = g->sync->stage;
-            g->shown.done  = g->sync->nresolved;
-            g->shown.total = g->sync->nwanted;
+            g->shown.done  = g->sync->nresolved + g->sync->nnamed;
+            g->shown.total = g->sync->nwanted + g->sync->nnames;
         }
         if (transferring(g)) {
             tickqueue(g, s->now);
@@ -1232,6 +1296,9 @@ static void gui_frame(Gui *g)
     }
     if (g->lock < 0) {
         schedat(s, g->lockretry, DUE_APP);
+    }
+    if (g->aliaswait && !g->scanning) {
+        schedat(s, g->aliasretry + ALIAS_RETRY, DUE_APP);
     }
     if (g->watching) {
         schedat(s, g->watchuntil, DUE_APP);

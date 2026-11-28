@@ -19,6 +19,10 @@ enum : i32 {
     XFER_MAX  = 6,             // the XFER pool's workers
 };
 
+enum : i64 {
+    QUEUE_VERSION = 1,  // of queue.json: a newer one isn't read
+};
+
 enum : iz {
     QUEUE_RESERVE = (iz)1 << 30,
     QUEUE_COMPACT = (iz)4 << 20,  // compact past this, and twice the last
@@ -45,6 +49,17 @@ struct Verify {
     i64 total;
 };
 
+// A look at Galaxy's partial of a set, before adopting it: the item as
+// JOB_ADOPT found it, its members' notes saying what it found.
+struct AdoptLook {
+    i32  set;
+    u64  job;
+    b32  done;
+    i32  status;   // OUT_ADOPTED, OUT_BLOCKED, OUT_GALAXY, ...
+    Str  err;
+    Item it;
+};
+
 struct QueueTask {
     Task          t;
     App          *app;
@@ -67,6 +82,7 @@ struct QueueTask {
     Str           err;        // queue.json could not be saved
     i32           changes;    // bumped by every outcome, for redraws
     i32           removed;    // items removed with their files, ever
+    Slice<AdoptLook> looks;   // the latest queueadoptlook's
 };
 
 // What adding sets to the queue did, or would do.
@@ -83,6 +99,9 @@ struct AddSum {
     i32 toolong;     // sets refused: a path past the budget
     Str longest;     // the longest such path
     i32 removing;    // sets whose item is still being removed
+    i32 adopted;     // of the new items, those taking over Galaxy's
+    i32 notgalaxy;   // sets to adopt with nothing of Galaxy's
+    i32 guessed;     // sets of games whose folder is only a guess
 };
 
 enum : iz {
@@ -121,6 +140,7 @@ static i32 poolof(i32 kind)
     case JOB_FETCH:    return POOL_XFER;
     case JOB_READBACK:
     case JOB_CHECK:
+    case JOB_ADOPT:
     case JOB_VERIFY:   return POOL_BULK;
     }
     return POOL_DISK;  // discard, finalize, reconcile
@@ -195,6 +215,14 @@ static void compact(QueueTask *q)
         v.note  = clone(&a, v.note);
         vs.data[vs.len++] = v;
     }
+    Slice<AdoptLook> looks = {alloc<AdoptLook>(&a, q->looks.len), 0, q->looks.len};
+    for (iz i = 0; i < q->looks.len; i++) {
+        AdoptLook l = q->looks[i];
+        l.err = clone(&a, l.err);
+        l.it  = copyitem(&a, l.it);
+        looks.data[looks.len++] = l;
+    }
+    q->looks = looks;
     q->err = clone(&a, q->err);
     unreserve(q->app, q->memr);
     q->memr     = r;
@@ -217,6 +245,7 @@ static Str renderqueue(Arena *a, QueueTask *q)
     Buf     b(a);
     JsonOut w = {&b};
     putobject(&w);
+    putintkey(&w, "version", QUEUE_VERSION);
     putstrkey(&w, "root", q->fs->root);
     putintkey(&w, "next", q->next);
     putkey(&w, "paused");
@@ -257,6 +286,30 @@ static i64 leadingid(Str name)
     return i ? n : -1;
 }
 
+// Whether queue.json has an unfinished item writing into folder, as a
+// command without the queue loaded checks before changing an alias.
+// Unreadable counts as yes.
+static b32 queuedinto(App *app, Arena scratch, Str folder)
+{
+    Str src = os_read(app->os, &scratch, queuepath(app, &scratch), (iz)1<<26);
+    if (!src.data) {
+        return 0;
+    }
+    JsonDoc d = jsonparse(&scratch, src);
+    if (!d.ok || d.root->type!=JSON_OBJECT) {
+        return 1;
+    }
+    Json *items = jsonget(d.root, "items");
+    for (iz i = 0; i < jsonlen(items); i++) {
+        Json *it = jsonat(items, i);
+        if (jsonstr(jsonget(it, "state")) != itemstates[I_DONE] &&
+                equalfold(jsonstr(jsonget(it, "folder")), folder)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // Load queue.json, each member's sidecar winning over what it lists.
 // Every unfinished item is reconciled before anything else runs. Null,
 // or why it could not be loaded.
@@ -272,6 +325,8 @@ static Str queueload(QueueTask *q)
         JsonDoc d = jsonparse(&scratch, src);
         if (!d.ok || d.root->type!=JSON_OBJECT) {
             return "queue.json is not valid JSON";
+        } else if (jsonint(jsonget(d.root, "version"), 0) > QUEUE_VERSION) {
+            return "queue.json is from a newer magog";
         }
         Json *items = jsonget(d.root, "items");
         Str   root  = jsonstr(jsonget(d.root, "root"));
@@ -345,27 +400,14 @@ static u8 filecat(View *v, i32 fi)
     if (v->wanted[fi]) {
         return v->cat[fi];
     }
-    LibFile   *f  = &v->lib->files[fi];
-    FileState *fs = v->scan->files + fi;
-    if (!f->resolved || fs->status==FILE_UNKNOWN) {
-        return CAT_UNRESOLVED;
-    } else if (fs->sparse) {
-        return CAT_SUSPECT;
-    }
-    switch (fs->status) {
-    case FILE_OK:      return CAT_OK;
-    case FILE_SIZE:    return CAT_REISSUE;
-    case FILE_PARTIAL: return CAT_GALAXY;
-    case FILE_MISSING: return CAT_NEW;
-    }
-    return CAT_UNRESOLVED;
+    return basecat(&v->lib->files[fi], v->scan->files + fi);
 }
 
 // The item a set would be: its parts to fetch, and those present to
 // check first. Null members if there is nothing to fetch, or it can't be
 // fetched (sum says why). With anyfile, files outside the filter count.
-static Item planitem(Arena *perm, View *v, i32 si, b32 anyfile, i64 now,
-                     AddSum *sum, i64 id, iz budget)
+static Item planitem(Arena *perm, View *v, i32 si, b32 anyfile, b32 adopt,
+                     i64 now, AddSum *sum, i64 id, iz budget)
 {
     Item     r   = {};
     Library *lib = v->lib;
@@ -373,11 +415,12 @@ static Item planitem(Arena *perm, View *v, i32 si, b32 anyfile, i64 now,
     Game    *g   = &lib->games[s->game];
 
     b32 reissue = 0;
+    b32 galaxy  = 0;
     for (i32 k = 0; k < s->nmember; k++) {
         i32 fi = lib->members[s->member+k];
         if (!anyfile && !v->wanted[fi]) continue;
         u8 c = filecat(v, fi);
-        if (c == CAT_GALAXY) {
+        if (c==CAT_GALAXY && !adopt) {
             sum->galaxy++;
             return r;
         } else if (c==CAT_UNRESOLVED || c==CAT_SUSPECT) {
@@ -385,11 +428,22 @@ static Item planitem(Arena *perm, View *v, i32 si, b32 anyfile, i64 now,
             return r;
         }
         reissue |= c == CAT_REISSUE;
+        galaxy  |= c == CAT_GALAXY;
+    }
+    if (adopt && !galaxy) {
+        sum->notgalaxy++;
+        return r;
+    }
+    // No new folder while a stray folder may be the game's
+    GameScan *gs = v->scan->games + s->game;
+    if (!gs->folder && gs->guessed) {
+        sum->guessed++;
+        return r;
     }
 
     r.game   = g->id;
     r.title  = g->title;
-    r.folder = g->slug;
+    r.folder = gs->aliased ? gs->dirname : g->slug;
     r.slug   = g->slug;
     r.setkey = s->key;
     r.added  = now;
@@ -400,12 +454,13 @@ static Item planitem(Arena *perm, View *v, i32 si, b32 anyfile, i64 now,
         if (!anyfile && !v->wanted[fi]) continue;
         u8 c = filecat(v, fi);
         c = c==CAT_OK && reissue ? (u8)CAT_UNVERIFIED : c;
-        if (!fetchable(c) && c!=CAT_UNVERIFIED) {
+        if (!fetchable(c) && c!=CAT_UNVERIFIED && c!=CAT_GALAXY) {
             continue;
         }
         Member m = {};
         m.state     = M_TODO;
         m.check     = c == CAT_UNVERIFIED;
+        m.adopt     = c == CAT_GALAXY;
         m.rec.index = (i32)r.members.len;
         m.rec.game  = g->id;
         m.rec.file  = f->filename;
@@ -504,7 +559,7 @@ static b32 dropqueued(QueueTask *q, Arena *a, Item *it, Slice<Item> more)
     return fetch;
 }
 
-static AddSum queueadd(QueueTask *q, View *v, Slice<i32> sets, b32 anyfile)
+static AddSum addsets(QueueTask *q, View *v, Slice<i32> sets, b32 anyfile, b32 adopt)
 {
     AddSum r   = {};
     i64    now = os_time(q->app->os);
@@ -514,7 +569,7 @@ static AddSum queueadd(QueueTask *q, View *v, Slice<i32> sets, b32 anyfile)
         FileSet *s       = &v->lib->sets[sets[i]];
         Game    *g       = &v->lib->games[s->game];
         i32      refused = r.toolong;
-        Item     it      = planitem(&scratch, v, sets[i], anyfile, now, &r,
+        Item     it      = planitem(&scratch, v, sets[i], anyfile, adopt, now, &r,
                                     q->next, pathbudget(q->fs->faults));
         if (r.toolong != refused) {
             r.longest = clone(&q->mem, r.longest);  // scratch is reset each turn
@@ -558,9 +613,10 @@ static AddSum queueadd(QueueTask *q, View *v, Slice<i32> sets, b32 anyfile)
             r.files    += !m->check && !waits;
             r.bytes    += m->check||waits ? 0 : m->rec.bytes;
         }
-        r.checks += checks;
-        it.state  = it.state==I_QUEUED && checks ? I_CHECKING : it.state;
+        r.checks  += checks;
+        it.state   = it.state==I_QUEUED && checks ? I_CHECKING : it.state;
         r.blocked += it.state == I_BLOCKED;
+        r.adopted += itemadopted(&it);
         r.items++;
         if (!v->scan->games[s->game].folder) {
             fsnewdir(q->fs, it.folder);
@@ -577,6 +633,18 @@ static AddSum queueadd(QueueTask *q, View *v, Slice<i32> sets, b32 anyfile)
     return r;
 }
 
+static AddSum queueadd(QueueTask *q, View *v, Slice<i32> sets, b32 anyfile)
+{
+    return addsets(q, v, sets, anyfile, 0);
+}
+
+// Continue Galaxy's partials of these sets in magog: whole sets, Galaxy's
+// files checked and taken over before anything is fetched.
+static AddSum queueadopt(QueueTask *q, View *v, Slice<i32> sets)
+{
+    return addsets(q, v, sets, 1, 1);
+}
+
 
 // Applying outcomes
 
@@ -584,6 +652,15 @@ static void block(QueueTask *q, Item *it, Str why)
 {
     it->state = I_BLOCKED;
     it->why   = clone(&q->mem, why.len ? why : Str{"needs you"});
+}
+
+// Galaxy is running where the item writes: look again in a while.
+static void galaxyhold(QueueTask *q, Item *it, Str why)
+{
+    it->unheld   = it->state==I_HELD ? it->unheld : it->state;
+    it->state    = I_HELD;
+    it->heldtill = os_time(q->app->os) + GALAXY_POLL;
+    it->why      = clone(&q->mem, why.len ? why : Str{"waiting for Galaxy to close"});
 }
 
 static void memberfail(QueueTask *q, Member *m, Str why)
@@ -665,12 +742,16 @@ static void fetchdone(QueueTask *q, Item *it, Member *m, JobDone *d)
         memberfail(q, m, err);
         break;
     case OUT_HELD:
+        it->unheld   = it->state==I_HELD ? it->unheld : it->state;
         it->state    = I_HELD;
         it->heldtill = m->rec.heldtill;
         it->why      = clone(&q->mem, err);
         break;
     case OUT_BLOCKED:
         block(q, it, err);
+        break;
+    case OUT_GALAXY:
+        galaxyhold(q, it, err);
         break;
     case OUT_SPACE:
         block(q, it, err.len ? err : Str{"not enough free space"});
@@ -698,6 +779,7 @@ static void readbackdone(QueueTask *q, Item *it, Member *m, JobDone *d)
     case OUT_STAGED:    m->state = M_STAGED; m->note = {}; break;
     case OUT_BADCHUNKS: m->state = M_TODO;   break;
     case OUT_BLOCKED:   block(q, it, d->out.err); break;
+    case OUT_GALAXY:    galaxyhold(q, it, d->out.err); break;
     default:            memberfail(q, m, d->out.err);
     }
 }
@@ -714,6 +796,10 @@ static void discarddone(QueueTask *q, Item *it, Member *m, JobDone *d)
     }
     if (d->out.status==OUT_DISCARDED || d->out.stopped) {
         m->discard = d->out.stopped;
+        return;
+    } else if (d->out.status == OUT_GALAXY) {
+        m->discard = 1;
+        galaxyhold(q, it, d->out.err);
         return;
     }
     // Never fetched over what was to go: it waits on the user, and a
@@ -748,6 +834,35 @@ static void checkdone(QueueTask *q, Item *it, JobDone *d)
     it->state = I_QUEUED;
 }
 
+static void adoptdone(QueueTask *q, Item *it, JobDone *d)
+{
+    if (d->out.stopped) {
+        return;  // looked at again later
+    } else if (d->out.status == OUT_GALAXY) {
+        galaxyhold(q, it, d->out.err);
+        return;
+    }
+    Arena scratch = qscratch(q);
+    Item *got     = outitem(&scratch, it, d->out.data, 0);
+    if (!got || d->out.status!=OUT_ADOPTED) {
+        // Nothing taken: it stays to adopt, after the user
+        Str why = d->out.err.len ? d->out.err : Str{"could not take over Galaxy's partial"};
+        block(q, it, why);
+        return;
+    }
+    for (iz k = 0; k < it->members.len; k++) {
+        Member *m = it->members.data + k;
+        if (m->adopt) {
+            m->adopt = 0;
+            m->state = got->members[k].state;
+            m->kept  = got->members[k].kept;
+            m->note  = clone(&q->mem, got->members[k].note);
+            m->rec   = copyrec(&q->mem, got->members[k].rec);
+        }
+    }
+    it->state = I_QUEUED;
+}
+
 static void finalizedone(QueueTask *q, Item *it, JobDone *d)
 {
     Arena scratch = qscratch(q);
@@ -759,6 +874,9 @@ static void finalizedone(QueueTask *q, Item *it, JobDone *d)
         return;  // finishes from its plan next time
     }
     switch (d->out.status) {
+    case OUT_GALAXY:
+        galaxyhold(q, it, d->out.err);
+        break;
     case OUT_DONE: {
         it->state = I_DONE;
         it->why   = {};
@@ -782,13 +900,18 @@ static void finalizedone(QueueTask *q, Item *it, JobDone *d)
             if (!g->changed) {
                 continue;
             }
+            if (m->rec.adopted) {
+                // Galaxy's, never discarded: the user decides
+                block(q, it, ADOPTED_CHANGED);
+                continue;
+            }
             m->discard   = m->state == M_STAGED;
             m->state     = M_TODO;
             m->rec.bytes = g->rec.bytes;
             m->rec.md5   = clone(&q->mem, g->rec.md5);
             m->note      = "GOG changed this file: fetching the new one";
         }
-        it->state = I_QUEUED;
+        it->state = it->state==I_BLOCKED ? I_BLOCKED : I_QUEUED;
         break;
     case OUT_BLOCKED:
         block(q, it, d->out.err);
@@ -801,6 +924,10 @@ static void finalizedone(QueueTask *q, Item *it, JobDone *d)
 
 static void reconciledone(QueueTask *q, Item *it, JobDone *d)
 {
+    if (d->out.status == OUT_GALAXY) {
+        galaxyhold(q, it, d->out.err);  // reconciled once it may write
+        return;
+    }
     it->reconcile = 0;
     Arena scratch = qscratch(q);
     Item *got     = d->out.status==OUT_RECONCILED ? outitem(&scratch, it, d->out.data, 0) : 0;
@@ -861,6 +988,20 @@ static void queuedone(Task *t, JobDone *d)
             return verifydone(q, v, d);
         }
     }
+    for (iz i = 0; i < q->looks.len; i++) {
+        AdoptLook *l = q->looks.data + i;
+        if (l->job == d->id) {
+            Arena scratch = qscratch(q);
+            Item *got     = outitem(&scratch, &l->it, d->out.data, 0);
+            l->job    = 0;
+            l->done   = 1;
+            l->status = d->out.stopped ? OUT_FAILED : d->out.status;
+            l->err    = clone(&q->mem, d->out.err.len ? d->out.err :
+                                       d->out.stopped ? Str{"stopped"} : Str{});
+            l->it     = got ? copyitem(&q->mem, *got) : l->it;
+            return;
+        }
+    }
     for (iz i = 0; i < q->items.len; i++) {
         Item *it = q->items.data + i;
         if (it->job == d->id) {
@@ -868,6 +1009,7 @@ static void queuedone(Task *t, JobDone *d)
             q->dirty = 1;
             switch (d->kind) {
             case JOB_CHECK:     return checkdone(q, it, d);
+            case JOB_ADOPT:     return adoptdone(q, it, d);
             case JOB_FINALIZE:  return finalizedone(q, it, d);
             case JOB_RECONCILE: return reconciledone(q, it, d);
             }
@@ -894,6 +1036,45 @@ static void queuedone(Task *t, JobDone *d)
 
 // The pump
 
+// What magog owns in a folder's !Temp, as foreigntemp takes it: every
+// file the folder's items recorded, and the names of files their running
+// jobs (and the one starting) may create before their IDs come back; or
+// "*" (nothing) if too many to say.
+static Str ownedin(QueueTask *q, Arena *a, Str folder, Member *starting)
+{
+    Buf b(a);
+    for (iz i = 0; i < q->items.len; i++) {
+        Item *it = q->items.data + i;
+        if (it->gone || !equalfold(it->folder, folder)) {
+            continue;
+        }
+        for (iz k = 0; k < it->members.len; k++) {
+            Member *m     = it->members.data + k;
+            Rec    *r     = &m->rec;
+            FileId ids[3] = {r->part, r->statefile, r->staged};
+            if ((m->job || m==starting) && !r->adopted && !m->adopt) {
+                print(&b, "n:");
+                print(&b, it->slug);
+                putbyte(&b, '/');
+                print(&b, r->file);
+                putbyte(&b, '\n');
+            }
+            // An adopted member's files are Galaxy's too, which it may
+            // resume: while Galaxy runs, they keep the folder held
+            for (i32 n = 0; n < 3 && !r->adopted && !m->adopt; n++) {
+                if (ids[n].ok) {
+                    alignas(16) byte mem[64];
+                    Arena t = {mem, mem+countof(mem)};
+                    print(&b, idstr(&t, ids[n]));
+                    putbyte(&b, '\n');
+                }
+            }
+        }
+    }
+    Str r = finish(&b);
+    return r.len > JOB_BYTES/2 ? Str{"*"} : r;
+}
+
 // Start a job for an item, or one member of it. 0 if the pool is full.
 static u64 qstart(QueueTask *q, Item *it, Member *m, i32 kind, i64 n0)
 {
@@ -906,6 +1087,7 @@ static u64 qstart(QueueTask *q, Item *it, Member *m, i32 kind, i64 n0)
         s.s[0] = it->folder;
         s.s[1] = it->slug;
     }
+    s.s[2] = ownedin(q, &scratch, it->folder, m);
     s.ref = newblob(q->app, m ? renderrec(&scratch, &m->rec) : renderitem(&scratch, it, 1));
     if (!s.ref) {
         return 0;
@@ -967,7 +1149,11 @@ static void feedremove(QueueTask *q, Item *it)
         b32 own = m->state!=M_KEEP && m->state!=M_PLACED &&
                   (r->part.ok || r->statefile.ok || r->staged.ok ||
                    (r->dirs.len && !sh));
-        if (own) {
+        if (own && r->adopted) {
+            // Galaxy's: left for it to finish, with a valid .state
+            r->part = r->statefile = r->staged = {};
+            r->dirs = {};
+        } else if (own) {
             left = 1;
             m->discard = 1;
             if (!qstart(q, it, m, JOB_DISCARD, sh)) {
@@ -1001,7 +1187,7 @@ static void settle(QueueTask *q, Item *it)
         nready += s==M_STAGED || s==M_KEEP || s==M_PLACED;
     }
     if (it->job) {
-        it->state = it->jobkind==JOB_CHECK    ? I_CHECKING :
+        it->state = it->jobkind==JOB_CHECK || it->jobkind==JOB_ADOPT ? I_CHECKING :
                     it->jobkind==JOB_FINALIZE ? I_FINALIZING : it->state;
     } else if (memberjobs(it)) {
         it->state = I_ACTIVE;
@@ -1063,32 +1249,44 @@ static void queuefeed(QueueTask *q)
 
     for (iz i = 0; i < q->items.len; i++) {
         Item *it = q->items.data + i;
-        if (it->removing) {
+        if (it->state==I_HELD && now<it->heldtill) {
+            continue;  // removing too: waits for Galaxy likewise
+        } else if (it->removing) {
+            if (it->state == I_HELD) {
+                // A hold isn't a state removal decides on: a blocked or
+                // failed item is still discarded, never finished
+                it->state = it->unheld;
+            }
             feedremove(q, it);
             continue;
         } else if (it->job || it->state==I_DONE || it->state==I_FAILED ||
                    it->state==I_BLOCKED) {
             continue;
-        } else if (it->reconcile) {
-            qstart(q, it, 0, JOB_RECONCILE, 0);
-            continue;
-        } else if (it->state==I_HELD && now<it->heldtill) {
-            continue;
         } else if (it->state == I_HELD) {
             it->state = I_QUEUED;
             it->why   = {};
         }
-        if (q->paused || it->paused) {
+        if (it->reconcile) {
+            qstart(q, it, 0, JOB_RECONCILE, 0);
+            continue;
+        } else if (q->paused || it->paused) {
             settle(q, it);
             continue;
         }
 
-        b32 check = 0, fail = 0;
+        b32 check = 0, fail = 0, adopt = 0;
         for (iz k = 0; k < it->members.len; k++) {
             check |= it->members[k].check;
+            adopt |= it->members[k].adopt;
             fail  |= it->members[k].state == M_FAILED;
         }
-        if (check) {
+        if (adopt) {
+            if (!memberjobs(it)) {
+                qstart(q, it, 0, JOB_ADOPT, 0);
+            }
+            settle(q, it);
+            continue;
+        } else if (check) {
             if (!memberjobs(it)) {
                 qstart(q, it, 0, JOB_CHECK, 0);
             }
@@ -1291,6 +1489,57 @@ static i32 queuecleardone(QueueTask *q)
     return n;
 }
 
+// Look at Galaxy's partials of these sets, changing nothing: each look
+// ends in q->looks. 0 if none could start.
+static i32 queueadoptlook(QueueTask *q, View *v, Slice<i32> sets)
+{
+    for (iz i = 0; i < q->looks.len; i++) {
+        if (q->looks[i].job) {
+            stopjob(q->e, q->looks[i].job, STOP_USER);
+        }
+    }
+    q->looks = {};
+    i32 n    = 0;
+    i64 now  = os_time(q->app->os);
+    for (iz i = 0; i < sets.len; i++) {
+        Arena  scratch = qscratch(q);
+        AddSum sum     = {};
+        Item   it      = planitem(&scratch, v, sets[i], 1, 1, now, &sum, q->next,
+                                  pathbudget(q->fs->faults));
+        if (!it.members.len) {
+            continue;
+        }
+        JobSpec s = {};
+        s.kind = JOB_ADOPT;
+        s.fs   = q->fs;
+        s.n[0] = 1;
+        s.ref  = newblob(q->app, renderitem(&scratch, &it, 1));
+        if (!s.ref) {
+            continue;
+        }
+        AdoptLook l = {};
+        l.set = sets[i];
+        l.it  = copyitem(&q->mem, it);
+        l.job = enqueue(q->e, &q->t, POOL_BULK, s);
+        release(s.ref);
+        if (l.job) {
+            q->looks = push(&q->mem, q->looks, l);
+            n++;
+        }
+    }
+    q->changes++;
+    return n;
+}
+
+// Whether every look has ended.
+static b32 looksdone(QueueTask *q)
+{
+    for (iz i = 0; i < q->looks.len; i++) {
+        if (!q->looks[i].done) return 0;
+    }
+    return 1;
+}
+
 // Verify a file in place against GOG's MD5. 0 if BULK is full.
 static b32 queueverify(QueueTask *q, Str path, Str md5, Str title)
 {
@@ -1398,6 +1647,8 @@ static AllowCheck allowcheck(App *app, Arena scratch, LibConfig *lc, Library *li
 // What the view needs to know of the queue, Ignore and Verify
 
 // The files unfinished items hold, as view.cpp's Marks key them.
+// The identities of files magog owns in !Temp: what unfinished items
+// recorded, as Marks.owned takes them.
 static Map<b32> *queuemarks(QueueTask *q, Arena *perm)
 {
     Map<b32> *r = 0;
@@ -1407,7 +1658,13 @@ static Map<b32> *queuemarks(QueueTask *q, Arena *perm)
             continue;
         }
         for (iz k = 0; k < it->members.len; k++) {
-            *upsert(&r, filemark(perm, it->game, it->members[k].rec.file), perm) = 1;
+            Rec   *rec    = &it->members[k].rec;
+            FileId ids[2] = {rec->part, rec->staged};
+            for (i32 n = 0; n < 2; n++) {
+                if (ids[n].ok) {
+                    *upsert(&r, idstr(perm, ids[n]), perm) = 1;
+                }
+            }
         }
     }
     return r;

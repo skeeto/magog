@@ -30,6 +30,8 @@ static void       openaction(Gui *, Slice<i32>);
 static void       openallow(Gui *);
 static void       openconfirm(Gui *, Slice<i32>, b32);
 static Slice<i32> rowsets(Gui *, Arena *, Row *);
+static Slice<i32> rowgalaxy(Gui *, Arena *, Row *);
+static void       openadopt(Gui *, Slice<i32>);
 static void       rowverify(Gui *, Row *);
 static Slice<i32> rowlocal(Gui *, Arena *, Row *);
 static Str        rowignorekey(Gui *, Arena *, Row *);
@@ -277,7 +279,9 @@ static void uicheckroot(Gui *g)
     Str marker = join(&a, root, ".magog-fixture");
     Str data   = slashes(foldcase(&a, g->app->datadir));
     Str froot  = slashes(foldcase(&a, root));
-    if (!os_stat(g->os, a, root).isdir) {
+    if (root.len > ROOT_BYTES) {
+        g->rooterr = "This folder's path is too long for magog: choose another.";
+    } else if (!os_stat(g->os, a, root).isdir) {
         Buf b(&g->perm, 64 + root.len);
         print(&b, root);
         print(&b, " is not available. Showing the library without it.");
@@ -300,7 +304,8 @@ static void uipicked(Gui *g, Str path)
                TONE_AMBER);
         return;
     }
-    g->root = scanroot(&g->perm, clone(&g->perm, path));
+    g->root   = scanroot(&g->perm, clone(&g->perm, path));
+    g->oldsel = 0;  // its paths are this folder's
     uicheckroot(g);
     if (!g->rootforced && !g->rooterr.len && !g->config.err.len) {
         // The picked folder goes first, keeping its entry (and what it
@@ -486,6 +491,171 @@ static Slice<i32> currentgames(Gui *g)
 
 // The primary action's label for the current view, and whether it
 // would do anything.
+static void notice(Gui *, Str, i32);
+
+
+// Recycling and deleting old installers
+
+// An Old row a checkbox can pick: not Old?, never a sparse file.
+static b32 oldcheckable(OldRow *o)
+{
+    return o->kind!=OLD_MAYBE && !o->suspect;
+}
+
+static Str oldkey(Arena *a, View *v, OldRow *o)
+{
+    return foldcase(a, oldrel(a, v->scan, o));
+}
+
+static b32 oldselected(Gui *g, OldRow *o)
+{
+    Arena a  = g->frame;
+    b32  *on = upsert(&g->oldsel, oldkey(&a, &g->view, o), 0);
+    return on && *on && oldcheckable(o);
+}
+
+static void oldselect(Gui *g, OldRow *o, b32 on)
+{
+    Arena a   = g->frame;
+    Str   key = oldkey(&a, &g->view, o);
+    b32  *v   = upsert(&g->oldsel, key, 0);
+    if (!v) {
+        v = upsert(&g->oldsel, clone(&g->perm, key), &g->perm);
+    }
+    *v = on;
+}
+
+// The checked Old rows among the listed games, as relative paths.
+static Slice<Str> oldpicked(Gui *g, Arena *a, Slice<i32> games)
+{
+    View      *v      = &g->view;
+    b32       *listed = alloc<b32>(a, v->lib->games.len);
+    Slice<Str> r      = {};
+    for (iz i = 0; i < games.len; i++) {
+        listed[games[i]] = 1;
+    }
+    for (iz i = 0; i < v->old.len; i++) {
+        OldRow *o = v->old.data + i;
+        if (listed[o->game] && oldselected(g, o)) {
+            r = push(a, r, oldrel(a, v->scan, o));
+        }
+    }
+    return r;
+}
+
+static b32 cantrash(Gui *g)
+{
+    return g->hasview && g->signedin && g->lock>=0 && g->q && g->fs &&
+           !g->trash && !syncing(g);
+}
+
+// Check these files with GOG, then show what recycling (or deleting)
+// them would do.
+static void opentrash(Gui *g, Slice<Str> rels, b32 del)
+{
+    if (!rels.len || !cantrash(g)) {
+        return;
+    }
+    if (!g->trashmem) {
+        g->trashmem = os_reserve(g->os, (iz)1<<30);
+        if (!g->trashmem) return;
+    }
+    Arena *a = alloc<Arena>(&g->perm);
+    *a = newarena(g->trashmem);  // the last check's memory, again
+    Slice<Str> paths = {};
+    for (iz i = 0; i < rels.len; i++) {
+        paths = push(a, paths, clone(a, rels[i]));
+    }
+    Filter *f = alloc<Filter>(a);
+    guisyncfilter(g, a, f);
+    Marks *mk = alloc<Marks>(a);
+    mk->ignored  = ignoremarks(&g->config, a);
+    mk->verified = loadverified(g->app, a);
+    mk->owned    = queuemarks(g->q, a);
+    g->trash     = starttrash(g->engine, a, g->fs, g->app->err, f, &g->filter, mk,
+                              &g->view, paths, del, 1,
+                              rootaliases(a, &g->config, g->root));
+    g->trashonly = 0;
+    g->trashseen = -1;
+    g->trashran  = 0;
+    g->trashdlg  = 1;
+    g->suredlg   = 0;
+    scheddirty(&g->sched);
+}
+
+// Move the check along, and report once it's over.
+static void pumptrash(Gui *g)
+{
+    TrashTask *t = g->trash;
+    if (!t || g->quit) {
+        return;
+    }
+    if (!g->trashdlg && t->stage<TR_READY) {
+        t->cancel = 1;  // ends at the plan, or now if stuck on a full pool
+    }
+    trashstep(t);
+    if (t->stage==TR_READY && (!g->trashdlg || t->cancel)) {
+        trashcancel(t);  // closed while checking
+    }
+    // Its jobs move it along inside the engine's pump, too
+    i32 ran = t->nrecycled + t->ndeleted + t->nnuked + t->nfailed;
+    if (t->stage==g->trashseen && ran==g->trashran) {
+        return;
+    }
+    g->trashseen = t->stage;
+    g->trashran  = ran;
+    scheddirty(&g->sched);
+    if (t->stage != TR_DONE) {
+        return;
+    }
+    Arena a = g->frame;
+    g->trashseen = -1;
+    g->trashran  = 0;
+    if (t->fail.data) {
+        notice(g, concat(&a, "Nothing changed: ", t->fail), TONE_BAD);
+    } else if (ran) {
+        Buf b(&a, 256);
+        if (t->nrecycled) {
+            print(&b, "Recycled ");
+            print(&b, (i64)t->nrecycled);
+            print(&b, t->nrecycled==1 ? Str(" file") : Str(" files"));
+        }
+        if (t->ndeleted + t->nnuked) {
+            print(&b, b.len ? Str(", deleted ") : Str("Deleted "));
+            print(&b, (i64)(t->ndeleted + t->nnuked));
+            print(&b, " for good");
+        }
+        if (t->nrecycled + t->ndeleted + t->nnuked) {
+            print(&b, " (");
+            printsize(&b, t->bytes);
+            putbyte(&b, ')');
+        }
+        if (t->nfailed) {
+            print(&b, b.len ? Str(", ") : Str(""));
+            print(&b, (i64)t->nfailed);
+            print(&b, " failed");
+            for (iz i = 0; i < t->plan.files.len; i++) {
+                TrashFile *f = t->plan.files.data + i;
+                if (f->result>=0 && f->result!=TRASH_OK && f->result!=TRASH_NUKED) {
+                    print(&b, ": ");
+                    print(&b, f->err.len ? f->err : Str("it could not be removed"));
+                    break;
+                }
+            }
+        }
+        if (t->nnuked) {
+            print(&b, " \xc2\xb7 the Recycle Bin deleted some at once");
+        }
+        notice(g, finish(&b), t->nfailed||t->nnuked ? TONE_AMBER : TONE_OK);
+        g->oldsel = 0;
+    }
+    g->trash    = 0;
+    g->trashdlg = 0;
+    g->suredlg  = 0;
+    g->freebytes = os_diskfree(g->os, a, g->root);
+    startbuild(g);  // the check refreshed the cache, and the folder changed
+}
+
 static Str actionlabel(Gui *g, Slice<i32> games, b32 *enabled)
 {
     Arena *a = &g->frame;
@@ -506,7 +676,13 @@ static Str actionlabel(Gui *g, Slice<i32> games, b32 *enabled)
         printsize(&b, s.bytes);
         *enabled = s.sets > 0;
     } else if (g->tab == VIEW_OLD) {
-        print(&b, ICON_TRASH "  Recycle selected\xe2\x80\xa6");
+        // From the frame arena itself: oldselected takes scratch copies
+        // of it, which would overlap a copy's allocations
+        iz n = oldpicked(g, a, games).len;
+        print(&b, ICON_TRASH "  Recycle ");
+        print(&b, (i64)n);
+        print(&b, " selected\xe2\x80\xa6");
+        *enabled = n>0 && cantrash(g);
     } else {
         ActionSum s = selectionsum(g, games);
         print(&b, ICON_DOWNLOAD "  Download ");
@@ -531,7 +707,7 @@ static void uitoolbar(Gui *g, Slice<i32> games)
         b32 can = g->signedin && g->lock>=0;
         ImGui::BeginDisabled(!can);
         if (ImGui::Button(ICON_SYNC "  Sync")) {
-            startsyncgui(g);
+            startsyncgui(g, 0);
         }
         ImGui::EndDisabled();
         tooltip(!g->signedin ? Str("Sign in to sync")
@@ -542,11 +718,12 @@ static void uitoolbar(Gui *g, Slice<i32> games)
     if (g->hasview) {
         b32 enabled = 0;
         Str label   = actionlabel(g, games, &enabled);
-        if (primarybutton(g, z(g, label), enabled && g->tab!=VIEW_OLD)) {
+        if (primarybutton(g, z(g, label), enabled)) {
             openaction(g, games);
         }
-        tooltip(writable(g) ? Str("Confirm, then download (Ctrl+D)")
-                            : Str("Read-only: shows what it would do (Ctrl+D)"));
+        tooltip(g->tab==VIEW_OLD ? Str("Check with GOG, then confirm (Ctrl+D)")
+                : writable(g) ? Str("Confirm, then download (Ctrl+D)")
+                : Str("Read-only: shows what it would do (Ctrl+D)"));
     }
     if (queuepausable(g->q)) {
         ImGui::SameLine();
@@ -648,6 +825,70 @@ static void uitabs(Gui *g)
     }
     g->tabforce = 0;
     ImGui::EndTabBar();
+}
+
+// Old verdicts wait for every download's name: the Old view starts a
+// sync that names them (once; Try again after a failure) and says how
+// it goes.
+static void uioldbanner(Gui *g)
+{
+    Library *lib = &g->libsnap->lib;
+    if (!syncing(g) && g->signedin && g->lock>=0 && !g->namesasked) {
+        g->namesasked = 1;
+        if (!g->config.names) {
+            g->config.names = 1;
+            saveconfig(g->app, g->frame, g->config);
+        }
+        startsyncgui(g, 1);
+    }
+
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    f32    w = ImGui::GetContentRegionAvail().x;
+    f32    h = ImGui::GetFrameHeight() + px(g, 6);
+    dl->AddRectFilled(p, ImVec2(p.x+w, p.y+h), g->pal->stripe, px(g, 4));
+    ImGui::SetCursorScreenPos(ImVec2(p.x+px(g, 8), p.y+px(g, 3)));
+    ImGui::AlignTextToFramePadding();
+    Arena a = g->frame;
+    Buf   b(&a, 160);
+    print(&b, ICON_HISTORY "  ");
+    if (syncing(g)) {
+        print(&b, "Naming every download to judge old files");
+        if (g->shown.total) {
+            print(&b, " \xc2\xb7 ");
+            print(&b, (i64)g->shown.done);
+            print(&b, " / ");
+            print(&b, (i64)g->shown.total);
+        }
+        text(finish(&b));
+        if (g->shown.total) {
+            ImGui::SameLine(w - px(g, 200));
+            progressbar(g, px(g, 190), (f64)g->shown.done/(f64)g->shown.total, 0, 0);
+        }
+    } else if (!g->signedin) {
+        print(&b, "Old? until every download has a name: sign in to finish");
+        text(finish(&b));
+    } else {
+        iz n = lib->unnamed + lib->missing;
+        if (lib->gone > GONE_MAX) {
+            print(&b, "GOG won't name ");
+            print(&b, (i64)lib->gone);
+            print(&b, " downloads, so old files stay Old?");
+        } else if (n) {
+            print(&b, (i64)n);
+            print(&b, n==1 ? Str(" download couldn't be named, so old files stay Old?")
+                           : Str(" downloads couldn't be named, so old files stay Old?"));
+        } else {
+            print(&b, "The library listing is incomplete, so old files stay Old?");
+        }
+        text(finish(&b));
+        ImGui::SameLine(w - px(g, 110));
+        if (ImGui::Button("Try again")) {
+            g->namesasked = 0;
+        }
+    }
+    ImGui::SetCursorScreenPos(ImVec2(p.x, p.y+h+px(g, 4)));
+    ImGui::Dummy(ImVec2(0, 0));
 }
 
 static void uibanner(Gui *g)
@@ -978,6 +1219,11 @@ static void filerow(Gui *g, Row *r)
             print(&b, (i64)fs->partial.done);
             putbyte(&b, '/');
             print(&b, (i64)fs->partial.chunks);
+            if (fs->partial.started) {
+                print(&b, ", ");
+                print(&b, (i64)fs->partial.started);
+                print(&b, " in progress");
+            }
             putbyte(&b, ')');
         }
     } else {
@@ -985,7 +1231,7 @@ static void filerow(Gui *g, Row *r)
     }
     if (c==CAT_OK && g->verified && f->resolved) {
         Str root = g->fs ? g->fs->root : g->root;
-        Str rel  = concat(&a, concat(&a, lib->games[f->game].slug, "/"), f->filename);
+        Str rel  = filerel(&a, lib, v->scan, r->file);
         Verified *vr = upsert(&g->verified, verifykey(&a, root, rel, fs->size, fs->mtime), 0);
         if (vr && equalfold(vr->md5, f->md5)) {
             print(&b, " \xc2\xb7 verified ");
@@ -1023,21 +1269,49 @@ static void oldrow(Gui *g, Row *r)
         ImGui::TableSetColumnIndex(COL_STATUS);
         vcenter(g, smallline(g));
         pushsmall(g);
-        textcolor("no matching game", g->pal->dim);
-        popfont();
+        Guess *gu = strayguess(v->scan, v->scan->strays[r->index]);
+        if (gu) {
+            Str t = concat(&a, "holds files of ", lib->games[gu->game].title);
+            textcolor(t, g->pal->tone[TONE_AMBER]);
+            popfont();
+            tooltip("Downloads for that game wait until you answer: right-click to confirm");
+        } else {
+            textcolor("no matching game", g->pal->dim);
+            popfont();
+        }
         return;
     }
     OldRow  *o  = &v->old[r->index];
-    OldFile *of = &v->scan->games[o->game].old[o->index];
+    OldFile *of = oldfile(v->scan, o);
+    if (oldcheckable(o)) {
+        ImGui::TableSetColumnIndex(COL_CHECK);
+        vcenter(g, ImGui::GetFrameHeight());
+        b32 on = oldselected(g, o);
+        if (checkbox("##old", &on)) {
+            oldselect(g, o, on);
+        }
+        ImGui::TableSetColumnIndex(COL_TITLE);
+        vcenter(g, ImGui::GetTextLineHeight());
+    }
     text(lib->games[o->game].title);
     ImGui::SameLine();
     ImGui::PushFont(g->fonts.mono, smallsize(g));
-    textcolor(of->name, g->pal->dim);
+    Str shown = of->sub.len ? concat(&a, concat(&a, of->sub, "/"), of->name) : of->name;
+    shown = of->dir.len ? concat(&a, concat(&a, of->dir, "/"), shown) : shown;
+    textcolor(shown, g->pal->dim);
     ImGui::PopFont();
     ImGui::TableSetColumnIndex(COL_STATUS);
     vcenter(g, smallline(g) + 2*px(g, 2));
-    i32 tone = o->kind==OLD_SUPERSEDED ? TONE_OLD : o->kind==OLD_ONLYCOPY ? TONE_AMBER : TONE_DIM;
+    i32 tone = o->kind==OLD_SUPERSEDED ? TONE_OLD
+             : o->kind==OLD_ONLYCOPY   ? TONE_AMBER
+             : o->kind==OLD_ARCHIVED   ? TONE_UPDATE
+             : TONE_DIM;
     pill(g, oldnames[o->kind], tone);
+    if (o->suspect) {
+        ImGui::SameLine();
+        pill(g, "Suspect", TONE_BAD);
+        tooltip("A sparse file, not a whole installer: magog never offers to recycle it");
+    }
     ImGui::TableSetColumnIndex(COL_FETCH);
     vcenter(g, ImGui::GetTextLineHeight());
     textcolor(sizestr(&a, of->size), g->pal->dim);
@@ -1048,9 +1322,134 @@ static void oldrow(Gui *g, Row *r)
     textcolor(finish(&b), g->pal->dim);
 }
 
+// Confirm a folder of the library as a game's, or with game 0 forget
+// that, then scan again.
+static void setalias(Gui *g, Str folder, i64 game)
+{
+    if (g->lock<0 || g->config.err.len || !g->root.len) {
+        notice(g, "Another magog holds the data folder: try again later.", TONE_AMBER);
+        return;
+    }
+    if (game) {
+        // Only a real folder, by its name on disk, and never a link
+        Arena   a = g->frame;
+        Dirent *e = 0;
+        for (Dirent *d = os_list(g->os, &a, g->root); d; d = d->next) {
+            if (d->isdir && equalfold(d->name, folder)) e = d;
+        }
+        if (!e || e->reparse || !safename(e->name)) {
+            notice(g, "That folder is a link or an unusual name: magog won't use it.", TONE_BAD);
+            return;
+        }
+        folder = e->name;
+    }
+    // An unfinished download into the folder keeps writing there: an
+    // alias it was planned by stays until it's done or removed
+    for (iz i = 0; g->q && i < g->q->items.len; i++) {
+        Item *it = g->q->items.data + i;
+        if (!it->gone && it->state!=I_DONE && equalfold(it->folder, folder)) {
+            notice(g, "Downloads are queued into that folder: finish or remove them first.",
+                   TONE_AMBER);
+            return;
+        }
+    }
+    Config c     = g->config;
+    b32    found = 0;
+    c.libs = {};
+    for (iz i = 0; i <= g->config.libs.len; i++) {
+        LibConfig l = {};
+        if (i < g->config.libs.len) {
+            l = g->config.libs[i];
+        } else if (found) {
+            break;
+        } else {
+            l.root = g->root;  // not in the config yet: a read-only entry
+        }
+        if (sameroot(l.root, g->root)) {
+            found = 1;
+            Slice<Alias> as = {};
+            for (iz k = 0; k < l.aliases.len; k++) {
+                if (!equalfold(l.aliases[k].folder, folder)) {
+                    as = push(&g->perm, as, l.aliases[k]);
+                }
+            }
+            if (game && !aliasroom(as, folder)) {
+                notice(g, "Too many folder aliases: remove some in Settings.", TONE_BAD);
+                return;
+            } else if (game) {
+                Alias al = {};
+                al.folder = clone(&g->perm, folder);
+                al.game   = game;
+                as = push(&g->perm, as, al);
+            }
+            l.aliases = as;
+        }
+        c.libs = push(&g->perm, c.libs, l);
+    }
+    if (!saveconfig(g->app, g->frame, c)) {
+        notice(g, "Could not save config.json.", TONE_BAD);
+        return;
+    }
+    g->config = c;
+    notice(g, game ? Str("Saved: the folder is the game's from now on.")
+                   : Str("Removed: the folder matches no game again."), TONE_DIM);
+    g->aliaswait  = 1;  // until a scan of the new config lands
+    g->aliasretry = g->sched.now;
+    startscan(g);
+}
+
+static void openalias(Gui *g, Str folder)
+{
+    g->aliasfolder    = clone(&g->perm, folder);
+    g->aliassearch[0] = 0;
+    g->aliasgame      = 0;
+    g->aliasdlg       = 1;
+}
+
+// A stray folder's menu: the guess or the likeliest games, or a picker.
+static void straymenu(Gui *g, Row *r)
+{
+    if (!ImGui::BeginPopupContextItem("row")) {
+        return;
+    }
+    View    *v      = &g->view;
+    Library *lib    = v->lib;
+    Arena   *a      = &g->frame;  // its allocations stay put
+    Str      folder = v->scan->strays[r->index];
+    Guess   *gu     = strayguess(v->scan, folder);
+    ImGui::BeginDisabled(g->lock < 0);
+    Slice<Suggestion> ss = {};
+    if (gu) {
+        Suggestion s = {};
+        s.game = gu->game;
+        ss = push(a, ss, s);
+    } else {
+        ss = suggestgames(a, lib, v->scan, folder, 3);
+    }
+    for (iz i = 0; i < ss.len; i++) {
+        Game *gm = &lib->games[ss[i].game];
+        Str   l  = concat(a, concat(a, ICON_FOLDER "  It's ", gm->title), "'s folder");
+        if (ImGui::MenuItem(z(g, l))) {
+            setalias(g, folder, gm->id);
+        }
+    }
+    if (ImGui::MenuItem(ICON_SEARCH "  Choose its game\xe2\x80\xa6")) {
+        openalias(g, folder);
+    }
+    ImGui::EndDisabled();
+    ImGui::Separator();
+    if (ImGui::MenuItem(ICON_FOLDER "  Show folder")) {
+        os_guireveal(g->os, *a, join(a, g->root, folder));
+    }
+    ImGui::EndPopup();
+}
+
 static void rowmenu(Gui *g, Row *r)
 {
-    if (r->game < 0 || !ImGui::BeginPopupContextItem("row")) {
+    if (r->kind == ROW_STRAY) {
+        straymenu(g, r);
+        return;
+    } else if (r->game < 0 || !ImGui::BeginPopupContextItem("row")) {
         return;
     }
     Library *lib = g->view.lib;
@@ -1061,7 +1460,7 @@ static void rowmenu(Gui *g, Row *r)
     GameScan *gs = g->view.scan->games + r->game;
     ImGui::BeginDisabled(!gs->folder);
     if (ImGui::MenuItem(ICON_FOLDER "  Show folder")) {
-        Str dir = join(a, g->root, gm->slug);
+        Str dir = join(a, g->root, gs->dirname);
         os_guireveal(g->os, *a, dir);
     }
     ImGui::EndDisabled();
@@ -1070,6 +1469,21 @@ static void rowmenu(Gui *g, Row *r)
         os_openurl(g->os, *a, url);
     }
     ImGui::Separator();
+    if (r->kind == ROW_OLD) {
+        OldRow    *o   = &g->view.old[r->index];
+        Slice<Str> one = {};
+        one = push(a, one, oldrel(a, g->view.scan, o));
+        ImGui::BeginDisabled(!oldcheckable(o) || !cantrash(g));
+        if (ImGui::MenuItem(ICON_TRASH "  Recycle\xe2\x80\xa6")) {
+            opentrash(g, one, 0);
+        }
+        if (ImGui::MenuItem(ICON_WARNING "  Delete for good\xe2\x80\xa6")) {
+            opentrash(g, one, 1);
+        }
+        ImGui::EndDisabled();
+        ImGui::EndPopup();
+        return;
+    }
     Slice<i32> sets = rowsets(g, a, r);
     ImGui::BeginDisabled(!writable(g) || !sets.len);
     if (ImGui::MenuItem(ICON_DOWNLOAD "  Download\xe2\x80\xa6")) {
@@ -1081,6 +1495,14 @@ static void rowmenu(Gui *g, Row *r)
         rowverify(g, r);
     }
     ImGui::EndDisabled();
+    Slice<i32> galaxy = rowgalaxy(g, a, r);
+    if (galaxy.len) {
+        ImGui::BeginDisabled(!g->q || g->lock<0 || g->adoptdlg);
+        if (ImGui::MenuItem(ICON_GALAXY "  Continue in magog\xe2\x80\xa6")) {
+            openadopt(g, galaxy);
+        }
+        ImGui::EndDisabled();
+    }
     Str key = rowignorekey(g, a, r);
     b32 ign = member(g->config.ignore, key);
     ImGui::BeginDisabled(!key.len);
@@ -1192,6 +1614,14 @@ static void uitable(Gui *g, Slice<i32> games)
         }
         i32 key[] = {r->kind, r->game, r->set, r->file, r->index};
         ImGui::PushID((char *)key, (char *)(key + countof(key)));
+        // A folder's or old file's row is also known by its name, so an
+        // open menu closes, not moves to another, when a scan reorders
+        Str name = r->kind==ROW_STRAY ? g->view.scan->strays[r->index]
+                 : r->kind==ROW_OLD   ? oldrel(&g->frame, g->view.scan, &g->view.old[r->index])
+                 :                      Str{};
+        if (name.len) {
+            ImGui::PushID((char *)name.data, (char *)name.data+name.len);
+        }
         // The whole row, behind its cells: the context menu and a click
         ImGui::TableSetColumnIndex(COL_TITLE);
         ImVec2 at = ImGui::GetCursorPos();
@@ -1211,6 +1641,9 @@ static void uitable(Gui *g, Slice<i32> games)
         case ROW_OLD:
         case ROW_STRAY:  oldrow(g, r);             break;
         default:         filerow(g, r);            break;
+        }
+        if (name.len) {
+            ImGui::PopID();
         }
         ImGui::PopID();
         y += h;
@@ -1248,9 +1681,9 @@ static void uikeys(Gui *g, Slice<Row> rows, Slice<i32> games)
         }
     }
     if (ImGui::IsKeyPressed(ImGuiKey_F5, false) && g->signedin && g->lock>=0) {
-        startsyncgui(g);
+        startsyncgui(g, 0);
     }
-    if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_D) && g->tab!=VIEW_OLD) {
+    if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_D)) {
         openaction(g, games);
     }
     if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && g->search[0]) {
@@ -1290,6 +1723,9 @@ static void uikeys(Gui *g, Slice<Row> rows, Slice<i32> games)
             selectgame(g, r->game, gamecheck(&g->view, r->game, issetselected, g) != 2);
         } else if (r->kind==ROW_SET || r->kind==ROW_FILE || r->kind==ROW_PART) {
             selectset(g, r->set, !issetselected(g, r->set));
+        } else if (r->kind==ROW_OLD && oldcheckable(&g->view.old[r->index])) {
+            OldRow *o = &g->view.old[r->index];
+            oldselect(g, o, !oldselected(g, o));
         }
     }
 }
@@ -1342,7 +1778,7 @@ static ConfirmPlan *planconfirm(Gui *g, Arena *a, Slice<i32> sets, b32 anyfile)
     i32          added  = 0;  // new items: queueadd numbers only these
     Slice<Item>  planned = {};  // queueadd sees each before the next
     for (iz i = 0; i < sets.len; i++) {
-        Item it = planitem(a, v, sets[i], anyfile, now, &p->sum, g->q->next+added, budget);
+        Item it = planitem(a, v, sets[i], anyfile, 0, now, &p->sum, g->q->next+added, budget);
         FileSet *s = &lib->sets[sets[i]];
         i64      id = lib->games[s->game].id;
         Item    *have = finditem(g->q, id, s->key, 0);
@@ -1433,7 +1869,10 @@ static void openconfirm(Gui *g, Slice<i32> sets, b32 anyfile)
 // show what it would do.
 static void openaction(Gui *g, Slice<i32> games)
 {
-    if (g->tab==VIEW_OLD || !g->hasview) {
+    if (!g->hasview) {
+        return;
+    } else if (g->tab == VIEW_OLD) {
+        opentrash(g, oldpicked(g, &g->frame, games), 0);
         return;
     } else if (!writable(g)) {
         g->readonlydlg = 1;
@@ -1513,7 +1952,7 @@ static void rowverify(Gui *g, Row *r)
         FileState *fs = v->scan->files + files[i];
         Game *gm = &lib->games[f->game];
         PendingVerify p = {};
-        p.path  = concat(&g->perm, concat(&g->perm, gm->slug, "/"), f->filename);
+        p.path  = filerel(&g->perm, lib, v->scan, files[i]);
         p.md5   = clone(&g->perm, f->md5);
         p.title = clone(&g->perm, gm->title);
         g->verifywait = push(&g->perm, g->verifywait, p);
@@ -2207,14 +2646,15 @@ static void uistatus(Gui *g)
 
 // Dialogs
 
-static b32 beginmodal(Gui *g, char *name, b32 *open, f32 width)
+// With fit, it fits its contents again every frame, as they change.
+static b32 beginmodal(Gui *g, char *name, b32 *open, f32 width, b32 fit = 0)
 {
     if (*open && !ImGui::IsPopupOpen(name)) {
         ImGui::OpenPopup(name);
     }
     ImGuiViewport *vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(px(g, width), 0), ImGuiCond_Appearing);
+    ImGui::SetNextWindowSize(ImVec2(px(g, width), 0), fit ? ImGuiCond_Always : ImGuiCond_Appearing);
     bool on = *open != 0;
     b32  r  = ImGui::BeginPopupModal(name, &on, ImGuiWindowFlags_NoSavedSettings);
     *open = on;
@@ -2234,6 +2674,506 @@ static b32 beginmodal(Gui *g, char *name, b32 *open, f32 width)
     return 1;
 }
 
+// Where a planned file is, inside its game folder.
+static Str trashwhere(TrashFile *f)
+{
+    iz n = f->folder.len + 1;
+    return f->folder.len && f->rel.len>n ? cuthead(f->rel, n) : f->rel;
+}
+
+static void trashlist(Gui *g, TrashPlan *p, b32 deletes)
+{
+    Arena a = g->frame;
+    f32   h = ImGui::GetTextLineHeightWithSpacing();
+    iz    n = 0;
+    for (iz i = 0; i < p->files.len; i++) {
+        n += !deletes || indelete(p->files.data+i, 0);
+    }
+    f32 most = px(g, 300);
+    f32 want = (f32)(2*n + 2) * h;
+    ImGui::BeginChild("files", ImVec2(0, want<most ? want : most), ImGuiChildFlags_Borders);
+    i64 last = -1;
+    for (iz i = 0; i < p->files.len; i++) {
+        TrashFile *f = p->files.data + i;
+        if (deletes && !indelete(f, 0)) {
+            continue;
+        }
+        if (f->title.len && f->gameid!=last) {
+            last = f->gameid;
+            text(f->title);
+        } else if (!f->title.len) {
+            last = -1;
+        }
+        ImGui::Indent(px(g, 16));
+        i32 tone = f->status==TF_RECYCLE ? TONE_OK
+                 : f->status==TF_DELETE || tfdeletable(f->status) ? TONE_AMBER
+                 : f->status==TF_CONSENT ? TONE_AMBER
+                 : TONE_BAD;
+        if (deletes) {
+            tone = TONE_BAD;
+        }
+        Str word = f->status==TF_RECYCLE ? Str(ICON_TRASH) : Str(ICON_WARNING);
+        textcolor(word, g->pal->tone[tone]);
+        ImGui::SameLine();
+        ImGui::PushFont(g->fonts.mono, smallsize(g));
+        text(trashwhere(f));
+        ImGui::PopFont();
+        Buf b(&a, 128);
+        if (f->id.ok) {
+            printsize(&b, f->id.size);
+            print(&b, " \xc2\xb7 ");
+            printdatems(&b, f->id.mtime + os_utcoffset(g->os, f->id.mtime));
+        }
+        if (f->title.len) {
+            print(&b, b.len ? Str(" \xc2\xb7 ") : Str(""));
+            print(&b, f->kind==OLD_SUPERSEDED ? Str("a current installer is present")
+                    : f->kind==OLD_ONLYCOPY   ? Str("the only installer present")
+                    : f->kind==OLD_ARCHIVED   ? Str("an archived old set")
+                    : Str("Old?"));
+        }
+        if (f->id.links > 1) {
+            print(&b, " \xc2\xb7 hard-linked elsewhere");
+        }
+        if (f->status == TF_CONSENT) {
+            print(&b, ": only if checked below");
+        } else if (!deletes && f->status!=TF_RECYCLE && f->status!=TF_DELETE) {
+            print(&b, " \xc2\xb7 ");
+            print(&b, tfwhy(f->status));
+        }
+        pushsmall(g);
+        textcolor(finish(&b), f->status==TF_RECYCLE||f->status==TF_DELETE
+                              ? g->pal->dim : g->pal->tone[tone]);
+        popfont();
+        ImGui::Unindent(px(g, 16));
+    }
+    ImGui::EndChild();
+}
+
+// Galaxy's partials of a row: its sets Galaxy started.
+static Slice<i32> rowgalaxy(Gui *g, Arena *a, Row *r)
+{
+    View      *v = &g->view;
+    Slice<i32> sets = {};
+    if (r->kind == ROW_GAME) {
+        for (i32 si = v->setbeg[r->game]; si < v->setbeg[r->game+1]; si++) {
+            if (v->setcat[si] == CAT_GALAXY) sets = push(a, sets, si);
+        }
+    } else if (r->set>=0 && v->setcat[r->set]==CAT_GALAXY) {
+        sets = push(a, sets, r->set);
+    }
+    return sets;
+}
+
+// Check Galaxy's partials of these sets against GOG's checksums, reading
+// only, then ask whether magog continues them.
+static void openadopt(Gui *g, Slice<i32> sets)
+{
+    if (!sets.len || !g->q || g->lock<0 || g->adoptdlg) {
+        return;
+    }
+    g->adoptsets = {};
+    for (iz i = 0; i < sets.len; i++) {
+        g->adoptsets = push(&g->perm, g->adoptsets, sets[i]);
+    }
+    release(g->adoptlib);
+    g->adoptlib = retain(g->libsnap);
+    if (!queueadoptlook(g->q, &g->view, g->adoptsets)) {
+        notice(g, "Nothing of Galaxy's to continue there.", TONE_DIM);
+        return;
+    }
+    g->adoptdlg = 1;
+}
+
+static void endadopt(Gui *g)
+{
+    if (g->q) {
+        queueadoptlook(g->q, &g->view, {});  // stops any look still running
+    }
+    release(g->adoptlib);
+    g->adoptlib = 0;
+    g->adoptdlg = 0;
+}
+
+// Which game a folder matching none is for: a searchable list.
+static void uialias(Gui *g)
+{
+    if (!g->hasview) {
+        g->aliasdlg = 0;
+    }
+    if (!beginmodal(g, (char *)"Choose the game###alias", &g->aliasdlg, 520)) {
+        return;
+    }
+    Arena    a   = g->frame;
+    View    *v   = &g->view;
+    Library *lib = v->lib;
+    ImGui::PushTextWrapPos(0);
+    text(concat(&a, concat(&a, "Which game is the folder ", g->aliasfolder), " for?"));
+    textcolor("magog then counts its files as the game's. If the game has no "
+              "folder of its own, downloads go there; otherwise it is only "
+              "scanned.", g->pal->dim);
+    ImGui::PopTextWrapPos();
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::IsWindowAppearing()) {
+        ImGui::SetKeyboardFocusHere();
+    }
+    ImGui::InputTextWithHint("##q", "Search titles", g->aliassearch, sizeof(g->aliassearch));
+    Str q = cstr(g->aliassearch);
+    ImGui::BeginChild("games", ImVec2(0, px(g, 260)), ImGuiChildFlags_Borders);
+    for (iz gi = 0; gi < lib->games.len; gi++) {
+        Game *gm = &lib->games[gi];
+        if (!searchmatch(gm, q)) continue;
+        Arena t = a;
+        Str   l = gm->title;
+        if (v->scan->games[gi].folder) {
+            l = concat(&t, l, "  (has a folder)");
+        }
+        l = concat(&t, concat(&t, l, "##"), gm->slug);
+        if (ImGui::Selectable(z(g, l), g->aliasgame==gm->id)) {
+            g->aliasgame = gm->id;
+        }
+    }
+    ImGui::EndChild();
+    b32 ok = 0;
+    for (iz gi = 0; g->aliasgame && gi < lib->games.len; gi++) {
+        ok |= lib->games[gi].id == g->aliasgame;
+    }
+    ok &= g->lock >= 0;
+    if (primarybutton(g, (char *)"Use this game", ok)) {
+        setalias(g, g->aliasfolder, g->aliasgame);
+        g->aliasdlg = 0;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    b32 cancel = ImGui::Button("Cancel");
+    ImGui::SetItemDefaultFocus();
+    if (cancel) {
+        g->aliasdlg = 0;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
+static void uiadopt(Gui *g)
+{
+    if (g->adoptdlg && (!g->q || g->adoptlib!=g->libsnap)) {
+        endadopt(g);  // the folder or the library changed under it
+    }
+    b32 open = g->adoptdlg;
+    if (!beginmodal(g, (char *)"Continue in magog###adopt", &open, 680, 1)) {
+        return;
+    }
+    if (!open) {
+        endadopt(g);
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
+    QueueTask *q    = g->q;
+    Arena      a    = g->frame;
+    b32        done = looksdone(q);
+    i32        can  = 0;
+    ImGui::PushTextWrapPos(0);
+    text("Galaxy started these downloads. magog can continue them, keeping every chunk "
+         "that matches GOG's checksums, while Galaxy stays closed. Until then nothing "
+         "changes, and Galaxy can still finish them itself.");
+    if (!done) {
+        textcolor("Checking Galaxy's chunks against GOG's checksums\xe2\x80\xa6", g->pal->dim);
+    }
+    ImGui::PopTextWrapPos();
+    ImGui::BeginChild("looks", ImVec2(0, done ? 0 : px(g, 60)),
+                      ImGuiChildFlags_Borders | (done ? ImGuiChildFlags_AutoResizeY : 0));
+    for (iz i = 0; i < q->looks.len; i++) {
+        AdoptLook *l = q->looks.data + i;
+        text(l->it.title);
+        ImGui::Indent(px(g, 16));
+        for (iz k = 0; k < l->it.members.len; k++) {
+            Member *m = l->it.members.data + k;
+            if (!m->note.len) continue;
+            ImGui::PushFont(g->fonts.mono, smallsize(g));
+            text(m->rec.file);
+            ImGui::PopFont();
+            pushsmall(g);
+            ImGui::PushTextWrapPos(0);
+            textcolor(m->note, g->pal->dim);
+            ImGui::PopTextWrapPos();
+            popfont();
+        }
+        if (l->done && l->status==OUT_ADOPTED) {
+            can++;
+        } else if (l->done) {
+            pushsmall(g);
+            ImGui::PushTextWrapPos(0);
+            textcolor(concat(&a, "Can't continue it: ",
+                             l->err.len ? l->err : Str("it could not be checked")),
+                      g->pal->tone[TONE_AMBER]);
+            ImGui::PopTextWrapPos();
+            popfont();
+        }
+        ImGui::Unindent(px(g, 16));
+    }
+    ImGui::EndChild();
+    if (done && !writable(g)) {
+        textcolor(concat(&a, "Read-only: allow changes to ", concat(&a, g->root, " first.")),
+                  g->pal->tone[TONE_AMBER]);
+    }
+    ImGui::Spacing();
+    b32 leave = ImGui::Button(ICON_GALAXY "  Leave to Galaxy");
+    ImGui::SetItemDefaultFocus();
+    if (leave) {
+        endadopt(g);
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
+    ImGui::SameLine();
+    Buf b(&a, 64);
+    print(&b, "Continue ");
+    print(&b, (i64)can);
+    print(&b, " in magog");
+    if (primarybutton(g, z(g, finish(&b)), done && can>0 && writable(g))) {
+        Slice<i32> sets = {};
+        for (iz i = 0; i < q->looks.len; i++) {
+            AdoptLook *l = q->looks.data + i;
+            if (l->status == OUT_ADOPTED) sets = push(&a, sets, l->set);
+        }
+        AddSum sum = {};
+        if (g->aliaswait) {
+            notice(g, "The folder is being scanned after an alias change: try again.", TONE_AMBER);
+        } else {
+            sum = queueadopt(q, &g->view, sets);
+            Buf c(&a, 96);
+            print(&c, "Continuing ");
+            print(&c, (i64)sum.adopted);
+            print(&c, sum.adopted==1 ? Str(" download from Galaxy") : Str(" downloads from Galaxy"));
+            notice(g, finish(&c), sum.adopted ? TONE_OK : TONE_AMBER);
+        }
+        release(g->adoptlib);
+        g->adoptlib = 0;
+        g->adoptdlg = 0;
+        g->viewdirty = 1;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
+// The second confirmation: deleting for good.
+static void uisure(Gui *g, TrashTask *t)
+{
+    if (!beginmodal(g, (char *)"Delete for good###sure", &g->suredlg, 600, 1)) {
+        return;
+    }
+    TrashPlan *p = &t->plan;
+    Arena      a = g->frame;
+    ImGui::PushTextWrapPos(0);
+    Buf b(&a, 256);
+    print(&b, "Delete ");
+    print(&b, (i64)p->ndelete);
+    print(&b, p->ndelete==1 ? Str(" file for good?") : Str(" files for good?"));
+    textcolor(finish(&b), g->pal->tone[TONE_BAD]);
+    text(p->ndelete==1 ? Str("It doesn't go into the Recycle Bin, and this can't be undone.")
+                       : Str("They don't go into the Recycle Bin, and this can't be undone."));
+    ImGui::PopTextWrapPos();
+    trashlist(g, p, 1);
+    Buf c(&a, 64);
+    print(&c, "Frees ");
+    printsize(&c, p->delfreed);
+    print(&c, " on disk.");
+    textcolor(finish(&c), g->pal->dim);
+    ImGui::Spacing();
+    b32 cancel = ImGui::Button("Cancel");
+    ImGui::SetItemDefaultFocus();
+    if (cancel) {
+        g->suredlg = 0;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    Buf d(&a, 64);
+    print(&d, "Delete ");
+    print(&d, (i64)p->ndelete);
+    print(&d, " for good");
+    if (primarybutton(g, z(g, finish(&d)), writable(g) && p->ndelete>0)) {
+        trashgo(t, 1);
+        g->suredlg = 0;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
+static void uitrash(Gui *g)
+{
+    TrashTask *t    = g->trash;
+    b32        open = g->trashdlg && t;
+    if (!beginmodal(g, (char *)"Old installers###trash", &open, 720, 1)) {
+        g->trashdlg = open;
+        return;
+    }
+    if (!open) {
+        g->trashdlg = 0;  // Esc, or closed: stop where it is
+        if (t && t->stage==TR_RUN) {
+            t->cancel = 1;
+        }
+        ImGui::EndPopup();
+        return;
+    }
+    Arena a = g->frame;
+    ImGui::PushTextWrapPos(0);
+    if (t->stage < TR_READY) {
+        text(t->del ? Str("Before deleting anything, magog checks these files' games with GOG "
+                          "again and scans the folder, so each verdict still holds.")
+                    : Str("Before recycling anything, magog checks these files' games with GOG "
+                          "again and scans the folder, so each verdict still holds."));
+        textcolor(t->stage==TR_SYNC ? Str("Checking with GOG\xe2\x80\xa6")
+                                    : Str("Scanning the folder\xe2\x80\xa6"), g->pal->dim);
+        ImGui::PopTextWrapPos();
+        ImGui::Spacing();
+        if (ImGui::Button("Cancel")) {
+            g->trashdlg = 0;
+            t->cancel   = 1;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SetItemDefaultFocus();
+        ImGui::EndPopup();
+        return;
+    }
+    if (t->stage == TR_RUN) {
+        Buf b(&a, 64);
+        print(&b, t->del ? Str("Deleting\xe2\x80\xa6 ") : Str("Recycling\xe2\x80\xa6 "));
+        print(&b, (i64)(t->nrecycled + t->ndeleted + t->nnuked + t->nfailed));
+        print(&b, " of ");
+        print(&b, (i64)(t->plan.nrecycle + (t->deleterest||t->del ? t->plan.ndelete : 0)));
+        text(finish(&b));
+        ImGui::PopTextWrapPos();
+        ImGui::Spacing();
+        if (ImGui::Button(t->cancel ? "Stopping\xe2\x80\xa6" : "Stop")) {
+            t->cancel = 1;
+        }
+        ImGui::EndPopup();
+        return;
+    }
+    if (t->stage != TR_READY) {
+        ImGui::PopTextWrapPos();
+        ImGui::EndPopup();
+        return;
+    }
+
+    trashconsent(t, g->trashonly);
+    TrashPlan *p = &t->plan;
+    Buf b(&a, 256);
+    if (t->del) {
+        print(&b, "Delete ");
+        print(&b, (i64)p->ndelete);
+        print(&b, p->ndelete==1 ? Str(" file for good \xc2\xb7 ") : Str(" files for good \xc2\xb7 "));
+        printsize(&b, p->delbytes);
+    } else {
+        print(&b, "Recycle ");
+        print(&b, (i64)p->nrecycle);
+        print(&b, p->nrecycle==1 ? Str(" file \xc2\xb7 ") : Str(" files \xc2\xb7 "));
+        printsize(&b, p->binbytes);
+    }
+    text(finish(&b));
+    if (!writable(g)) {
+        textcolor(concat(&a, "Read-only: allow changes to ", concat(&a, g->root, " first.")),
+                  g->pal->tone[TONE_AMBER]);
+    }
+    if (!t->del) {
+        Buf c(&a, 128);
+        if (p->binwhy.data) {
+            print(&c, p->binwhy);
+            print(&c, ".");
+        } else {
+            print(&c, "Recycle Bin on this drive: ");
+            printsize(&c, p->bin.used);
+            print(&c, " of ");
+            printsize(&c, p->bin.capacity);
+            print(&c, " used. magog recycles only what fits, so Windows never erases "
+                      "older items to make room.");
+        }
+        textcolor(finish(&c), p->binwhy.data ? g->pal->tone[TONE_AMBER] : g->pal->dim);
+    }
+    ImGui::PopTextWrapPos();
+    trashlist(g, p, 0);
+
+    iz nonly = 0;
+    for (iz i = 0; i < p->files.len; i++) {
+        TrashFile *f = p->files.data + i;
+        nonly += f->kind==OLD_ONLYCOPY && f->preset==TF_RECYCLE && !f->sparse && !f->id.sparse;
+    }
+    ImGui::PushTextWrapPos(0);
+    if (nonly) {
+        Buf c(&a, 128);
+        print(&c, t->del ? Str("Also delete ") : Str("Also recycle "));
+        print(&c, nonly==1 ? Str("the only installer") : Str("the only installers"));
+        print(&c, " present for ");
+        print(&c, nonly==1 ? Str("its OS and language") : Str("their OS and language"));
+        print(&c, ": GOG lists a newer one, not downloaded");
+        checkbox(z(g, finish(&c)), &g->trashonly);
+    }
+    if (!t->del && p->nrecycle) {
+        Buf c(&a, 128);
+        print(&c, "Puts ");
+        printsize(&c, p->binbytes);
+        print(&c, " in the Recycle Bin and frees ");
+        printsize(&c, p->binfreed);
+        print(&c, " on disk");
+        print(&c, p->binfreed<p->binbytes ? Str(" (hard links elsewhere keep the rest).") : Str("."));
+        textcolor(finish(&c), g->pal->dim);
+    }
+    if (!t->del && p->ndelete) {
+        Buf c(&a, 128);
+        print(&c, (i64)p->ndelete);
+        print(&c, p->ndelete==1 ? Str(" file can't go into the Recycle Bin; it can be deleted for good instead.")
+                                : Str(" files can't go into the Recycle Bin; they can be deleted for good instead."));
+        textcolor(finish(&c), g->pal->tone[TONE_AMBER]);
+    }
+    if (t->del && p->ndelete) {
+        textcolor("Deleting for good can't be undone.", g->pal->tone[TONE_AMBER]);
+    }
+    ImGui::PopTextWrapPos();
+
+    ImGui::Spacing();
+    b32 cancel = ImGui::Button("Cancel");
+    ImGui::SetItemDefaultFocus();
+    if (cancel) {
+        g->trashdlg = 0;
+        trashcancel(t);
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
+    b32 can = writable(g);
+    if (!t->del) {
+        ImGui::SameLine();
+        Buf c(&a, 64);
+        print(&c, "Recycle ");
+        print(&c, (i64)p->nrecycle);
+        if (primarybutton(g, z(g, finish(&c)), can && p->nrecycle>0)) {
+            trashgo(t, 0);
+        }
+    }
+    if (p->ndelete) {
+        ImGui::SameLine();
+        Buf c(&a, 64);
+        if (!t->del && p->nrecycle) {
+            print(&c, "Recycle ");
+            print(&c, (i64)p->nrecycle);
+            print(&c, ", delete ");
+        } else {
+            print(&c, "Delete ");
+        }
+        print(&c, (i64)p->ndelete);
+        print(&c, " for good\xe2\x80\xa6");
+        ImGui::BeginDisabled(!can);
+        if (ImGui::Button(z(g, finish(&c)))) {
+            g->suredlg = 1;
+        }
+        ImGui::EndDisabled();
+    }
+    if (g->suredlg) {
+        uisure(g, t);
+    }
+    ImGui::EndPopup();
+}
+
 static void uiallow(Gui *g)
 {
     if (!beginmodal(g, (char *)"Allow changes###allow", &g->allowdlg, 560)) {
@@ -2248,7 +3188,8 @@ static void uiallow(Gui *g)
     text("  \xe2\x80\xa2 create game folders, and !Temp inside them for downloads");
     text("  \xe2\x80\xa2 place finished downloads in their game's folder");
     text("  \xe2\x80\xa2 move a file a download replaces into old/<date>/ in its game folder");
-    text("It never replaces or deletes your files.");
+    text("It never replaces your files. It recycles or deletes old installers only "
+         "when you ask, after a confirmation that lists them.");
     if (!on) {
         ImGui::Spacing();
         Buf b(&a, 128);
@@ -2402,6 +3343,13 @@ static void uiconfirm(Gui *g)
                                        : Str(" sets with a file of unknown size are skipped (sync first)."));
         textcolor(finish(&c), g->pal->dim);
     }
+    if (p->sum.guessed) {
+        Buf c(&a, 160);
+        print(&c, (i64)p->sum.guessed);
+        print(&c, p->sum.guessed==1 ? Str(" set is skipped: a folder that matches no game may be its game's. Confirm it in the Old files view.")
+                                    : Str(" sets are skipped: folders that match no game may be their games'. Confirm them in the Old files view."));
+        textcolor(finish(&c), g->pal->tone[TONE_AMBER]);
+    }
     if (p->sum.blocked) {
         Buf c(&a, 128);
         print(&c, (i64)p->sum.blocked);
@@ -2446,6 +3394,9 @@ static void uiconfirm(Gui *g)
     if (primarybutton(g, (char *)ICON_DOWNLOAD "  Download", can)) {
         if (g->confirmlib != g->libsnap) {
             notice(g, "The library changed meanwhile: nothing was queued, try again.", TONE_AMBER);
+        } else if (g->aliaswait) {
+            notice(g, "The folder is being scanned after an alias change: nothing was queued, try again.",
+                   TONE_AMBER);
         } else {
             AddSum r = queueadd(g->q, &g->view, g->confirmsets, g->confirmany);
             Buf    c(&a, 256);
@@ -2595,6 +3546,43 @@ static void uiwould(Gui *g, Slice<i32> games)
     ImGui::EndPopup();
 }
 
+// The library folder's aliases, each with Remove.
+static void uisettingsaliases(Gui *g, Arena a)
+{
+    Slice<Alias> as = {};
+    for (iz i = 0; i < g->config.libs.len; i++) {
+        if (sameroot(g->config.libs[i].root, g->root)) {
+            as = g->config.libs[i].aliases;
+        }
+    }
+    if (!as.len) {
+        return;
+    }
+    ImGui::Spacing();
+    ImGui::TextDisabled("Folder aliases");
+    Library *lib = g->libsnap ? &g->libsnap->lib : 0;
+    for (iz i = 0; i < as.len; i++) {
+        Arena t = a;
+        Str   title = {};
+        for (iz gi = 0; lib && gi < lib->games.len; gi++) {
+            if (lib->games[gi].id == as[i].game) title = lib->games[gi].title;
+        }
+        Str l = concat(&t, concat(&t, as[i].folder, "  is  "),
+                       title.len ? title : Str("a game no longer in the library"));
+        ImGui::PushID((i32)i);
+        ImGui::BeginDisabled(g->lock < 0);
+        b32 remove = ImGui::SmallButton("Remove");
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        text(l);
+        ImGui::PopID();
+        if (remove) {
+            setalias(g, as[i].folder, 0);
+            break;  // as is stale now
+        }
+    }
+}
+
 static void uisettings(Gui *g)
 {
     if (!beginmodal(g, (char *)"Settings###settings", &g->settings, 560)) {
@@ -2650,6 +3638,7 @@ static void uisettings(Gui *g)
         openallow(g);
     }
     ImGui::EndDisabled();
+    uisettingsaliases(g, a);
     ImGui::Spacing();
     ImGui::TextDisabled("About");
     Buf b(&a, 256);
@@ -2729,11 +3718,17 @@ static void uiframe(Gui *g)
         if (g->root.len && !g->rooterr.len && !writable(g)) {
             uibanner(g);
         }
+        if (g->hasview && g->tab==VIEW_OLD && g->libsnap && !g->libsnap->lib.named) {
+            uioldbanner(g);
+        }
         if (g->hasview) {
             uitable(g, games);
             uixfers(g);
             uiwould(g, games);
             uiconfirm(g);
+            uitrash(g);
+            uiadopt(g);
+            uialias(g);
         } else {
             ImGui::Dummy(ImVec2(0, px(g, 40)));
             centered(g, 480);

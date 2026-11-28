@@ -21,9 +21,11 @@ MAGOG=${MAGOG:-build/magog.exe}
 GOGLIB=${GOGLIB:-F:/gog}
 # Empty TEMP or LOCALAPPDATA would put the run at the drive's root
 [ -n "$TEMP" ] && [ -n "$LOCALAPPDATA" ] || { echo "e2e: TEMP and LOCALAPPDATA must be set" >&2; exit 2; }
-TMPW=$(cygpath -m "$TEMP")
+# Windows paths with forward slashes (cygpath -m, where there is none)
+winpath() { cygpath -m "$1" 2>/dev/null || printf %s "$1" | tr '\\' /; }
+TMPW=$(winpath "$TEMP")
 [ -n "$TMPW" ] || exit 2
-TOKEN=$(cygpath -m "$LOCALAPPDATA")/magog
+TOKEN=$(winpath "$LOCALAPPDATA")/magog
 RUN=$TMPW/magog-e2e/run-$(date +%Y%m%d-%H%M%S)
 PASS=0
 FAIL=0
@@ -50,6 +52,8 @@ DOOM=/downloads/doom_ii_master_levels_game/en1installer0
 DOOMFILE='setup_doom_ii_with_master_levels_1.9_(28044).exe'
 KYR=/downloads/legend_of_kyrandia/en1installer0
 KYRFILE='setup_legend_of_kyrandia_1.1_(20270).exe'
+DAYSFILE='setup_80_days_1.17.8_(44038).exe'
+DAYSMD5=bde0aa5f33b99f495be27a515d07fff5
 ENH=doom_ii_enhanced
 ENHEXE='setup_doom_ii_enhanced_january_23_update_(64bit)_(60827).exe'
 ENHBIN='setup_doom_ii_enhanced_january_23_update_(64bit)_(60827)-1.bin'
@@ -385,9 +389,25 @@ t12() {
     printf 'an older installer' >"$f"
     sum=$(md5 "$f")
     allow
+    m scan -v "$L" >"$OUT/scan0" 2>&1
+    named=$(grep -c '"old?" until' "$OUT/scan0")
+    if [ "$named" != 0 ]; then
+        grep 'setup_xcom_ufo_defense_1.0.0.1' "$OUT/scan0" | sed 's/^/    | /'
+        check "unnamed downloads: only old?" has scan0 "old? *setup_xcom_ufo_defense_1.0.0.1.exe"
+    fi
+    # Every download named, for a verdict: about 1,100 small requests
+    m sync --names >"$OUT/names" 2>&1
+    RC=$?
+    tail -n4 "$OUT/names" | sed 's/^/    | /'
+    # (exit status 1 for a wanted file GOG serves a broken XML for)
+    check "sync --names finishes" has names "^done, "
     m scan -v "$L" >"$OUT/scan" 2>&1   # long: lists every game
-    grep 'setup_xcom_ufo_defense_1.0.0.1' "$OUT/scan" | sed 's/^/    | /'
-    check "the scan calls it old" has scan "old  *setup_xcom_ufo_defense_1.0.0.1.exe"
+    grep 'setup_xcom_ufo_defense_1.0.0.1\|until every\|has no file' "$OUT/scan" | sed 's/^/    | /'
+    check "the name index is complete" sh -c "! grep -q 'until every download' '$OUT/scan'"
+    # The current set isn't here, so it's the only copy for Windows
+    check "the scan calls it the only copy" has scan "only copy *setup_xcom_ufo_defense_1.0.0.1.exe"
+    run status status "$L"
+    check "the Old view counts it" has status "^old 1"
     run plan plan xcom_ufo_defense
     check "the plan doesn't move it" sh -c "! grep -q '1.0.0.1.exe.*old/' '$OUT/plan'"
     check "it is left in place, unchanged" [ "$(md5 "$f")" = "$sum" ]
@@ -401,6 +421,75 @@ t13() {
     check "it says why" has plan "would pass 60 characters"
     frun "maxpath=60" fetch fetch "$AVATAR"
     check "fetch places nothing" [ ! -e "$L/deus_ex/deus_ex_avatar.zip" ]
+}
+
+# The recycle half: refusals, and deleting for good, all in the scratch
+# library. Nothing goes into the real Recycle Bin unless E2E_RECYCLE=1.
+t13r() {
+    begin 13r "refusals: recycling"
+    if [ -d "$RUN/12/data/cache" ]; then
+        rm -rf "$D/cache"
+        cp -r "$RUN/12/data/cache" "$D/cache"   # names complete already
+        cp "$RUN/12/data/pending.json" "$D/" 2>/dev/null  # marks cleared
+    fi
+    G=$L/xcom_ufo_defense
+    mkdir -p "$G"
+    only=$G/setup_xcom_ufo_defense_1.0.0.1.exe
+    printf 'an older installer' >"$only"
+    sum=$(md5 "$only")
+    # Sparse, and larger than any Recycle Bin on this drive
+    sparse=$G/setup_xcom_ufo_defense_1.0.0.0.exe
+    : >"$sparse"
+    fsutil sparse setflag "$(winpath "$sparse")" >/dev/null
+    fsutil file seteof "$(winpath "$sparse")" 2199023255552 >/dev/null
+    # A path the Recycle Bin can't take: 260 UTF-16 units or more
+    pad=$(printf '%0*d' $((260 - ${#G} - 1 - 35)) 0)
+    long=$G/setup_xcom_ufo_defense_1.0.0.2_${pad}.exe
+    printf 'a long name' >"$long"
+    rel=xcom_ufo_defense/$(basename "$only")
+    srel=xcom_ufo_defense/$(basename "$sparse")
+    lrel=xcom_ufo_defense/$(basename "$long")
+    allow
+
+    run consent recycle "$rel" --yes
+    check "the only copy needs --only-copy (status 1)" [ $RC = 1 ]
+    check "it says why" has consent "needs --only-copy"
+    check "it checked with GOG first" has consent "Checking with GOG"
+    check "the only copy is untouched" [ "$(md5 "$only")" = "$sum" ]
+
+    run sparse recycle "$srel" --only-copy --yes
+    check "a sparse file is refused (status 1)" [ $RC = 1 ]
+    check "it says suspect" has sparse "sparse file (suspect)"
+    check "the sparse file is untouched" [ "$(stat -c %s "$sparse")" = 2199023255552 ]
+
+    run long recycle "$lrel" --only-copy --yes
+    check "an over-long path is refused (status 1)" [ $RC = 1 ]
+    check "it says why" has long "path too long for the Recycle Bin"
+    check "it offers deleting for good" has long "magog delete"
+    check "the long file is untouched" [ -f "$long" ]
+
+    run notold recycle xcom_ufo_defense/nothing.exe --yes
+    check "a file magog doesn't list is refused" [ $RC = 1 ]
+    check "it says why" has notold "not an old installer magog lists"
+
+    run look delete "$lrel" --only-copy
+    check "delete without --yes changes nothing" [ -f "$long" ]
+    check "it says so" has look "nothing changed"
+    check "it warns it can't be undone" has look "can't be undone"
+    run del delete "$lrel" --only-copy --yes
+    check "delete --yes deletes it (status 0)" [ $RC = 0 ]
+    check "it is gone" [ ! -e "$long" ]
+    check "the others are untouched" [ "$(md5 "$only")" = "$sum" -a -f "$sparse" ]
+    check "actions.log has its delete" \
+          sh -c "grep '\"op\":\"delete\"' '$D/actions.log' | grep -q '\"state\":\"ok\"'"
+    check "actions.log has no trash" sh -c "! grep -q '\"op\":\"trash\"' '$D/actions.log'"
+
+    if [ "${E2E_RECYCLE:-0}" = 1 ]; then
+        run recycle recycle "$rel" --only-copy --yes
+        check "recycle --yes recycles the only copy" [ $RC = 0 -a ! -e "$only" ]
+        check "actions.log has its trash" \
+              sh -c "grep '\"op\":\"trash\"' '$D/actions.log' | grep -q '\"state\":\"ok\"'"
+    fi
 }
 
 t14() {
@@ -436,6 +525,178 @@ t15() {
     check "token.json was refreshed" [ "$after" != "$T3BEFORE" ]
 }
 
+# Write Galaxy's partial of SRC into DIR: a preallocated .download and a
+# .state written here, independently of magog. SPEC has one letter per
+# 10 MiB chunk: R real and done, P real and in progress, G garbage and
+# in progress, X garbage and done, Z zeros and not started.
+galaxypartial() { # galaxypartial SRC DIR NAME SPEC
+    python -I -c '
+import sys, os
+src, d, name, spec = sys.argv[1:]
+C = 10 << 20
+size = os.path.getsize(src)
+n = (size + C - 1) // C
+assert len(spec) == n, (len(spec), n)
+rec = {"R": (2, 1), "X": (2, 1), "P": (1, 1), "G": (1, 1), "Z": (0, 0)}
+st = bytes([2]) + n.to_bytes(4, "little")
+with open(src, "rb") as f, open(os.path.join(d, name + ".download"), "wb") as o:
+    for i, c in enumerate(spec):
+        part = f.read(C)
+        if c in "GX":
+            part = bytes((i * 31 + k) & 255 for k in range(len(part)))
+        elif c == "Z":
+            part = bytes(len(part))
+        o.write(part)
+        s, sub = rec[c]
+        st += bytes([s]) + (1).to_bytes(4, "little") + bytes([sub])
+open(os.path.join(d, name + ".state"), "wb").write(st)
+' "$@"
+}
+
+t9() {
+    begin 9 "a synthetic Galaxy partial (Kyrandia)"
+    g=$GOGLIB/legend_of_kyrandia/$KYRFILE
+    if [ ! -f "$g" ]; then
+        bad "no $g to build the partial from"
+        return
+    fi
+    T=$L/legend_of_kyrandia/!Temp/legend_of_kyrandia
+    mkdir -p "$T"
+    galaxypartial "$g" "$T" "$KYRFILE" RRPGXZ
+    sums() { sha256sum "$T"/* | cut -d' ' -f1; stat -c %Y "$T"/*; }
+    before=$(sums)
+    allow
+    run look adopt "$KYRFILE"
+    check "the look succeeds" [ $RC = 0 ]
+    check "it counts what Galaxy marked" has look "3 of 6 chunks done, 2 in progress"
+    check "3 of the 5 marked chunks match" has look "3 of 5 match GOG's checksums"
+    check "3 chunks are left to fetch" has look "3 chunks to fetch"
+    run fetchit fetch "$KYRFILE"
+    check "fetch leaves it to Galaxy" has fetchit "Galaxy is downloading"
+    check "nothing changed before adopting" [ "$(sums)" = "$before" ]
+    run adopt adopt "$KYRFILE" --yes
+    check "adoption succeeds" [ $RC = 0 ]
+    check "chunks 0-2 reused, 3-5 fetched" [ "$(fetched adopt)" = 3 ]
+    check "the file is GOG's" [ "$(md5 "$L/legend_of_kyrandia/$KYRFILE" 2>/dev/null)" = "$(md5 "$g")" ]
+    check "nothing is left in !Temp" nofiles
+
+    # A .download with no .state is not one magog can take over
+    rm -rf "$L"/* "$D/queue.json" "$D/items"
+    mkdir -p "$T"
+    galaxypartial "$g" "$T" "$KYRFILE" RRPGXZ
+    rm "$T/$KYRFILE.state"
+    before=$(sums)
+    run nostate adopt "$KYRFILE"
+    check "no .state: it can't be continued" has nostate "can't continue it"
+    run nostate2 adopt "$KYRFILE" --yes
+    check "no .state: adopting refuses" [ $RC != 0 ]
+    check "no .state: nothing changed" [ "$(sums)" = "$before" ]
+
+    # A part Galaxy finished, still in !Temp, is never placed unadopted
+    rm -rf "$L"/* "$D/queue.json" "$D/items"
+    mkdir -p "$T"
+    cp "$g" "$T/"
+    before=$(sums)
+    m scan -v "$L" >"$OUT/scan" 2>&1
+    check "the scan sees it in !Temp" has scan "finished in !Temp, not moved"
+    run fetchdone fetch "$KYRFILE"
+    check "fetch leaves it to Galaxy" has fetchdone "Galaxy is downloading"
+    check "it isn't placed" [ ! -e "$L/legend_of_kyrandia/$KYRFILE" ]
+    check "it is unchanged" [ "$(sums)" = "$before" ]
+}
+
+# Dummy processes named after Galaxy's, built here: they only sleep.
+galaxystart() { # galaxystart NAME: its PID in GPID
+    [ -x "$RUN/dummy.exe" ] || {
+        printf '%s\n' '__declspec(dllimport) void __stdcall Sleep(unsigned);' \
+            'int main(void) { Sleep(600000); return 0; }' >"$RUN/dummy.c"
+        cc -o "$RUN/dummy.exe" "$RUN/dummy.c" || return 1
+    }
+    cp "$RUN/dummy.exe" "$RUN/$1"
+    "$RUN/$1" &
+    GPID=$!
+}
+
+realgalaxy() {
+    tasklist /fo csv /nh 2>/dev/null | grep -qi '"galaxy\(client\|clientservice\|communication\)\.exe"'
+}
+
+t10() {
+    begin 10 "Galaxy running"
+    if realgalaxy; then
+        bad "Galaxy is running: close it to run this test"
+        return
+    fi
+    g=$GOGLIB/legend_of_kyrandia/$KYRFILE
+    T=$L/legend_of_kyrandia/!Temp/legend_of_kyrandia
+    mkdir -p "$T"
+    [ -f "$g" ] && galaxypartial "$g" "$T" "$KYRFILE" RRPGXZ
+    allow
+    for exe in GalaxyClient.exe GalaxyClientService.exe GalaxyCommunication.exe; do
+        galaxystart $exe || { bad "could not build a dummy $exe"; return; }
+        run look-$exe adopt "$KYRFILE"
+        check "$exe: the look refuses" has look-$exe "Galaxy is running ($exe)"
+        kill $GPID; wait $GPID 2>/dev/null
+    done
+
+    # A folder whose !Temp has Galaxy's files waits; another goes ahead
+    mkdir -p "$L/deus_ex/!Temp"
+    printf 'x' >"$L/deus_ex/!Temp/other.bin.download"
+    galaxystart GalaxyClient.exe
+    m fetch "$AVATAR" "$DOOM" >"$OUT/held" 2>&1 &
+    fpid=$!
+    i=0
+    while [ $i -lt 120 ] && [ ! -e "$L/doom_ii_master_levels_game/$DOOMFILE" ] && \
+          ! find "$L" -name "$DOOMFILE" | grep -q .; do
+        sleep 1; i=$((i+1))
+    done
+    sleep 3
+    check "the other folder goes ahead" sh -c "find '$L' -name '$DOOMFILE' -not -path '*/!Temp/*' | grep -q ."
+    check "the waiting folder gets nothing" sh -c "! find '$L/deus_ex' -name 'deus_ex_avatar*' | grep -q ."
+    run qheld queue
+    check "the queue says why" has qheld "Galaxy"
+    kill $GPID; wait $GPID 2>/dev/null
+    wait $fpid
+    RC=$?
+    sed 's/^/    | /' "$OUT/held"
+    check "once Galaxy is gone, it finishes" [ $RC = 0 ]
+    check "the file is GOG's" [ "$(md5 "$L/deus_ex/deus_ex_avatar.zip" 2>/dev/null)" = $AVATARMD5 ]
+    check "Galaxy's file is untouched" [ "$(cat "$L/deus_ex/!Temp/other.bin.download")" = x ]
+}
+
+t16() {
+    begin 16 "a real Galaxy partial (80 Days), copied"
+    P6=$TMPW/magog-e2e/p6
+    T=$L/80_days/!Temp/80_days
+    if [ ! -f "$P6/$DAYSFILE.download" ]; then
+        bad "no copy of the 80 Days partial in $P6"
+        return
+    fi
+    mkdir -p "$T"
+    cp "$P6/$DAYSFILE.download" "$P6/$DAYSFILE.state" "$T/"
+    sums() { sha256sum "$T/$DAYSFILE.download" "$T/$DAYSFILE.state" | cut -d' ' -f1; }
+    before=$(sums)
+    m scan -v "$L" >"$OUT/scan" 2>&1
+    grep -F "$DAYSFILE" "$OUT/scan" | sed 's/^/    | /'
+    check "the scan sees Galaxy's partial" has scan "2/11 chunks done, 3 in progress"
+    run status status "$L"
+    run look adopt "$DAYSFILE"
+    check "the look succeeds" [ $RC = 0 ]
+    check "the look checks the 5 chunks Galaxy began" has look "5 of 5 match GOG's checksums"
+    check "6 chunks are left to fetch" has look "6 chunks to fetch"
+    check "the look changes nothing" [ "$(sums)" = "$before" ]
+    allow
+    run fetchit fetch "$DAYSFILE"
+    check "fetch leaves it to Galaxy" has fetchit "Galaxy is downloading"
+    check "fetch changes nothing" [ "$(sums)" = "$before" ]
+    run adopt adopt "$DAYSFILE" --yes
+    check "adoption succeeds" [ $RC = 0 ]
+    check "only the 6 missing chunks fetched" [ "$(fetched adopt)" = 6 ]
+    f=$L/80_days/$DAYSFILE
+    check "the file is in place, GOG's MD5" [ "$(md5 "$f" 2>/dev/null)" = $DAYSMD5 ]
+    check "nothing is left in !Temp" nofiles
+}
+
 # Signed URLs and the token never reach disk or logs.
 privacy() {
     CUR=privacy
@@ -445,7 +706,7 @@ privacy() {
     check "none found" [ -z "$hits" ]
 }
 
-tests=${*:-"1 2 3 4 5 6 7 8 11 11b 12 13 14 15"}
+tests=${*:-"1 2 3 4 5 6 7 8 9 10 11 11b 12 13 13r 14 15 16"}
 for t in $tests; do
     t$t
 done

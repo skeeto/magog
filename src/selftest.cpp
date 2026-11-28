@@ -229,6 +229,120 @@ static void stfiles(Selftest *s, Arena a)
     os_rmdir(os, a, stpath(s, &a, "d"));
 }
 
+static void stsize(Out *o, Str name, i64 n)
+{
+    print(o, name);
+    if (n < 0) {
+        print(o, "unknown");
+    } else {
+        printsize(o, n);
+    }
+}
+
+// The Recycle Bin, never putting anything in it: a path too long for
+// the shell, and a file too big for the bin, refused first by the size
+// check, then reporting whether the shell's progress sink alone would
+// refuse it (Windows 11's doesn't). The file is held (FOPEN_HOLD)
+// meanwhile, denying deletion, so the shell can neither recycle nor
+// delete it whatever the sink decides.
+static void sttrash(Selftest *s, Arena a)
+{
+    Os  *os  = s->os;
+    Out *out = s->app->out;
+    static Str names[] = {
+        "TRASH_OK", "TRASH_NOTFILE", "TRASH_TOOLONG", "TRASH_TOOBIG",
+        "TRASH_NUKE", "TRASH_NOBIN", "TRASH_NUKED", "TRASH_FAIL",
+    };
+
+    Str    hp  = stpath(s, &a, "held");
+    FileId hid = stcreate(s, a, "held", "held");
+    iz     h   = os_fopen(os, a, hp, FOPEN_HOLD);
+    check(s, "hold", hid.ok && h!=-1);
+    iz u = os_fopen(os, a, hp, FOPEN_UPDATE);
+    check(s, "hold denies a writer", u == -1);
+    os_fclose(os, u);
+    check(s, "hold denies a removal", !os_remove(os, a, hp, hid));
+    check(s, "hold denies a move", !os_move(os, a, hp, stpath(s, &a, "held2"), hid) &&
+          sameid(os_fileid(os, a, hp), hid));
+    check(s, "hold shares with readers", stread(s, &a, "held") == "held");
+    os_fclose(os, h);
+    check(s, "hold released", os_remove(os, a, hp, hid));
+
+    TrashInfo t = os_trashinfo(os, a, s->work);
+    check(s, "trash info", t.ok);
+    stsize(out, "info  recycle bin: capacity ", t.capacity);
+    stsize(out, ", used ", t.used);
+    print(out, " in ");
+    print(out, t.items);
+    stsize(out, " items, volume ", t.volsize);
+    print(out, t.nuke ? Str(", deletes at once\n") : Str("\n"));
+    flush(out);
+    if (t.capacity<0 || t.nuke || t.volsize<0) {
+        print(out, "skip  the trash checks: no recycle bin with a known size here\n");
+        return;
+    }
+
+    // Past MAX_PATH, refused before the shell sees it
+    Str        deep = s->work;
+    Slice<Str> made = {};
+    while (deep.len < 300) {
+        deep = concat(&a, deep, "/0123456789012345678901234567890123456789");
+        if (!os_mkdir(os, a, deep)) break;
+        made = push(&a, made, deep);
+    }
+    Str    lp  = concat(&a, deep, "/f.bin");
+    FileId lid = deep.len>=300 ? stcreate(s, a, cuthead(lp, s->work.len+1), "long") : FileId{};
+    i32    r   = lid.ok ? os_trash(os, a, lp, lid, 0) : -1;
+    check(s, "trash refuses a long path", r==TRASH_TOOLONG && sameid(os_fileid(os, a, lp), lid));
+    b32 ok = os_remove(os, a, lp, lid);
+    for (iz i = made.len-1; i >= 0; i--) {
+        ok &= os_rmdir(os, a, made[i]);
+    }
+    check(s, "long path removed", ok);
+
+    // Sparse, and larger than the volume, so larger than any bin on it
+    i64    size = t.volsize + ((i64)1<<30);
+    Str    bp   = stpath(s, &a, "big");
+    iz     f    = os_fopen(os, a, bp, FOPEN_CREATE);
+    FileId bid  = {};
+    ok = f!=-1 && os_fsparse(os, f) && os_fsetsize(os, f, size);
+    if (f != -1) {
+        bid = os_ffileid(os, f);
+        os_fclose(os, f);
+    }
+    check(s, "a sparse file larger than the volume", ok && bid.size==size);
+    if (ok) {
+        r = os_trash(os, a, bp, bid, 0);
+        check(s, "trash refuses a file too big for the bin",
+              r==TRASH_TOOBIG && sameid(os_fileid(os, a, bp), bid));
+
+        h = os_fopen(os, a, bp, FOPEN_HOLD);
+        check(s, "hold the big file", h != -1);
+        if (h != -1) {
+            // Windows 11 doesn't flag a too-big file before deleting it,
+            // so magog relies on the size check above: this only reports
+            r = os_trash(os, a, bp, bid, TRASHF_SINKONLY);
+            b32 intact = sameid(os_fileid(os, a, bp), bid);
+            check(s, "the held file survives the shell", intact);
+            print(out, r==TRASH_TOOBIG
+                       ? Str("info  the shell's sink refuses a file too big for the bin\n")
+                       : Str("info  the shell's sink can't tell a file too big for the bin: "
+                             "only the size check stops it\n"));
+            if (r!=TRASH_TOOBIG && r!=TRASH_FAIL) {
+                print(out, "FAIL  !!! os_trash said ");
+                print(out, r>=0 && r<countof(names) ? names[r] : Str("(no code)"));
+                print(out, "\n");
+                s->failed++;
+            }
+            flush(out);
+            os_fclose(os, h);
+        }
+    }
+    if (f != -1) {
+        check(s, "big file removed", os_remove(os, a, bp, bid));
+    }
+}
+
 // exe is this program, a file outside both folders that exists: were
 // the guard to fail, a link to it in the work folder would be harmless,
 // and Windows keeps a running program from being changed or removed.
@@ -449,6 +563,7 @@ static i32 cmdselftest(App *app, Arena a, Slice<Str> args)
     }
 
     stfiles(&s, a);
+    sttrash(&s, a);
     stguard(&s, a, exe);
     stmisc(&s, a, self);
     stengine(&s, a);

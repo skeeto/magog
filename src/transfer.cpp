@@ -34,6 +34,8 @@ enum : i32 {
     OUT_SPACE,           // not enough free space
     OUT_FAILED,          // err says why
     OUT_DISCARDED,       // the member's files are gone
+    OUT_GALAXY,          // Galaxy is running where this would write:
+                         //   err names it, and nothing was changed
 };
 
 enum : i64 {
@@ -71,21 +73,31 @@ struct Rec {
     i32        tries;      // network failures since a chunk last landed
     i32        rounds;     // read-backs that found bad chunks
     b32        restarted;  // no XML: restarted once on the CDN's MD5
+    b32        adopted;    // Galaxy began its partial, which magog
+                           //   continues: never removed, and every
+                           //   chunk checked again on reopening
 };
 
-static void putid(JsonOut *w, Str key, FileId id)
+// A file's identity as text, "<volume>:<index>" in hex.
+static Str idstr(Arena *a, FileId id)
 {
-    if (!id.ok) {
-        return;
-    }
     static u8 const digits[] = "0123456789abcdef";
-    u8 tmp[33];
+    u8 *tmp = alloc<u8>(a, 33);
     for (i32 i = 0; i < 16; i++) {
         tmp[i]    = digits[(id.volume >> (60 - 4*i)) & 15];
         tmp[17+i] = digits[(id.index  >> (60 - 4*i)) & 15];
     }
     tmp[16] = ':';
-    putstrkey(w, key, Str{tmp, 33});
+    return {tmp, 33};
+}
+
+static void putid(JsonOut *w, Str key, FileId id)
+{
+    if (id.ok) {
+        alignas(16) byte mem[64];
+        Arena a = {mem, mem+countof(mem)};
+        putstrkey(w, key, idstr(&a, id));
+    }
 }
 
 static FileId parseid(Str s)
@@ -152,6 +164,10 @@ static Str renderrec(Arena *a, Rec *r)
         putkey(&w, "restarted");
         putbool(&w, 1);
     }
+    if (r->adopted) {
+        putkey(&w, "adopted");
+        putbool(&w, 1);
+    }
     putend(&w);
     return finish(&b);
 }
@@ -188,6 +204,7 @@ static Rec readrec(Arena *perm, Json *j)
     r.tries     = (i32)jsonint(jsonget(j, "tries"), 0);
     r.rounds    = (i32)jsonint(jsonget(j, "rounds"), 0);
     r.restarted = jsonbool(jsonget(j, "restarted"), 0);
+    r.adopted   = jsonbool(jsonget(j, "adopted"), 0);
     return r;
 }
 
@@ -245,6 +262,108 @@ static i64 chunklen(i64 total, i64 k)
 {
     i64 beg = k * CHUNK_SIZE;
     return total-beg<CHUNK_SIZE ? total-beg : CHUNK_SIZE;
+}
+
+
+// An adopted partial whose file GOG changed: never discarded, it waits
+// on the user, who may leave it to Galaxy.
+#define ADOPTED_CHANGED Str("GOG changed this file since Galaxy began it: its partial is kept for Galaxy")
+
+// Galaxy's gate
+//
+// While Galaxy runs, magog writes nothing in a game folder whose !Temp
+// holds files magog doesn't own, and nothing at all to a partial it
+// adopted from Galaxy. Each write job looks when it starts, and a
+// download looks again at every .state write, so Galaxy starting midway
+// stops it within FLUSH_US. The job then ends OUT_GALAXY having changed
+// nothing more, and the coordinator holds the item for GALAXY_POLL.
+
+static Str galaxyexes[] = {
+    "GalaxyClient.exe", "GalaxyClientService.exe", "GalaxyCommunication.exe",
+};
+
+enum : i64 {
+    GALAXY_POLL = 10000,  // ms between looks while held
+};
+
+// The first of Galaxy's programs found running, or null.
+static Str galaxyrunning(Os *os, Arena scratch)
+{
+    for (i32 i = 0; i < countof(galaxyexes); i++) {
+        if (os_running(os, scratch, galaxyexes[i])) {
+            return galaxyexes[i];
+        }
+    }
+    return {};
+}
+
+// Whether a file in !Temp is magog's: a .magog- temporary, or one of
+// owned's lines: an identity in idstr form, or "n:" and the
+// !Temp-relative name of a file a running job may be creating, whose
+// .download and .state it owns. "*" owns nothing else.
+static b32 ownedfile(Os *os, Arena scratch, Str path, Str rel, Str name, Str owned)
+{
+    if (owntemp(name)) {
+        return 1;
+    } else if (owned == "*") {
+        return 0;
+    }
+    FileId id = os_fileid(os, scratch, path);
+    if (!id.ok) {
+        return 1;  // gone since it was listed
+    }
+    Str want = idstr(&scratch, id);
+    Str base = {};
+    if (endswithfold(rel, ".download")) {
+        base = Str{rel.data, rel.len-9};
+    } else if (endswithfold(rel, ".state")) {
+        base = Str{rel.data, rel.len-6};
+    }
+    for (Str rest = owned; rest.len;) {
+        Cut c = cut(rest, '\n');
+        rest  = c.tail;
+        if (equalfold(c.head, want)) {
+            return 1;
+        } else if (base.len && startswith(c.head, "n:") &&
+                   equalfold(Str{c.head.data+2, c.head.len-2}, base)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Whether <folder>/!Temp, or a folder in it, holds anything magog
+// doesn't own.
+static b32 foreigntemp(Os *os, Arena scratch, Str root, Str folder, Str owned)
+{
+    Str temp = concat(&scratch, concat(&scratch, concat(&scratch, root, "/"), folder), "/!Temp");
+    for (Dirent *e = os_list(os, &scratch, temp); e; e = e->next) {
+        Str path = concat(&scratch, concat(&scratch, temp, "/"), e->name);
+        if (!e->isdir) {
+            if (!ownedfile(os, scratch, path, e->name, e->name, owned)) return 1;
+            continue;
+        }
+        for (Dirent *f = os_list(os, &scratch, path); f; f = f->next) {
+            Str rel = concat(&scratch, concat(&scratch, e->name, "/"), f->name);
+            Str sub = concat(&scratch, concat(&scratch, temp, "/"), rel);
+            if (f->isdir || !ownedfile(os, scratch, sub, rel, f->name, owned)) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+// Why a write into folder must wait for Galaxy, or null to go ahead.
+static Str galaxygate(Os *os, Arena *a, Str root, Str folder, Str owned, b32 adopted)
+{
+    Str exe = galaxyrunning(os, *a);
+    if (!exe.data) {
+        return {};
+    } else if (!adopted && !foreigntemp(os, *a, root, folder, owned)) {
+        return {};
+    }
+    return concat(a, concat(a, "waiting for Galaxy to close (", exe), " is running)");
 }
 
 // Wait before try k (from 1): 1 s doubling to 5 min, within 25% either
@@ -306,6 +425,8 @@ struct Xfer {
     iz       sfd;         // .state, or -1
     i64      flushed;     // os_ticks at the last .state write
     i64      rate;        // fault plan: bytes per second, 0 for no limit
+    Str      owned;       // what magog owns in this folder's !Temp
+    Str      galaxy;      // Galaxy started: why to stop
 
     // The request in flight
     u8      *buf;         // one chunk
@@ -363,6 +484,14 @@ static b32 xflush(Xfer *x)
     b32 ok = os_fwrite(os, x->sfd, st, 0) && os_fflush(os, x->sfd);
     x->flushed = os_ticks(os);
     return ok;
+}
+
+// Why to wait for Galaxy before writing, or null.
+static Str xgate(Xfer *x)
+{
+    Arena t   = x->tmp;  // looked at every FLUSH_US: nothing kept
+    Str   why = galaxygate(x->app->os, &t, x->fs.root, x->folder, x->owned, x->rec.adopted);
+    return why.data ? clone(&x->perm, why) : why;
 }
 
 static void xclose(Xfer *x)
@@ -692,7 +821,10 @@ static i32 xopen(Xfer *x, Str *err)
     }
 
     Str at = xfind(x, x->rec.part, x->download, x->ptemp);
-    if (!at.data) {
+    if (!at.data && x->rec.adopted) {
+        *err = concat(&x->perm, x->rec.file, ".download, Galaxy's partial, is no longer in !Temp");
+        return OPEN_BLOCKED;  // never made anew: it was Galaxy's
+    } else if (!at.data) {
         if (os_fileid(os, x->tmp, xabs(x, x->download)).ok) {
             *err = concat(&x->perm, x->rec.file, ".download in !Temp was changed by another program");
             return OPEN_BLOCKED;
@@ -710,7 +842,10 @@ static i32 xopen(Xfer *x, Str *err)
                        : Str{"could not open the partial"};
         return blocked ? OPEN_BLOCKED : OPEN_FAILED;
     }
-    if (os_ffileid(os, x->fd).size != x->total) {
+    if (os_ffileid(os, x->fd).size!=x->total && x->rec.adopted) {
+        *err = concat(&x->perm, x->rec.file, ".download, Galaxy's partial, is not this file's size");
+        return OPEN_BLOCKED;
+    } else if (os_ffileid(os, x->fd).size != x->total) {
         // Own, but not this size (no XML, the CDN's file changed)
         if (!os_fsetsize(os, x->fd, x->total)) {
             *err = "not enough free space";
@@ -723,12 +858,23 @@ static i32 xopen(Xfer *x, Str *err)
     }
 
     at = x->rec.statefile.ok ? xfind(x, x->rec.statefile, x->statepath, x->stemp) : Str{};
+    FileId gst = os_fileid(os, x->tmp, xabs(x, x->statepath));
     if (at.data) {
         x->sfd = xstageopen(x, at, x->statepath, x->rec.statefile, &blocked);
         if (x->sfd != -1) {
             xreadstate(x);
         }
-    } else if (os_fileid(os, x->tmp, xabs(x, x->statepath)).ok ||
+    } else if (x->rec.adopted && gst.ok && !gst.isdir && !gst.reparse) {
+        // Galaxy wrote its .state anew: take it, since every chunk of an
+        // adopted partial is checked again below anyway
+        x->rec.statefile = gst;
+        if (xsave(x)) {
+            x->sfd = fsupdate(&x->fs, x->tmp, x->statepath, x->rec.statefile);
+        }
+        if (x->sfd != -1) {
+            xreadstate(x);
+        }
+    } else if (gst.ok ||
                os_fileid(os, x->tmp, xabs(x, x->stemp)).ok) {
         blocked = 1;
     } else {
@@ -751,9 +897,13 @@ static i32 xopen(Xfer *x, Str *err)
         return blocked ? OPEN_BLOCKED : OPEN_FAILED;
     }
 
-    // Chunks written since the last .state count if their MD5s match
+    // Chunks written since the last .state count if their MD5s match.
+    // An adopted partial's done chunks are checked too: Galaxy may have
+    // written to it since.
     for (i32 k = 0; k < x->n; k++) {
-        if (x->state[k]!=CHUNK_DONE && xchunkok(x, k)) {
+        if (x->rec.adopted && x->want[k].len) {
+            x->state[k] = xchunkok(x, k) ? CHUNK_DONE : CHUNK_TODO;
+        } else if (x->state[k]!=CHUNK_DONE && xchunkok(x, k)) {
             x->state[k] = CHUNK_DONE;
         } else if (x->state[k]==CHUNK_DONE && !x->want[k].len) {
             x->state[k] = CHUNK_TODO;  // no XML, and no MD5 recorded
@@ -833,9 +983,14 @@ static b32 xchunk(Xfer *x, i32 k)
     if (faultat(x->faults, "chunk") == "exit") {
         os_exit(os, 3);
     }
-    if (os_ticks(os)-x->flushed >= FLUSH_US && !xflush(x)) {
-        x->ioerr = "could not write the .state";
-        return 0;
+    if (os_ticks(os)-x->flushed >= FLUSH_US) {
+        x->galaxy = xgate(x);
+        if (x->galaxy.data) {
+            return 0;  // xend writes the .state, its handle held all along
+        } else if (!xflush(x)) {
+            x->ioerr = "could not write the .state";
+            return 0;
+        }
     }
     return 1;
 }
@@ -952,6 +1107,7 @@ enum : i32 {
     GET_WRONG,    // a 206 for another range
     GET_IOERR,
     GET_RESET,    // no XML: start over (done by the next run)
+    GET_GALAXY,   // Galaxy started
 };
 
 // One request for chunks beg..end, inclusive, or the whole file.
@@ -1017,7 +1173,10 @@ static i32 xget(Xfer *x, i64 beg, i64 end, b32 ranged, Str *err)
     }
 
     // The sink ended it, or a status it doesn't take
-    if (x->ioerr.data) {
+    if (x->galaxy.data) {
+        *err = x->galaxy;
+        return GET_GALAXY;
+    } else if (x->ioerr.data) {
         *err = x->ioerr;
         return GET_IOERR;
     } else if (x->toofail) {
@@ -1075,6 +1234,7 @@ static Xfer *xbegin(Worker *w, Arena *a, JobSpec *j, JobOut *o)
     x->dir    = tempfolder(&x->perm, j->s[0], j->s[1]);
     Int rate  = parseint(faultvalue(x->faults, "rate"));
     x->rate   = rate.ok ? rate.val : 0;
+    x->owned  = j->s[2];
     if (!safename(j->s[0]) || !safename(j->s[1]) || !safename(x->rec.file) ||
             partialname(x->rec.file)) {
         o->status = OUT_FAILED;
@@ -1134,13 +1294,18 @@ static void jobfetch(Worker *w, Arena *a, JobSpec *j, JobOut *o)
     if (!x) {
         return;
     }
-    Str err = {};
+    Str err = xgate(x);
+    if (err.data) {
+        return xend(x, o, OUT_GALAXY, err);
+    }
     i32 g   = xfreshen(x, o, &err);
     if (g != GET_OK) {
         i32 st = g==GET_GONE ? OUT_GONE : g==GET_HOLD ? OUT_HELD : OUT_FAILED;
         return xend(x, o, g==GET_STOP ? OUT_FAILED : st, err);
     }
-    if (xchanged(x)) {
+    if (xchanged(x) && x->rec.adopted) {
+        return xend(x, o, OUT_BLOCKED, ADOPTED_CHANGED);
+    } else if (xchanged(x)) {
         xadopt(x);
         if (x->rec.part.ok) {
             return xend(x, o, OUT_REISSUED, "GOG changed this file since it was queued");
@@ -1201,7 +1366,9 @@ static void jobfetch(Worker *w, Arena *a, JobSpec *j, JobOut *o)
             }
             continue;
         case GET_RANGE:
-            if (x->rangetotal>=0 && x->rangetotal!=x->total) {
+            if (x->rangetotal>=0 && x->rangetotal!=x->total && x->rec.adopted) {
+                return xend(x, o, OUT_BLOCKED, ADOPTED_CHANGED);
+            } else if (x->rangetotal>=0 && x->rangetotal!=x->total) {
                 x->rec.bytes = x->rangetotal;
                 return xend(x, o, OUT_REISSUED, "GOG changed this file since it was queued");
             } else if (++ranges >= 2) {
@@ -1218,7 +1385,9 @@ static void jobfetch(Worker *w, Arena *a, JobSpec *j, JobOut *o)
                 i32 st = g==GET_GONE ? OUT_GONE : g==GET_HOLD ? OUT_HELD : OUT_FAILED;
                 return xend(x, o, st, err);
             }
-            if (xchanged(x)) {
+            if (xchanged(x) && x->rec.adopted) {
+                return xend(x, o, OUT_BLOCKED, ADOPTED_CHANGED);
+            } else if (xchanged(x)) {
                 xadopt(x);
                 return xend(x, o, OUT_REISSUED, "GOG changed this file since it was queued");
             } else if (g==GET_OK && x->toofail) {
@@ -1239,6 +1408,8 @@ static void jobfetch(Worker *w, Arena *a, JobSpec *j, JobOut *o)
         }
         case GET_IOERR:
             return xend(x, o, OUT_FAILED, err);
+        case GET_GALAXY:
+            return xend(x, o, OUT_GALAXY, err);
         case GET_STOP:
             return xend(x, o, OUT_FAILED, "stopped");
         default:
@@ -1264,6 +1435,10 @@ static void jobreadback(Worker *w, Arena *a, JobSpec *j, JobOut *o)
     }
     App *app = x->app;
     Os  *os  = app->os;
+    Str  why = xgate(x);
+    if (why.data) {
+        return xend(x, o, OUT_GALAXY, why);
+    }
     x->total = x->rec.bytes;
     x->n     = (i32)chunkcount(x->total);
     x->want  = alloc<Str>(&x->perm, x->n);
@@ -1388,7 +1563,13 @@ static void jobdiscard(Worker *w, Arena *a, JobSpec *j, JobOut *o)
     if (!x) {
         return;
     }
-    Os *os = x->app->os;
+    Os *os  = x->app->os;
+    Str why = xgate(x);
+    if (why.data) {
+        return xend(x, o, OUT_GALAXY, why);
+    } else if (x->rec.adopted) {
+        return xend(x, o, OUT_FAILED, "magog never removes a partial Galaxy began");
+    }
     b32 ok = xforget(x);
     if (x->rec.staged.ok) {
         Str staged = xjoin(x, x->rec.file);

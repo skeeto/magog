@@ -146,11 +146,20 @@ struct FileState {
     b32     download;  // FILE_PARTIAL: a .download, else finished in !Temp
     b32     sparse;    // the local file is sparse: suspect, never OK
     Partial partial;   // of the .download
+    FileId  partid;    // FILE_PARTIAL: the file's identity, for ownership
+    b32     listed;    // FILE_SIZE: another product lists this name at
+    i32     other;     //   the local size, its file here: not a reissue
+    b32     elsewhere; // found only in one of its game's other folders
+    Str     dir;       // the folder it was found in, on disk
 };
 
 struct OldFile {
     i32 lister;    // a game listing this name, or -1 if none does
     b32 samesize;  // with lister: one of its files has this size
+    b32 sizeknown; // with lister: that file's size is known
+    b32 sparse;    // suspect: never recycled as an old installer
+    Str sub;       // "old/<date>" for a file of an archived set, else null
+    Str dir;       // the game's other folder it is in, else null
     Str name;
     i64 size;
     i64 mtime;
@@ -161,10 +170,24 @@ struct GameScan {
     b32            folder;    // its folder exists
     b32            complete;  // every wanted file is ok
     b32            allnamed;  // every file's name is known
+    Str            dirname;   // its folder's name on disk, if it exists:
+                              //   the write target
+    b32            aliased;   // dirname is an alias, not the slug
+    b32            guessed;   // a stray folder's files suggest this game
+    Slice<Str>     others;    // its other folders (aliases), scanned only
     Slice<OldFile> old;       // installer-looking files GOG doesn't list,
                               //   in folder listing order
+    Slice<OldFile> archived;  // files in its old/<date>/ folders, the sets
+                              //   reissues displaced
     Slice<OldFile> elsewhere; // installer-looking files another game
                               //   lists, so never old
+};
+
+// A stray folder whose files only one game lists.
+struct Guess {
+    Str folder;
+    i32 game;   // -1 if none
+    i32 hits;   // its files that game lists
 };
 
 struct Scan {
@@ -174,6 +197,7 @@ struct Scan {
     FileState *files;   // one per lib->files
     GameScan  *games;   // one per lib->games
     Slice<Str> strays;  // folders matching no game, in listing order
+    Slice<Guess> guesses; // strays whose files suggest a game
 };
 
 // A folder given on the command line, without trailing separators, and
@@ -187,9 +211,91 @@ static Str scanroot(Arena *a, Str dir)
     return dir;
 }
 
+// Installer-looking files of a folder of the game that GOG doesn't list
+// for it: old, or listed by another game. dir is the folder's name on disk
+// for one of the game's other folders, else null.
+static void scanold(Arena *perm, Arena tmp, Library *lib, GameScan *gs, Map<b32> **known,
+                    Dirent *entries, Str dir)
+{
+    for (Dirent *f = entries; f; f = f->next) {
+        if (f->isdir || upsert(known, foldcase(&tmp, f->name), 0) ||
+                !installerlike(f->name)) {
+            continue;
+        }
+        OldFile o = {};
+        o.lister = -1;
+        o.name   = f->name;
+        o.dir    = dir;
+        o.size   = f->size;
+        o.mtime  = f->mtime;
+        o.sparse = f->sparse;
+        // Any product of any game listing the name makes it current
+        // somewhere, perhaps at another size: never old. The same
+        // size is preferred, then a known size, then a name alone.
+        Slice<i32> hits = lookupname(lib, tmp, f->name);
+        for (iz h = 0; h < hits.len; h++) {
+            LibFile *lf    = &lib->files[hits[h]];
+            b32      known = lf->bytes >= 0;
+            b32      same  = known && lf->bytes==f->size;
+            if (o.lister<0 || (!o.samesize && same) || (!o.sizeknown && known)) {
+                o.lister    = lf->game;
+                o.samesize  = same;
+                o.sizeknown = known;
+            }
+        }
+        if (o.lister < 0) {
+            gs->old = push(perm, gs->old, o);
+        } else {
+            gs->elsewhere = push(perm, gs->elsewhere, o);
+        }
+    }
+}
+
+// The one game a folder's files name, if only one: by the names GOG
+// lists, ignoring names more than one game lists. -1 if none or several.
+static Guess guessfolder(Os *os, Arena scratch, Library *lib, Str dir, Str name)
+{
+    Guess r = {};
+    r.game  = -1;
+    r.folder = name;
+    for (Dirent *f = os_list(os, &scratch, dir); f; f = f->next) {
+        if (f->isdir) continue;
+        Slice<i32> hits = lookupname(lib, scratch, f->name);
+        i32 game = -1;
+        b32 one  = hits.len > 0;
+        for (iz h = 0; h < hits.len; h++) {
+            i32 gi = lib->files[hits[h]].game;
+            one &= game<0 || gi==game;
+            game = gi;
+        }
+        if (!one) {
+            continue;  // unknown, or shared between games
+        } else if (r.game>=0 && r.game!=game) {
+            r.game = -1;  // names of two games: no guess
+            r.hits = 0;
+            return r;
+        }
+        r.game = game;
+        r.hits++;
+    }
+    return r;
+}
+
+// The guess for a stray folder, if its files suggest a game.
+static Guess *strayguess(Scan *scan, Str folder)
+{
+    for (iz i = 0; i < scan->guesses.len; i++) {
+        if (scan->guesses[i].folder == folder) {
+            return scan->guesses.data + i;
+        }
+    }
+    return 0;
+}
+
 // Compare root with the library. Results go in perm; scratch must not
-// overlap it.
-static Scan scanfolder(Os *os, Arena *perm, Arena scratch, Library *lib, Filter *flt, Str root)
+// overlap it. aliases name folders confirmed as games' (config.cpp).
+static Scan scanfolder(Os *os, Arena *perm, Arena scratch, Library *lib, Filter *flt, Str root,
+                       Slice<Alias> aliases = {})
 {
     Scan r = {};
     r.lib   = lib;
@@ -204,13 +310,47 @@ static Scan scanfolder(Os *os, Arena *perm, Arena scratch, Library *lib, Filter 
         if (e->isdir) addentry(&folders, perm, e);
     }
 
+    // Each existing alias folder, by game; and every alias folder
+    Map<i32> *byid = 0;
+    for (iz gi = 0; gi < lib->games.len; gi++) {
+        Buf b(&scratch, 24);
+        print(&b, lib->games[gi].id);
+        *upsert(&byid, finish(&b), &scratch) = (i32)gi;
+    }
+    Slice<Dirent *> *aliased  = alloc<Slice<Dirent *>>(&scratch, lib->games.len);
+    Map<b32>        *isalias  = 0;
+    for (iz i = 0; i < aliases.len; i++) {
+        Alias *al = aliases.data + i;
+        Buf    b(&scratch, 24);
+        print(&b, al->game);
+        i32    *gi = upsert(&byid, finish(&b), 0);
+        Dirent *e  = safename(al->folder) ? findentry(&folders, scratch, al->folder) : 0;
+        i32    *owner = e ? upsert(&lib->byslug, foldcase(&scratch, e->name), 0) : 0;
+        if (!gi || !e || e->reparse || (owner && *owner!=*gi)) {
+            continue;  // a game no longer listed, a folder gone, a link,
+                       // or another game's own folder
+        }
+        *upsert(&isalias, foldcase(&scratch, e->name), &scratch) = 1;
+        if (!equalfold(e->name, lib->games[*gi].slug)) {
+            aliased[*gi] = push(&scratch, aliased[*gi], e);
+        }
+    }
+
     for (iz gi = 0; gi < lib->games.len; gi++) {
         Game     *g   = &lib->games[gi];
         GameScan *gs  = r.games + gi;
         Arena     tmp = scratch;
         Dirent   *fe  = safename(g->slug) ? findentry(&folders, tmp, g->slug) : 0;
-        Str       dir = join(&tmp, root, fe ? fe->name : g->slug);
-        gs->folder = fe != 0;
+        iz        nal = aliased[gi].len;
+        // The write target: the slug folder, else its first alias
+        Dirent   *pe  = fe ? fe : nal ? aliased[gi][0] : 0;
+        Str       dir = join(&tmp, root, pe ? pe->name : g->slug);
+        gs->folder  = pe != 0;
+        gs->aliased = !fe && nal;
+        gs->dirname = pe ? pe->name : Str{};
+        for (iz k = fe ? 0 : 1; k < nal; k++) {
+            gs->others = push(perm, gs->others, aliased[gi][k]->name);
+        }
 
         Dirent        *entries = 0;
         Map<Dirent *> *local   = 0;
@@ -223,6 +363,20 @@ static Scan scanfolder(Os *os, Arena *perm, Arena scratch, Library *lib, Filter 
             }
             for (Dirent *f = os_list(os, &tmp, tempdir); f; f = f->next) {
                 if (!f->isdir) addentry(&parts, &tmp, f);
+            }
+        }
+        // Its other folders, files only: the first holding a name wins
+        Dirent       **oentries = alloc<Dirent *>(&tmp, gs->others.len);
+        Map<Dirent *> *olocal   = 0;
+        Map<Str>      *odir     = 0;
+        for (iz k = 0; k < gs->others.len; k++) {
+            oentries[k] = os_list(os, perm, join(&tmp, root, gs->others[k]));
+            for (Dirent *f = oentries[k]; f; f = f->next) {
+                Str key = foldcase(&tmp, f->name);
+                if (!f->isdir && !upsert(&olocal, key, 0)) {
+                    *upsert(&olocal, key, &tmp) = f;
+                    *upsert(&odir, key, &tmp)   = gs->others[k];
+                }
             }
         }
 
@@ -251,6 +405,16 @@ static Scan scanfolder(Os *os, Arena *perm, Arena scratch, Library *lib, Filter 
                 Dirent *q  = findentry(&parts, tmp, dl);
                 Str     sn = concat(&tmp, d->filename, ".state");
                 Dirent *qs = findentry(&parts, tmp, sn);
+                if (!f && !p && !q) {
+                    // Present in one of its other folders, perhaps
+                    f = findentry(&olocal, tmp, d->filename);
+                    if (f) {
+                        fs->elsewhere = 1;
+                        fs->dir = *upsert(&odir, foldcase(&tmp, d->filename), 0);
+                    }
+                } else if (f) {
+                    fs->dir = gs->dirname;
+                }
                 if (f) {
                     fs->size   = f->size;
                     fs->mtime  = f->mtime;
@@ -262,9 +426,21 @@ static Scan scanfolder(Os *os, Arena *perm, Arena scratch, Library *lib, Filter 
                     fs->status = FILE_OK;
                 } else if (f) {
                     fs->status = FILE_SIZE;
+                    // A name shared with another product, at the size
+                    // that one lists, is that file: never a reissue
+                    Slice<i32> hits = lookupname(lib, tmp, d->filename);
+                    for (iz h = 0; h < hits.len && !fs->listed; h++) {
+                        LibFile *o = &lib->files[hits[h]];
+                        if (hits[h]!=g->file+k && o->bytes==f->size &&
+                                (o->game!=d->game || o->product!=d->product)) {
+                            fs->listed = 1;
+                            fs->other  = hits[h];
+                        }
+                    }
                 } else if (q || p) {
                     fs->status   = FILE_PARTIAL;
                     fs->download = q != 0;
+                    fs->partid   = os_fileid(os, tmp, join(&tmp, tempdir, q ? q->name : p->name));
                     if (q) {
                         Str sp    = qs ? join(&tmp, tempdir, qs->name) : Str{};
                         Str state = qs ? os_read(os, &tmp, sp, 1<<20) : Str{};
@@ -279,39 +455,139 @@ static Scan scanfolder(Os *os, Arena *perm, Arena scratch, Library *lib, Filter 
             }
         }
 
-        // Local installer-looking files GOG no longer lists
-        for (Dirent *f = entries; f; f = f->next) {
-            if (f->isdir || upsert(&known, foldcase(&tmp, f->name), 0) ||
-                    !installerlike(f->name)) {
+        // Local installer-looking files GOG no longer lists, in every
+        // folder of the game
+        scanold(perm, tmp, lib, gs, &known, entries, {});
+        for (iz k = 0; k < gs->others.len; k++) {
+            scanold(perm, tmp, lib, gs, &known, oentries[k], gs->others[k]);
+        }
+
+        // Archived sets, which magog moved into old/<date>/ itself
+        Str olddir = join(&tmp, dir, "old");
+        for (Dirent *d = gs->folder ? os_list(os, perm, olddir) : 0; d; d = d->next) {
+            if (!d->isdir || d->reparse || !olddate(d->name)) {
                 continue;
             }
-            OldFile o = {};
-            o.lister = -1;
-            o.name   = f->name;
-            o.size   = f->size;
-            o.mtime  = f->mtime;
-            // Any product of any game listing the name makes it current
-            // somewhere, perhaps at another size: never old
-            Slice<i32> hits = lookupname(lib, tmp, f->name);
-            for (iz h = 0; h < hits.len; h++) {
-                LibFile *lf = &lib->files[hits[h]];
-                if (o.lister<0 || (!o.samesize && lf->bytes==f->size)) {
-                    o.lister   = lf->game;
-                    o.samesize = lf->bytes == f->size;
+            Str sub = concat(perm, "old/", d->name);
+            for (Dirent *f = os_list(os, perm, join(&tmp, olddir, d->name)); f; f = f->next) {
+                if (f->isdir || f->reparse) {
+                    continue;
                 }
-            }
-            if (o.lister < 0) {
-                gs->old = push(perm, gs->old, o);
-            } else {
-                gs->elsewhere = push(perm, gs->elsewhere, o);
+                OldFile o = {};
+                o.lister = -1;
+                o.name   = f->name;
+                o.sub    = sub;
+                o.size   = f->size;
+                o.mtime  = f->mtime;
+                o.sparse = f->sparse;
+                gs->archived = push(perm, gs->archived, o);
             }
         }
     }
 
+    // Folders matching no game, and the game their files suggest: no new
+    // folder is made for that game until the guess is confirmed
     for (Dirent *e = list; e; e = e->next) {
-        if (e->isdir && !upsert(&lib->byslug, foldcase(&scratch, e->name), 0)) {
-            r.strays = push(perm, r.strays, e->name);
+        Str key = foldcase(&scratch, e->name);
+        if (!e->isdir || upsert(&lib->byslug, key, 0) || upsert(&isalias, key, 0)) {
+            continue;
         }
+        r.strays = push(perm, r.strays, e->name);
+        if (e->reparse || !safename(e->name)) {
+            continue;
+        }
+        Guess gu = guessfolder(os, scratch, lib, join(&scratch, root, e->name), e->name);
+        if (gu.game >= 0) {
+            gu.folder = e->name;
+            r.guesses = push(perm, r.guesses, gu);
+            r.games[gu.game].guessed = 1;
+        }
+    }
+    return r;
+}
+
+// A file's path relative to the root: in the folder it was found in,
+// else where it would be placed.
+static Str filerel(Arena *a, Library *lib, Scan *scan, i32 fi)
+{
+    LibFile   *f   = &lib->files[fi];
+    FileState *fs  = scan->files + fi;
+    GameScan  *gs  = scan->games + f->game;
+    Str        dir = fs->dir.len     ? fs->dir
+                   : gs->dirname.len ? gs->dirname
+                   :                   lib->games[f->game].slug;
+    return concat(a, concat(a, dir, "/"), f->filename);
+}
+
+
+// Letters and digits only, lowercased: "Heroes_3 HD" is "heroes3hd".
+static Str squash(Arena *a, Str s)
+{
+    Str r = {};
+    r.data = alloc<u8>(a, s.len);
+    for (iz i = 0; i < s.len; i++) {
+        u8 c = s[i];
+        c = c>='A' && c<='Z' ? (u8)(c + 32) : c;
+        if ((c>='a' && c<='z') || (c>='0' && c<='9')) {
+            r.data[r.len++] = c;
+        }
+    }
+    return r;
+}
+
+// How alike two squashed names are, 0 to 100: Dice's coefficient over
+// their letter pairs.
+static i32 likeness(Arena scratch, Str a, Str b)
+{
+    if (a.len<2 || b.len<2) {
+        return a.len && a==b ? 100 : 0;
+    }
+    Map<i32> *pairs = 0;
+    for (iz i = 0; i+1 < a.len; i++) {
+        (*upsert(&pairs, Str{a.data+i, 2}, &scratch))++;
+    }
+    iz common = 0;
+    for (iz i = 0; i+1 < b.len; i++) {
+        i32 *n = upsert(&pairs, Str{b.data+i, 2}, 0);
+        if (n && *n) {
+            (*n)--;
+            common++;
+        }
+    }
+    return (i32)(200*common / (a.len - 1 + b.len - 1));
+}
+
+struct Suggestion {
+    i32 game;
+    i32 score;  // likeness, 0 to 100
+};
+
+// Games without a folder whose slug or title is most like a stray
+// folder's name, best first: at most max, each at least 50 alike.
+static Slice<Suggestion> suggestgames(Arena *perm, Library *lib, Scan *scan, Str folder, iz max)
+{
+    Slice<Suggestion> r = {};
+    r.data = alloc<Suggestion>(perm, max);
+    r.cap  = max;
+    Str name = squash(perm, folder);
+    for (iz gi = 0; gi < lib->games.len; gi++) {
+        if (scan->games[gi].folder) continue;
+        Game *g     = &lib->games[gi];
+        Arena tmp   = *perm;  // after the last of perm's allocations
+        i32   slug  = likeness(tmp, name, squash(&tmp, g->slug));
+        i32   title = likeness(tmp, name, squash(&tmp, g->title));
+        i32   score = slug>title ? slug : title;
+        if (score < 50) continue;
+        // Into the short list, sorted
+        iz at = r.len;
+        for (; at>0 && r.data[at-1].score<score; at--) {}
+        if (at >= max) continue;
+        r.len += r.len < max;
+        for (iz k = r.len-1; k > at; k--) {
+            r.data[k] = r.data[k-1];
+        }
+        r.data[at].game  = (i32)gi;
+        r.data[at].score = score;
     }
     return r;
 }

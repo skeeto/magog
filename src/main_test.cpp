@@ -12,7 +12,10 @@
 // be made to fail (failat) without any effect, for fault tests, as can
 // writes, appends and syncs (failio). Open handles share as the Win32
 // layer's do: a writer or lock holder blocks other writers, moves,
-// removals and links of that file, and unbuffered reads must be aligned.
+// removals and links of that file, a holder (FOPEN_HOLD) blocks writers,
+// moves, removals and recycling but not links, and unbuffered reads must
+// be aligned. The Recycle Bin is a capacity and a count: recycling a
+// file removes it.
 //
 // This is free and unencumbered software released into the public domain.
 #include <stdio.h>
@@ -89,11 +92,19 @@ struct Os {
     VFile   *files;     // newest first
     VRoute  *routes;
     VEnv    *env;
-    Str      running;   // a running process's name, if any
+    Str      running;   // running processes' names, comma-separated
     i64      now;       // Unix epoch milliseconds, advanced by tests
     i64      utcoffset;
     i64      diskfree;
     b32      nolinks;   // os_volumeok: a volume without hard links
+    i64      bincap;    // the Recycle Bin's capacity, -1 unknown
+    i64      binused;   // bytes in it
+    i64      binitems;  // items in it
+    b32      binnuke;   // it deletes at once
+    i64      volsize;   // os_trashinfo's volume size
+    i32      binsink;   // 1: the shell nukes a too-big file despite the
+                        //   sink (TRASHF_SINKONLY), a sink failure
+    i32      recycled;  // files os_trash recycled
     u64      nextid;
     i32      requests;  // os_http calls
     iz       piece;     // body bytes per sink call, 0 for all at once
@@ -262,9 +273,9 @@ static b32 vio(Os *os)
     return ++os->ioops != os->failio;
 }
 
-// Whether an open handle keeps n from being opened for writing or
-// deletion: writers share only reading, and a lock shares nothing.
-static b32 vbusy(Os *os, VNode *n)
+// Whether an open handle writes n, or locks it: writers share only
+// reading, and a lock shares nothing.
+static b32 vwriting(Os *os, VNode *n)
 {
     for (iz i = 0; i < countof(os->handles); i++) {
         VHandle *h = os->handles + i;
@@ -274,6 +285,19 @@ static b32 vbusy(Os *os, VNode *n)
         }
     }
     return 0;
+}
+
+// Whether an open handle keeps n from being opened for writing or
+// deletion: a writer or lock, or a holder, which shares only reading.
+static b32 vbusy(Os *os, VNode *n)
+{
+    for (iz i = 0; i < countof(os->handles); i++) {
+        VHandle *h = os->handles + i;
+        if (h->open && h->node==n && h->mode==FOPEN_HOLD) {
+            return 1;
+        }
+    }
+    return vwriting(os, n);
 }
 
 static b32 vlocked(Os *os, VNode *n)
@@ -508,6 +532,11 @@ static iz os_fopen(Os *os, Arena, Str path, i32 mode)
             return -1;
         }
         return newhandle(os, f->node, mode);
+    case FOPEN_HOLD:
+        if (!f || !f->node || f->reparse || vwriting(os, f->node)) {
+            return -1;
+        }
+        return newhandle(os, f->node, mode);
     }
     return -1;
 }
@@ -615,7 +644,7 @@ static b32 os_move(Os *os, Arena, Str from, Str to, FileId want)
 static b32 os_hardlink(Os *os, Arena, Str existing, Str link)
 {
     VFile *f = vfind(os, existing, 0);
-    if (!vmutate(os) || !f || !f->node || f->reparse || vbusy(os, f->node) ||
+    if (!vmutate(os) || !f || !f->node || f->reparse || vwriting(os, f->node) ||
             vexists(os, link) || !visdir(os, vparent(link))) {
         return 0;
     }
@@ -645,6 +674,59 @@ static b32 os_remove(Os *os, Arena, Str path, FileId want)
     f->node->links--;
     vunlink(os, f);
     return 1;
+}
+
+static TrashInfo os_trashinfo(Os *os, Arena, Str)
+{
+    TrashInfo r = {};
+    r.capacity = os->bincap;
+    r.used     = os->binused;
+    r.items    = os->binitems;
+    r.volsize  = os->volsize;
+    r.nuke     = os->binnuke;
+    r.ok       = 1;
+    return r;
+}
+
+// The Win32 layer's checks, in its order. The shell is the sink: it
+// refuses whatever wouldn't fit, unless binsink makes it nuke instead.
+static i32 os_trash(Os *os, Arena, Str path, FileId want, i32 flags)
+{
+    if (!vmutate(os)) {
+        return TRASH_FAIL;
+    } else if (path.len > 259) {
+        return TRASH_TOOLONG;
+    }
+    VFile *f = vfind(os, path, 0);
+    if (!f || !f->node || f->reparse || !sameid(nodeid(f->node), want)) {
+        return TRASH_NOTFILE;
+    }
+    i64 size = f->node->len;
+    i64 used = os->binused>0 ? os->binused : 0;
+    b32 big  = os->binnuke || (os->bincap>=0 && size>os->bincap-used);
+    if (!(flags & TRASHF_SINKONLY)) {
+        if (os->binnuke) {
+            return TRASH_NUKE;
+        } else if (os->bincap < 0) {
+            return TRASH_NOBIN;
+        } else if (big) {
+            return TRASH_TOOBIG;
+        }
+    }
+    if (vbusy(os, f->node)) {
+        return TRASH_FAIL;  // the shell can't move it
+    } else if (big && os->binsink!=1) {
+        return TRASH_TOOBIG;
+    }
+    f->node->links--;
+    vunlink(os, f);
+    if (big) {
+        return TRASH_NUKED;
+    }
+    os->binused += size;
+    os->binitems++;
+    os->recycled++;
+    return TRASH_OK;
 }
 
 static b32 os_rmdir(Os *os, Arena, Str path)
@@ -758,7 +840,14 @@ static Str os_getenv(Os *os, Arena *a, Str name)
 
 static b32 os_running(Os *os, Arena, Str exe)
 {
-    return os->running.len && equalfold(os->running, exe);
+    for (Cut c = {{}, os->running, 1}; c.ok;) {
+        c = cut(c.tail, ',');
+        Str name = trim(c.head);
+        if (name.len && equalfold(name, exe)) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 [[noreturn]] static void os_exit(Os *os, i32 code)
@@ -1032,6 +1121,8 @@ static Os *newos(Arena *a, iz cap)
     os->err    = Buf(&os->errmem, 1<<12);
     os->now = (i64)1764000000 * 1000;  // late 2025
     os->diskfree  = (i64)1 << 40;
+    os->bincap    = -1;
+    os->volsize   = (i64)1 << 41;
     os->regionmax = (iz)32 << 20;
     vcurrent = os;
     return os;
@@ -1098,6 +1189,7 @@ static Str istr(Arena *a, i64 v)
 #include "test/state_test.cpp"
 #include "test/scan_test.cpp"
 #include "test/fsops_test.cpp"
+#include "test/ostrash_test.cpp"
 #include "test/mailbox_test.cpp"
 #include "test/faults_test.cpp"
 #include "test/http_test.cpp"
@@ -1111,6 +1203,8 @@ static Str istr(Arena *a, i64 v)
 #include "test/transfer_test.cpp"
 #include "test/finalize_test.cpp"
 #include "test/queue_test.cpp"
+#include "test/trash_test.cpp"
+#include "test/alias_test.cpp"
 
 int main()
 {
@@ -1130,9 +1224,19 @@ int main()
     test_resolvedurl(&t);
     test_sets(&t);
     test_names(&t);
+    test_nameonly(&t);
     test_state(&t);
     test_scan(&t);
     test_fsops(&t);
+    test_ostrash(&t);
+    test_trashplan(&t);
+    test_scanalias(&t);
+    test_aliasconfig(&t);
+    test_suggest(&t);
+    test_trashrel(&t);
+    test_fstrash(&t);
+    test_fopenhold(&t);
+    test_osrunning(&t);
     test_mailbox(&t);
     test_faults(&t);
     test_configjson(&t);

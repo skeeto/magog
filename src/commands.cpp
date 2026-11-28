@@ -18,6 +18,8 @@ struct Session {
     Snapshot  *lib;
     Snapshot  *scan;
     View       view;
+    ViewFilter flt;   // the view's
+    Marks     *marks; //   and what else it knows
     Config     cfg;
     LibConfig *lc;
     Str        root;
@@ -93,6 +95,10 @@ static Session *opensession(App *app, Arena *perm, Opts *o, i32 flags)
         complain(app, "no library folder: give one with --root DIR");
         return 0;
     }
+    if (s->root.len > ROOT_BYTES) {
+        complain(app, "the library folder's path is too long");
+        return 0;
+    }
     s->lc = findlib(perm, &s->cfg, s->root);
 
     if (flags & SESS_NET) {
@@ -161,6 +167,7 @@ static Session *opensession(App *app, Arena *perm, Opts *o, i32 flags)
         sc.kind = JOB_SCAN;
         sc.ref  = s->lib;
         sc.s[0] = s->fs->root;
+        sc.s[3] = renderaliases(perm, s->lc->aliases);
         JobOut so = runone(s->e, perm, POOL_DISK, sc);
         s->scan = so.snap;
         if (!s->scan) {
@@ -174,11 +181,12 @@ static Session *opensession(App *app, Arena *perm, Opts *o, i32 flags)
             return 0;
         }
         Marks *mk = alloc<Marks>(perm);
-        mk->queued   = queuemarks(s->q, perm);
+        mk->owned    = queuemarks(s->q, perm);
         mk->ignored  = ignoremarks(&s->cfg, perm);
         mk->verified = loadverified(app, perm);
-        ViewFilter flt = optfilter(perm, o);
-        s->view = computeview(perm, &s->lib->lib, &s->scan->scan, &flt, mk);
+        s->flt   = optfilter(perm, o);
+        s->marks = mk;
+        s->view  = computeview(perm, &s->lib->lib, &s->scan->scan, &s->flt, mk);
     }
     return s;
 }
@@ -291,6 +299,7 @@ static AddSum addsums(AddSum a, AddSum b)
     a.blocked    += b.blocked;
     a.toolong    += b.toolong;
     a.removing   += b.removing;
+    a.guessed    += b.guessed;
     a.longest     = utf16len(b.longest)>utf16len(a.longest) ? b.longest : a.longest;
     return a;
 }
@@ -307,6 +316,12 @@ static void printskipped(Out *o, AddSum s, iz budget)
         print(o, (i64)s.unresolved);
         print(o, s.unresolved==1 ? Str(" set") : Str(" sets"));
         print(o, " with a file of unknown size (run: magog sync)\n");
+    }
+    if (s.guessed) {
+        print(o, "    skipped ");
+        print(o, (i64)s.guessed);
+        print(o, s.guessed==1 ? Str(" set") : Str(" sets"));
+        print(o, " of a game whose folder may be a stray one (run: magog alias)\n");
     }
     if (s.toolong) {
         print(o, "    refused ");
@@ -595,7 +610,7 @@ static i32 cmdplan(App *app, Arena scratch, Opts *o)
         Slice<i32> sets = pass ? p.exact : p.sets;
         for (iz i = 0; i < sets.len; i++) {
             Arena t  = scratch;
-            Item  it = planitem(&t, v, sets[i], pass, now, &sum, s->q->next+items, budget);
+            Item  it = planitem(&t, v, sets[i], pass, 0, now, &sum, s->q->next+items, budget);
             if (!it.members.len) {
                 continue;
             }
@@ -777,6 +792,289 @@ static i32 cmdqueue(App *app, Arena scratch, Opts *o)
     return r;
 }
 
+// Continue Galaxy's partials of these sets in magog. Without --yes it
+// only looks: each chunk Galaxy marked done or begun is checked against
+// GOG's checksums, changing nothing.
+static i32 cmdadopt(App *app, Arena scratch, Opts *o)
+{
+    if (!o->args.len) {
+        complain(app, "adopt what? a game's slug, a file name or a manualUrl");
+        return 1;
+    }
+    i32      flags = SESS_WRITE|SESS_VIEW|(o->yes ? SESS_NET : 0);
+    Session *s     = opensession(app, &scratch, o, flags);
+    if (!s) {
+        return 1;
+    }
+    if (o->yes && !s->fs->writable) {
+        complain(app, s->fs->root, " is read-only to magog; see: magog allow --root ", s->fs->root);
+        closesession(s, scratch);
+        return 1;
+    }
+    Picked p = pick(app, &scratch, &s->view, o->args);
+    if (!p.ok) {
+        closesession(s, scratch);
+        return 1;
+    }
+    Slice<i32> sets = p.sets;
+    for (iz i = 0; i < p.exact.len; i++) {
+        sets = push(&scratch, sets, p.exact[i]);
+    }
+    QueueTask *q   = s->q;
+    Out       *out = app->out;
+
+    if (!o->yes) {
+        b32 was = q->paused;
+        q->paused = 1;  // only the looks run
+        if (!queueadoptlook(q, &s->view, sets)) {
+            complain(app, "nothing of Galaxy's to look at in ", o->args[0]);
+            closesession(s, scratch);
+            return 1;
+        }
+        while (!looksdone(q) && !os_interrupted(app->os)) {
+            queuefeed(q);
+            enginepump(s->e, 100);
+        }
+        q->paused = was;
+        i32 r = 0, can = 0;
+        for (iz i = 0; i < q->looks.len; i++) {
+            AdoptLook *l = q->looks.data + i;
+            print(out, "==> ");
+            print(out, l->it.title);
+            putbyte(out, '\n');
+            for (iz k = 0; k < l->it.members.len; k++) {
+                Member *m = l->it.members.data + k;
+                if (!m->note.len) continue;
+                print(out, "    ");
+                print(out, m->rec.file);
+                print(out, ": ");
+                print(out, m->note);
+                putbyte(out, '\n');
+            }
+            if (l->status == OUT_ADOPTED) {
+                can++;
+            } else {
+                print(out, "    can't continue it: ");
+                print(out, l->err.len ? l->err : Str("it could not be looked at"));
+                putbyte(out, '\n');
+                r = 1;
+            }
+        }
+        if (can) {
+            print(out, "nothing changed; to continue in magog: magog adopt");
+            for (iz i = 0; i < o->args.len; i++) {
+                putbyte(out, ' ');
+                print(out, o->args[i]);
+            }
+            print(out, " --yes\n");
+        }
+        flush(out);
+        closesession(s, scratch);
+        return r;
+    }
+
+    AddSum sum = queueadopt(q, &s->view, sets);
+    q->paused = 0;
+    print(out, "==> Continuing ");
+    print(out, (i64)sum.adopted);
+    print(out, sum.adopted==1 ? Str(" set from Galaxy in ") : Str(" sets from Galaxy in "));
+    print(out, s->fs->root);
+    putbyte(out, '\n');
+    if (sum.notgalaxy) {
+        print(out, "    skipped ");
+        print(out, (i64)sum.notgalaxy);
+        print(out, sum.notgalaxy==1 ? Str(" set with nothing of Galaxy's (magog fetch it)\n")
+                                    : Str(" sets with nothing of Galaxy's (magog fetch them)\n"));
+    }
+    if (sum.queued || sum.resumed) {
+        print(out, "    ");
+        print(out, (i64)(sum.queued + sum.resumed));
+        print(out, " already in the queue\n");
+    }
+    printskipped(out, sum, pathbudget(s->fs->faults));
+    flush(out);
+    i32 r = sum.adopted ? runqueue(s, scratch) : 1;
+    closesession(s, scratch);
+    return r;
+}
+
+static Str oldkindname(u8 kind)
+{
+    switch (kind) {
+    case OLD_SUPERSEDED: return "superseded";
+    case OLD_ONLYCOPY:   return "only copy";
+    case OLD_ARCHIVED:   return "archived";
+    }
+    return "old?";
+}
+
+static void printtrashfile(Out *out, Arena scratch, TrashFile *f, Str word)
+{
+    print(out, "    ");
+    print(out, word);
+    for (iz n = word.len; n < 9; n++) {
+        putbyte(out, ' ');
+    }
+    print(out, f->rel);
+    if (f->id.ok) {
+        print(out, "  ");
+        printsize(out, f->id.size);
+        print(out, "  ");
+        print(out, datestr(&scratch, f->id.mtime));
+    }
+    if (f->title.len) {
+        print(out, "  ");
+        print(out, oldkindname(f->kind));
+    }
+    if (f->id.links > 1) {
+        print(out, "  (");
+        print(out, (i64)f->id.links);
+        print(out, " hard links)");
+    }
+    putbyte(out, '\n');
+}
+
+// Recycle, or with del delete for good, old installers the Old files
+// view lists. Their games are checked with GOG first. Without --yes it
+// only shows what would happen.
+static i32 cmdtrash(App *app, Arena scratch, Opts *o, b32 del)
+{
+    Str verb = del ? Str("delete") : Str("recycle");
+    if (!o->args.len) {
+        complain(app, verb, " what? old installers' paths, as magog scan lists them");
+        return 1;
+    }
+    Session *s = opensession(app, &scratch, o, SESS_WRITE|SESS_VIEW|SESS_NET);
+    if (!s) {
+        return 1;
+    }
+    Out *out = app->out;
+    print(out, "==> Checking with GOG first\n");
+    flush(out);
+    TrashTask *t = starttrash(s->e, &scratch, s->fs, app->err, &o->filter, &s->flt,
+                              s->marks, &s->view, o->args, del, o->onlycopy,
+                              renderaliases(&scratch, s->lc->aliases));
+    while (t->stage<TR_READY && !os_interrupted(app->os)) {
+        trashstep(t);
+        if (t->stage < TR_READY) {
+            enginepump(s->e, 100);
+        }
+    }
+    if (t->stage != TR_READY) {
+        complain(app, t->fail.data ? t->fail : Str("interrupted"));
+        closesession(s, scratch);
+        return 1;
+    }
+
+    TrashPlan *p = &t->plan;
+    i32        r = p->nrefused ? 1 : 0;
+    if (!del) {
+        print(out, "==> Recycle Bin on this drive: ");
+        if (p->binwhy.data) {
+            print(out, p->binwhy);
+        } else {
+            printsize(out, p->bin.used);
+            print(out, " of ");
+            printsize(out, p->bin.capacity);
+            print(out, " used");
+        }
+        putbyte(out, '\n');
+    }
+    for (iz i = 0; i < p->files.len; i++) {
+        TrashFile *f = p->files.data + i;
+        Str word = f->status==TF_RECYCLE  ? Str("recycle")
+                 : f->status==TF_DELETE   ? Str("delete")
+                 : tfdeletable(f->status) ? Str("delete?")
+                 : Str("refused");
+        printtrashfile(out, scratch, f, word);
+        if (word!="recycle" && word!="delete") {
+            print(out, "             ");
+            print(out, tfwhy(f->status));
+            putbyte(out, '\n');
+        }
+    }
+    if (p->nrecycle) {
+        print(out, "    recycling puts ");
+        printsize(out, p->binbytes);
+        print(out, " in the Recycle Bin and frees ");
+        printsize(out, p->binfreed);
+        print(out, " on disk\n");
+    }
+    if (del && p->ndelete) {
+        print(out, "    deleting for good frees ");
+        printsize(out, p->delfreed);
+        print(out, " on disk; it can't be undone\n");
+    } else if (!del && p->ndelete) {
+        print(out, "    ");
+        print(out, (i64)p->ndelete);
+        print(out, p->ndelete==1 ? Str(" file can only be deleted for good: magog delete PATH --yes\n")
+                                 : Str(" files can only be deleted for good: magog delete PATH... --yes\n"));
+    }
+    i32 n = del ? p->ndelete : p->nrecycle;
+    if (!n) {
+        print(out, "nothing to ");
+        print(out, verb);
+        putbyte(out, '\n');
+        trashcancel(t);
+        closesession(s, scratch);
+        return 1;
+    } else if (!o->yes) {
+        print(out, "nothing changed; to go ahead: magog ");
+        print(out, verb);
+        for (iz i = 0; i < o->args.len; i++) {
+            putbyte(out, ' ');
+            print(out, o->args[i]);
+        }
+        print(out, o->onlycopy ? Str(" --only-copy --yes\n") : Str(" --yes\n"));
+        trashcancel(t);
+        closesession(s, scratch);
+        return r;
+    } else if (!s->fs->writable) {
+        complain(app, s->fs->root, " is read-only to magog; see: magog allow --root ", s->fs->root);
+        trashcancel(t);
+        closesession(s, scratch);
+        return 1;
+    }
+
+    flush(out);
+    trashgo(t, 0);
+    while (t->stage != TR_DONE) {
+        if (os_interrupted(app->os)) {
+            trashcancel(t);
+        }
+        trashstep(t);
+        if (t->stage != TR_DONE) {
+            enginepump(s->e, 100);
+        }
+    }
+    for (iz i = 0; i < p->files.len; i++) {
+        TrashFile *f = p->files.data + i;
+        if (f->result == -2) {
+            continue;
+        } else if (f->result == TRASH_OK) {
+            printtrashfile(out, scratch, f, del ? Str("deleted") : Str("recycled"));
+        } else if (f->result == TRASH_NUKED) {
+            printtrashfile(out, scratch, f, "DELETED");
+            print(out, "             deleted for good, not recycled\n");
+        } else {
+            printtrashfile(out, scratch, f, "failed");
+            print(out, "             ");
+            print(out, f->err.len ? f->err : Str("it could not be removed"));
+            putbyte(out, '\n');
+        }
+    }
+    print(out, "==> ");
+    print(out, (i64)(t->nrecycled + t->ndeleted + t->nnuked));
+    print(out, " removed, ");
+    printsize(out, t->bytes);
+    print(out, ", ");
+    print(out, (i64)t->nfailed);
+    print(out, " failed\n");
+    r |= t->nfailed || t->nnuked;
+    closesession(s, scratch);
+    return r;
+}
+
 static i32 cmdverify(App *app, Arena scratch, Opts *o)
 {
     if (!o->args.len) {
@@ -807,7 +1105,7 @@ static i32 cmdverify(App *app, Arena scratch, Opts *o)
         }
         n++;
         bytes += fs->size;
-        Str rel = concat(&scratch, concat(&scratch, lib->games[f->game].slug, "/"), f->filename);
+        Str rel = filerel(&scratch, lib, v->scan, fi);
         while (!queueverify(q, rel, f->md5, lib->games[f->game].title)) {
             enginepump(s->e, 100);  // BULK's queue is full
         }
@@ -884,7 +1182,8 @@ static i32 cmdallow(App *app, Arena scratch, Opts *o)
                "    create game folders, and !Temp inside them for partial downloads\n"
                "    place finished downloads in the game folders\n"
                "    move a file a download replaces into <game>/old/<date>/\n"
-               "It never replaces or deletes your files.\n");
+               "It never replaces your files. It recycles or deletes old installers\n"
+               "only when you ask (magog recycle, magog delete), after listing them.\n");
     print(out, (i64)games);
     print(out, " of its ");
     print(out, (i64)dirs);
@@ -918,6 +1217,192 @@ static i32 cmdallow(App *app, Arena scratch, Opts *o)
     }
     b32 ok = saveconfig(app, scratch, s->cfg);
     print(out, ok ? Str("Allowed.\n") : Str("Could not save config.json.\n"));
+    closesession(s, scratch);
+    return !ok;
+}
+
+// A game by its slug or its id, or -1.
+static i32 findgame(Library *lib, Arena scratch, Str s)
+{
+    i32 *gi = upsert(&lib->byslug, foldcase(&scratch, s), 0);
+    if (gi) {
+        return *gi;
+    }
+    Int id = parseint(s);
+    for (iz i = 0; id.ok && i < lib->games.len; i++) {
+        if (lib->games[i].id == id.val) {
+            return (i32)i;
+        }
+    }
+    return -1;
+}
+
+static void printstrays(Out *out, Arena scratch, Library *lib, Scan *scan)
+{
+    if (!scan->strays.len) {
+        return;
+    }
+    print(out, "Folders matching no game:\n");
+    for (iz i = 0; i < scan->strays.len; i++) {
+        Str folder = scan->strays[i];
+        print(out, "    ");
+        print(out, folder);
+        Guess *gu = strayguess(scan, folder);
+        if (gu) {
+            Game *g = &lib->games[gu->game];
+            print(out, "  holds files of ");
+            print(out, g->title);
+            print(out, " (no new folder is made for it until you answer)\n"
+                       "        magog alias ");
+            print(out, folder);
+            putbyte(out, ' ');
+            print(out, g->slug);
+            putbyte(out, '\n');
+            continue;
+        }
+        Slice<Suggestion> ss = suggestgames(&scratch, lib, scan, folder, 3);
+        if (!ss.len) {
+            print(out, "\n");
+            continue;
+        }
+        print(out, "  perhaps:\n");
+        for (iz k = 0; k < ss.len; k++) {
+            Game *g = &lib->games[ss[k].game];
+            print(out, "        magog alias ");
+            print(out, folder);
+            putbyte(out, ' ');
+            print(out, g->slug);
+            print(out, "  (");
+            print(out, g->title);
+            print(out, ")\n");
+        }
+    }
+}
+
+// List the library folder's aliases and the folders matching no game;
+// FOLDER GAME confirms a folder as a game's, FOLDER --undo forgets it.
+static i32 cmdalias(App *app, Arena scratch, Opts *o)
+{
+    b32 list = !o->args.len;
+    if (!list && o->args.len!=(o->undo ? 1 : 2)) {
+        complain(app, "usage: magog alias [FOLDER GAME | FOLDER --undo]");
+        return 1;
+    }
+    Session *s = opensession(app, &scratch, o, list ? SESS_VIEW : SESS_VIEW|SESS_WRITE);
+    if (!s) {
+        return 1;
+    }
+    Out     *out  = app->out;
+    Library *lib  = &s->lib->lib;
+    Scan    *scan = &s->scan->scan;
+    LibConfig *lc = s->lc;
+
+    if (list) {
+        if (lc->aliases.len) {
+            print(out, "Aliases:\n");
+        }
+        for (iz i = 0; i < lc->aliases.len; i++) {
+            Alias *al = lc->aliases.data + i;
+            print(out, "    ");
+            print(out, al->folder);
+            print(out, "  is ");
+            Arena t  = scratch;
+            Buf   b(&t, 24);
+            print(&b, al->game);
+            i32   gi = findgame(lib, t, finish(&b));
+            if (gi < 0) {
+                print(out, "game ");
+                print(out, al->game);
+                print(out, ", no longer in the library");
+            } else {
+                print(out, lib->games[gi].title);
+                if (scan->games[gi].folder && !equalfold(scan->games[gi].dirname, al->folder)) {
+                    print(out, " (another folder of it: scanned, never written to)");
+                }
+            }
+            putbyte(out, '\n');
+        }
+        printstrays(out, scratch, lib, scan);
+        if (!lc->aliases.len && !scan->strays.len) {
+            print(out, "Every folder is a game's.\n");
+        }
+        closesession(s, scratch);
+        return 0;
+    }
+
+    Str folder = o->args[0];
+    for (; folder.len && folder[folder.len-1]=='/'; folder.len--) {}
+    Slice<Alias> keep  = {};
+    b32          had   = 0;
+    Str          prior = {};
+    for (iz i = 0; i < lc->aliases.len; i++) {
+        if (equalfold(lc->aliases[i].folder, folder)) {
+            had   = 1;
+            prior = lc->aliases[i].folder;
+        } else {
+            keep = push(&scratch, keep, lc->aliases[i]);
+        }
+    }
+
+    if (had && queuedinto(app, scratch, prior)) {
+        complain(app, "downloads are queued into ", prior,
+                 ": finish or remove them first (magog queue)");
+        closesession(s, scratch);
+        return 1;
+    } else if (o->undo) {
+        if (!had) {
+            print(out, folder);
+            print(out, " is no alias\n");
+            closesession(s, scratch);
+            return 1;
+        }
+    } else {
+        i32 gi = findgame(lib, scratch, o->args[1]);
+        // The folder as named on disk, if it is a stray (or this alias)
+        Str disk = prior;
+        for (iz i = 0; i < scan->strays.len; i++) {
+            if (equalfold(scan->strays[i], folder)) disk = scan->strays[i];
+        }
+        Dirent *e = 0;
+        for (Dirent *d = disk.len ? os_list(app->os, &scratch, s->root) : 0; d; d = d->next) {
+            if (d->isdir && d->name==disk) e = d;
+        }
+        Str why = {};
+        if (gi < 0) {
+            why = concat(&scratch, concat(&scratch, "no game ", o->args[1]), " in the library");
+        } else if (!e) {
+            why = concat(&scratch, folder, " is not a folder matching no game");
+        } else if (e->reparse || !safename(e->name)) {
+            why = concat(&scratch, folder, " is a link or an unusual name: magog won't use it");
+        } else if (!aliasroom(keep, e->name)) {
+            why = "too many aliases";
+        }
+        if (why.len) {
+            complain(app, why);
+            closesession(s, scratch);
+            return 1;
+        }
+        Alias al = {};
+        al.folder = e->name;
+        al.game   = lib->games[gi].id;
+        keep = push(&scratch, keep, al);
+    }
+
+    lc->aliases = keep;
+    b32 ok = saveconfig(app, scratch, s->cfg);
+    if (!ok) {
+        print(out, "could not save config.json\n");
+    } else if (o->undo) {
+        print(out, folder);
+        print(out, " is no longer an alias\n");
+    } else {
+        i32 gi = findgame(lib, scratch, o->args[1]);
+        print(out, keep[keep.len-1].folder);
+        print(out, " is now ");
+        print(out, lib->games[gi].title);
+        print(out, scan->games[gi].folder ? Str("'s other folder: scanned, never written to\n")
+                                          : Str("'s folder: downloads go there\n"));
+    }
     closesession(s, scratch);
     return !ok;
 }
