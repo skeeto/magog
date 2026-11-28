@@ -416,21 +416,22 @@ static b32 tokenrequest(App *app, Arena scratch, Str grant, Str value)
     return 1;
 }
 
-// Load the saved token into app->token, refreshing it first if it's
-// about to expire. 0 if there is none or it can't be refreshed.
-static b32 loadtoken(App *app, Arena *perm)
+// Load the saved token into app->token. With renew, refresh it first if
+// it's about to expire, and report a missing one. 0 if there is none or
+// it can't be refreshed.
+static b32 loadtoken(App *app, Arena *perm, b32 renew)
 {
     Str path = tokenpath(app, perm);
     Str src  = os_read(app->os, perm, path, 1<<16);
     if (!src.data) {
-        print(app->err, "magog: not signed in, run: magog login\n");
+        if (renew) print(app->err, "magog: not signed in, run: magog login\n");
         return 0;
     }
     i64   now = os_time(app->os);
     Token t   = parsetoken(perm, src, now);
     // Renew unless nearly an hour is left, so that no run, however long,
     // outlives its token: workers never refresh it themselves.
-    if (t.expires-now < 50*60*1000) {
+    if (renew && t.expires-now < 50*60*1000) {
         if (!tokenrequest(app, *perm, "refresh_token", t.refresh)) {
             print(app->err, "magog: could not renew the session, run: magog login\n");
             return 0;
@@ -468,6 +469,10 @@ static HttpResp gogget(App *app, Arena *perm, Str url, iz maxbytes)
     if (!goghost(url)) {
         HttpResp r = {};
         r.err = "refusing to send the token outside gog.com";
+        return r;
+    } else if (!app->token.access.len) {
+        HttpResp r = {};
+        r.err = "not signed in";
         return r;
     }
     Buf h(perm);
@@ -1076,7 +1081,7 @@ static i32 cmdget(App *app, Arena scratch, Slice<Str> args)
         print(app->err, "magog: only https://*.gog.com URLs get the token\n");
         return 1;
     }
-    if (!loadtoken(app, &scratch)) {
+    if (!loadtoken(app, &scratch, 1)) {
         return 1;
     }
     HttpResp r = gogget(app, &scratch, url, 1<<26);
@@ -1158,7 +1163,7 @@ static iz loaddetails(App *app, Arena *perm, Library lib, Filter *f, i64 maxage)
 static i32 cmdsync(App *app, Arena scratch, Opts *o)
 {
     i64 maxage = o->force ? 0 : (i64)MAXAGE;
-    if (!loadtoken(app, &scratch)) {
+    if (!loadtoken(app, &scratch, 1)) {
         return 1;
     }
     Library lib = fetchlibrary(app, &scratch, maxage);
@@ -1207,10 +1212,9 @@ static i32 cmdscan(App *app, Arena scratch, Opts *o)
     }
 
     // Everything from the cache: a scan never needs the network unless
-    // something was never synced.
-    if (!loadtoken(app, &scratch)) {
-        return 1;
-    }
+    // something was never synced, and never renews the session, which
+    // would rotate the refresh token under a concurrent sync.
+    loadtoken(app, &scratch, 0);
     Library lib = fetchlibrary(app, &scratch, I64MAX);
     loaddetails(app, &scratch, lib, &o->filter, I64MAX);
     // Every download's cached name, filtered out or not, so that a file
