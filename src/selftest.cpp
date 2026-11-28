@@ -259,6 +259,15 @@ static void stguard(Selftest *s, Arena a, Str exe)
     }
     check(s, "guard kept the file it refused to move", sameid(os_fileid(os, a, g), mine));
 
+    // magog.exe stands in for a file outside, unless it isn't: then the
+    // guard would rightly let these through, on the exe itself
+    Str tmp = os_tempdir(os, &a);
+    Str dat = s->app->datadir;
+    if (belowdir(exe, tmp) || belowdir(exe, dat)) {
+        print(s->app->out, "skip  the checks on magog.exe, which is inside an allowed folder\n");
+        os_remove(os, a, g, mine);
+        return;
+    }
     Str link = stpath(s, &a, "exe");
     check(s, "guard refuses a link from outside",
           !os_hardlink(os, a, exe, link) && !os_stat(os, a, link).exists);
@@ -321,6 +330,72 @@ static void stmisc(Selftest *s, Arena a, Str self)
     check(s, "mailbox across threads", ok && got==want);
 }
 
+struct StTask {
+    Task t;
+    i32 *outcomes;  // by job tag
+    i32  ok;
+    i32  stopped;
+    i32  bad;       // outcomes for no job, or a job's second
+};
+
+static void sttaskdone(Task *t, JobDone *d)
+{
+    StTask *x   = (StTask *)t;
+    i64     tag = d->out.n[3];
+    if (tag<0 || tag>=200 || x->outcomes[tag]++) {
+        x->bad++;
+    }
+    x->ok      += d->out.ok;
+    x->stopped += d->out.stopped;
+}
+
+// The engine on real threads: 200 jobs on four workers, the first eight
+// quick and the rest sleeping 10 s, then a quit once the quick ones are
+// done. Stops must reach the sleepers, every queued job must be settled
+// once, and every region freed.
+static void stengine(Selftest *s, Arena a)
+{
+    App *app    = s->app;
+    i32  before = app->regions;
+    i32  counts[POOL_COUNT] = {};
+    counts[POOL_NET]  = 4;
+    counts[POOL_DISK] = 1;
+    counts[POOL_AUX]  = 1;
+    Engine *e = newengine(app, counts, 1);
+    check(s, "engine starts", e != 0);
+    if (!e) {
+        return;
+    }
+
+    StTask x = {};
+    x.outcomes = alloc<i32>(&a, 200);
+    addtask(e, &x.t, sttaskdone);
+    i32 queued = 0;
+    i64 start  = os_ticks(s->os);
+    while (x.ok<8 && os_ticks(s->os)-start<10*1000*1000) {
+        for (; queued < 200; queued++) {
+            JobSpec spec = {};
+            spec.kind = JOB_WAIT;
+            spec.n[0] = queued<8 ? 0 : 10*1000;
+            spec.n[3] = queued;
+            if (!enqueue(e, &x.t, POOL_NET, spec)) break;
+        }
+        enginepump(e, 20);
+    }
+    check(s, "engine runs jobs", x.ok >= 8);
+
+    i64 t0 = os_ticks(s->os);
+    enginequit(e, a);
+    i64 dt = os_ticks(s->os) - t0;
+    check(s, "engine quits at once", dt < 2*1000*1000);
+    i32 settled = 0;
+    for (i32 i = 0; i < queued; i++) {
+        settled += x.outcomes[i] == 1;
+    }
+    check(s, "engine settles every job once", !x.bad && settled==queued && x.ok+x.stopped==queued);
+    check(s, "engine frees every region", app->regions == before);
+}
+
 static i32 cmdselftest(App *app, Arena a, Slice<Str> args)
 {
     if (args.len != 3) {
@@ -376,6 +451,7 @@ static i32 cmdselftest(App *app, Arena a, Slice<Str> args)
     stfiles(&s, a);
     stguard(&s, a, exe);
     stmisc(&s, a, self);
+    stengine(&s, a);
     check(&s, "nothing left behind", !os_list(os, &a, s.work) && os_rmdir(os, a, s.work));
 
     print(app->out, (i64)s.run);

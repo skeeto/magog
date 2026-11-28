@@ -145,6 +145,10 @@ struct HttpResult {
     i32 code;  // the system's error code, if any
 };
 
+// Reserve cap bytes of address space as a growable Region (os_commit
+// grows it), or null. os_release frees all of it, from any thread.
+static Region    *os_reserve(Os *, iz cap);
+static void       os_release(Os *, Region *);
 // Current time in Unix epoch milliseconds.
 static i64        os_time(Os *);
 // A monotonic clock in microseconds, for intervals only.
@@ -240,8 +244,6 @@ static b32        os_wait(Event *, i32 ms);
 // its removal, which refuses anything but a junction.
 static b32        os_mkjunction(Os *, Arena, Str link, Str target);
 static b32        os_rmjunction(Os *, Arena, Str link);
-// Run fn(arg, i) on n threads, i from 0 to n-1, and wait for them all.
-static void       os_parallel(Os *, i32 n, void (*fn)(void *, i32), void *arg);
 // lint: on
 
 
@@ -355,7 +357,15 @@ struct App {
     Out   *out;
     Out   *err;
     Str    datadir;
-    Token  token;
+    Str    tokendir;  // token.json and token.lock, by default datadir
+    Lock   tokenlock; // for token and tokenmem, from any thread
+    Lock   renewlock; // one renewal at a time in this process
+    b32    unsaved;   // under renewlock: token.json is older than token
+    b32    norenew;   // never renew the token (scan)
+    i32    regions;   // atomic: reserved through the engine, not released
+    Token  token;     // in tokenmem
+    Arena  tokenmem;
+    byte  *tokenbase;
     i32    requests;  // made to GOG this run, for the report
     iz     actlog;    // actions.log, when actlogok
     b32    actlogok;
@@ -370,5 +380,8 @@ struct App {
 #include "gog.cpp"
 #include "library.cpp"
 #include "scan.cpp"
+#include "engine.cpp"
+#include "jobs.cpp"
+#include "sync.cpp"
 #include "selftest.cpp"
 #include "cli.cpp"

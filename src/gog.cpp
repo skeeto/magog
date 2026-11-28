@@ -175,13 +175,24 @@ static HttpResp fetch(Os *os, Arena *a, HttpReq req, iz max, Cancel *c)
     s.max = max;
     HttpSink sink = {fetchhead, fetchbody, &s};
     // The platform's scratch is the far half, apart from the response,
-    // which grows in place
+    // which grows in place. A region-backed arena commits room for both
+    // first, then may not grow while it is split.
+    Region *region = a->region;
+    if (region) {
+        iz m    = max<region->cap ? max : region->cap;
+        iz want = a->beg - region->base + 2*m + (2<<20);
+        want = want<region->cap && want>0 ? want : region->cap;
+        os_commit(region, want);  // on failure, less room: "too large"
+        a->end = region->base + region->committed;
+    }
     byte *end     = a->end;
     iz    half    = (end - a->beg) / 2;
     Arena scratch = {end-half, end};
-    a->end = end - half;
+    a->end    = end - half;
+    a->region = 0;
     HttpResult h = os_http(os, scratch, req, &sink, c);
-    a->end = end;
+    a->end    = end;
+    a->region = region;
     r.kind = h.err;
     r.err  = s.big ? Str{"response too large"} : h.msg;
     r.body = finish(&s.body);
@@ -242,9 +253,19 @@ static Str rendertoken(Arena *a, Token t)
 }
 
 // Exchange a login code (grant "authorization_code") or a refresh token
-// (grant "refresh_token") for a new token, saving it. 0 on failure.
-static b32 tokenrequest(App *app, Arena scratch, Str grant, Str value)
+// (grant "refresh_token") for a new token, without saving it. On failure
+// the token is empty and err says why; revoked is set when GOG refuses
+// the grant itself (invalid_grant), which no retry will change.
+struct TokenResult {
+    Token t;
+    Str   err;
+    b32   revoked;
+};
+
+static TokenResult tokenrequest(App *app, Arena *perm, Str grant, Str value)
 {
+    TokenResult res = {};
+    Arena       scratch = *perm;
     Buf u(&scratch);
     print(&u, "https://auth.gog.com/token?client_id=");
     print(&u, CLIENT_ID);
@@ -265,53 +286,247 @@ static b32 tokenrequest(App *app, Arena scratch, Str grant, Str value)
     HttpReq req = {};
     req.method   = "GET";
     req.url      = finish(&u);
-    HttpResp r = fetch(app->os, &scratch, req, 1<<16, 0);
+    HttpResp r = fetch(app->os, perm, req, 1<<16, 0);
     __atomic_fetch_add(&app->requests, 1, __ATOMIC_RELAXED);
-    if (r.err.data || r.status!=200) {
-        print(app->err, "magog: token request failed: ");
-        print(app->err, r.err.data ? r.err : Str{"HTTP status "});
-        if (!r.err.data) print(app->err, (i64)r.status);
-        putbyte(app->err, '\n');
-        return 0;
+    if (r.err.data) {
+        res.err = concat(perm, "token request failed: ", r.err);
+        return res;
+    } else if (r.status != 200) {
+        Str e = jsonstr(jsonget(jsonparse(perm, r.body).root, "error"));
+        res.revoked = e == "invalid_grant";
+        Buf b(perm);
+        print(&b, "token request failed: HTTP status ");
+        print(&b, (i64)r.status);
+        if (e.len && safename(e)) {
+            print(&b, " (");
+            print(&b, e);
+            print(&b, ")");
+        }
+        res.err = finish(&b);
+        return res;
     }
 
-    Token t = parsetoken(&scratch, r.body, os_time(app->os));
+    Token t = parsetoken(perm, r.body, os_time(app->os));
     if (!t.access.len || !t.refresh.len) {
-        print(app->err, "magog: token response lacks a token\n");
-        return 0;
+        res.err = "token response lacks a token";
+        return res;
     }
-    if (!savefile(app, scratch, tokenpath(app, &scratch), rendertoken(&scratch, t))) {
-        print(app->err, "magog: could not save the token\n");
-        return 0;
-    }
-    return 1;
+    res.t = t;
+    return res;
 }
 
-// Load the saved token into app->token. With renew, refresh it first if
-// it's about to expire, and report a missing one. 0 if there is none or
-// it can't be refreshed.
+// The token as of now, copied into a, for a request on any thread.
+static Token tokennow(App *app, Arena *a)
+{
+    os_lock(&app->tokenlock);
+    Token t = app->token;
+    t.access  = clone(a, t.access);
+    t.refresh = clone(a, t.refresh);
+    t.userid  = clone(a, t.userid);
+    os_unlock(&app->tokenlock);
+    return t;
+}
+
+// Make t the token every thread uses from now on. A token too long to
+// be one (each string at most 4 KiB) is taken as none.
+static void tokenadopt(App *app, Token t)
+{
+    if (t.access.len>4096 || t.refresh.len>4096 || t.userid.len>4096) {
+        t = {};
+    }
+    os_lock(&app->tokenlock);
+    Arena *m = &app->tokenmem;
+    m->beg = app->tokenbase;  // nothing outside the lock refers to it
+    t.access  = clone(m, t.access);
+    t.refresh = clone(m, t.refresh);
+    t.userid  = clone(m, t.userid);
+    app->token = t;
+    os_unlock(&app->tokenlock);
+}
+
+enum : i64 {
+    TOKEN_MARGIN = 5*60*1000,  // renew when this little is left
+};
+
+// Write token.json, retrying briefly, as a reader may have it open.
+static b32 tokenwrite(App *app, Arena scratch, Str data)
+{
+    Str path = tokenpath(app, &scratch);
+    for (i32 i = 0; i < 20; i++) {
+        if (i) os_sleep(app->os, 50);
+        if (savefile(app, scratch, path, data)) return 1;
+    }
+    return 0;
+}
+
+// Save a token that GOG just issued: the refresh token it replaced may
+// no longer work, so this one must not be lost. Call under renewlock.
+static b32 tokensave(App *app, Arena scratch, Token t)
+{
+    b32 ok = tokenwrite(app, scratch, rendertoken(&scratch, t));
+    app->unsaved = !ok;
+    return ok;
+}
+
+// Renew the token, once for everyone. Threads of this process take turns,
+// and one that finds the token already changed from the one that failed
+// (seen) takes that. Then, under token.lock, it takes whatever token.json
+// holds now if that isn't seen and is fresh, since another process just
+// renewed it; otherwise it refreshes with the file's own refresh token
+// (never one in memory, which may be stale) and saves the result before
+// letting go of the lock. An older token is never written over a newer
+// one, as every writer holds the lock and reads first. A token.json
+// without a token signs this process out. The exception is a token this
+// process got but couldn't save: while it is newer than the file's (and
+// the file has one), it is saved again, and refreshed in its place. Returns null on success,
+// else why not. c, if given, stops the wait for the lock, never a refresh.
+static Str tokenrenew(App *app, Arena scratch, Str seen, Cancel *c)
+{
+    os_lock(&app->renewlock);
+    i64   now = os_time(app->os);
+    Token cur = tokennow(app, &scratch);
+    if (seen.data && cur.access.len && cur.access!=seen && cur.expires-now>TOKEN_MARGIN) {
+        os_unlock(&app->renewlock);
+        return {};
+    }
+
+    iz lock = tokenlock(app, scratch, c);
+    if (lock == -1) {
+        os_unlock(&app->renewlock);
+        return "could not take token.lock";
+    }
+    Str   path = tokenpath(app, &scratch);
+    Str   src  = os_read(app->os, &scratch, path, 1<<16);
+    Token t    = parsetoken(&scratch, src, now);
+    Str   err  = {};
+    b32   have = src.data && t.access.len && t.refresh.len;
+    if (app->unsaved) {
+        if (cur.access.len && have && cur.expires>t.expires) {
+            // The file's refresh token was spent on ours
+            tokensave(app, scratch, cur);
+            t   = cur;
+            src = rendertoken(&scratch, cur);  // what to set aside, if it comes to that
+        } else {
+            // Another process saved a newer one, or signed out
+            app->unsaved = 0;
+        }
+    }
+    if (!have) {
+        Token none = {};
+        tokenadopt(app, none);
+        err = "not signed in, run: magog login";
+    } else if (t.access!=seen && t.expires-now>TOKEN_MARGIN) {
+        tokenadopt(app, t);
+    } else {
+        TokenResult r = tokenrequest(app, &scratch, "refresh_token", t.refresh);
+        if (r.revoked) {
+            // Set aside, never lost: GOG no longer takes it
+            Buf b(&scratch);
+            print(&b, app->tokendir);
+            print(&b, "/token-revoked-");
+            print(&b, now);
+            print(&b, ".json");
+            Token none = {};
+            tokenadopt(app, none);
+            app->unsaved = 0;
+            err = "GOG ended the session, run: magog login";
+            Str aside = finish(&b);
+            if (!src.data || !savefile(app, scratch, aside, src)) {
+                err = "GOG ended the session, and token.json could not be set aside";
+            } else if (!tokenwrite(app, scratch, "{}\n")) {
+                err = "GOG ended the session, and token.json could not be cleared";
+            }
+        } else if (!r.t.access.len) {
+            err = r.err;  // perhaps only for now: token.json is untouched
+        } else {
+            tokenadopt(app, r.t);  // in use even if it can't be saved
+            if (!tokensave(app, scratch, r.t)) {
+                err = "could not save the token";
+            }
+        }
+    }
+    os_fclose(app->os, lock);
+    os_unlock(&app->renewlock);
+    return err;
+}
+
+// Sign in with a login code, under token.lock like any renewal.
+static Str tokenlogin(App *app, Arena scratch, Str code)
+{
+    os_lock(&app->renewlock);
+    iz lock = tokenlock(app, scratch, 0);
+    if (lock == -1) {
+        os_unlock(&app->renewlock);
+        return "could not take token.lock";
+    }
+    Str         err = {};
+    TokenResult r   = tokenrequest(app, &scratch, "authorization_code", code);
+    if (!r.t.access.len) {
+        err = r.err;
+    } else {
+        tokenadopt(app, r.t);
+        if (!tokensave(app, scratch, r.t)) {
+            err = "could not save the token";
+        }
+    }
+    os_fclose(app->os, lock);
+    os_unlock(&app->renewlock);
+    return err;
+}
+
+// Load the saved token. With renew, renew it now if it's about to
+// expire, and report a missing one; requests renew it again as needed.
+// 0 if there is none or it can't be renewed.
 static b32 loadtoken(App *app, Arena *perm, b32 renew)
 {
     Str path = tokenpath(app, perm);
     Str src  = os_read(app->os, perm, path, 1<<16);
-    if (!src.data) {
+    i64 now  = os_time(app->os);
+    Token t  = parsetoken(perm, src, now);
+    if (!src.data || !t.access.len) {
         if (renew) print(app->err, "magog: not signed in, run: magog login\n");
         return 0;
     }
-    i64   now = os_time(app->os);
-    Token t   = parsetoken(perm, src, now);
-    // Renew unless nearly an hour is left, so that no run, however long,
-    // outlives its token: workers never refresh it themselves.
-    if (renew && t.expires-now < 50*60*1000) {
-        if (!tokenrequest(app, *perm, "refresh_token", t.refresh)) {
-            print(app->err, "magog: could not renew the session, run: magog login\n");
+    tokenadopt(app, t);
+    if (renew && t.expires-now<TOKEN_MARGIN) {
+        Str err = tokenrenew(app, *perm, t.access, 0);
+        if (err.data && app->unsaved) {
+            // Renewed, so usable: tokenflush tries the save again at exit
+            print(app->err, "magog: could not save the renewed token, will retry\n");
+        } else if (err.data) {
+            print(app->err, "magog: could not renew the session: ");
+            print(app->err, err);
+            putbyte(app->err, '\n');
             return 0;
         }
-        src = os_read(app->os, perm, path, 1<<16);
-        t   = parsetoken(perm, src, now);
     }
-    app->token = t;
     return 1;
+}
+
+// Before exit: save a token renewed earlier that couldn't be saved then,
+// if token.json still holds an older one. 0 if it is still unsaved.
+static b32 tokenflush(App *app, Arena scratch)
+{
+    os_lock(&app->renewlock);
+    if (!app->unsaved) {
+        os_unlock(&app->renewlock);
+        return 1;
+    }
+    iz lock = tokenlock(app, scratch, 0);
+    if (lock != -1) {
+        Token cur = tokennow(app, &scratch);
+        Str   src = os_read(app->os, &scratch, tokenpath(app, &scratch), 1<<16);
+        Token t   = parsetoken(&scratch, src, os_time(app->os));
+        if (cur.access.len && t.access.len && t.refresh.len && cur.expires>t.expires) {
+            tokensave(app, scratch, cur);
+        } else {
+            app->unsaved = 0;
+        }
+        os_fclose(app->os, lock);
+    }
+    b32 ok = !app->unsaved;
+    os_unlock(&app->renewlock);
+    return ok;
 }
 
 
@@ -327,60 +542,113 @@ enum : i64 {
     MAXAGE = 24*HOUR,  // before a listing is fetched again
 };
 
-static HttpResp gogget(App *app, Arena *perm, Str url, iz maxbytes)
+// An authorized GET to embed.gog.com or api.gog.com, from any thread.
+// Unless norenew, the token is renewed first when about to expire, and
+// once more on a 401.
+static HttpResp gogget(App *app, Arena *perm, Str url, iz maxbytes, Cancel *c)
 {
     if (!goghost(url)) {
         HttpResp r = {};
         r.err = "refusing to send the token outside gog.com";
         return r;
-    } else if (!app->token.access.len) {
-        HttpResp r = {};
-        r.err = "not signed in";
-        return r;
     }
-    Buf h(perm);
-    print(&h, "Authorization: Bearer ");
-    print(&h, app->token.access);
-    print(&h, "\r\n");
-    HttpReq req  = {};
-    req.method   = "GET";
-    req.url      = url;
-    req.headers  = finish(&h);
-    __atomic_fetch_add(&app->requests, 1, __ATOMIC_RELAXED);
-    return fetch(app->os, perm, req, maxbytes, 0);
+    HttpResp r = {};
+    for (i32 attempt = 0; attempt < 2; attempt++) {
+        Arena tmp = *perm;
+        Token t   = tokennow(app, &tmp);
+        if (!app->norenew && t.access.len && t.expires-os_time(app->os)<TOKEN_MARGIN) {
+            tokenrenew(app, tmp, t.access, c);
+            t = tokennow(app, &tmp);
+        }
+        if (!t.access.len) {
+            r = {};
+            r.err = "not signed in";
+            return r;
+        }
+        Buf h(&tmp);
+        print(&h, "Authorization: Bearer ");
+        print(&h, t.access);
+        print(&h, "\r\n");
+        HttpReq req  = {};
+        req.method   = "GET";
+        req.url      = url;
+        req.headers  = finish(&h);
+        __atomic_fetch_add(&app->requests, 1, __ATOMIC_RELAXED);
+        r = fetch(app->os, perm, req, maxbytes, c);
+        if (r.err.data || r.status!=401 || attempt || app->norenew) {
+            return r;
+        }
+        // Retry with a new token, even one renewed but not saved
+        tokenrenew(app, tmp, t.access, c);
+        Token n = tokennow(app, &tmp);
+        if (!n.access.len || n.access==t.access) {
+            return r;
+        }
+    }
+    return r;
 }
 
-// A GOG API response, from the cache when fresh enough. Null on failure.
-static Str cachedget(App *app, Arena *perm, Str url, i64 maxage)
+enum : i64 {
+    CACHE_ONLY = -1,      // a maxage: read the cache, never ask GOG
+};
+
+enum : iz {
+    API_MAX = (iz)1<<23,  // bytes of one API response
+};
+
+// A cached API response. err explains a failure, or the stale copy used
+// in its place, as "URL: why", with no newline.
+struct Cached {
+    Str body;   // null on failure
+    Str err;
+    i64 mtime;  // of the body: when GOG sent it
+    b32 fresh;  // just fetched
+};
+
+// A GOG API response, from the cache when younger than maxage (always
+// with CACHE_ONLY, never asking GOG), else from GOG, else a stale copy.
+// Callable from any thread: it prints nothing.
+static Cached cachedget(App *app, Arena *perm, Str url, i64 maxage, Cancel *c)
 {
-    Str  path = cachepath(app, perm, url);
-    Stat st   = os_stat(app->os, *perm, path);
-    i64  now  = os_time(app->os);
-    if (st.exists && now-st.mtime<maxage) {
-        Str body = os_read(app->os, perm, path, 1<<26);
-        if (body.data) return body;
+    Cached r    = {};
+    Str    path = cachepath(app, perm, url);
+    Stat   st   = os_stat(app->os, *perm, path);
+    i64    now  = os_time(app->os);
+    if (st.exists && (maxage==CACHE_ONLY || now-st.mtime<maxage)) {
+        r.body  = os_read(app->os, perm, path, API_MAX);
+        r.mtime = st.mtime;
+        if (r.body.data || maxage==CACHE_ONLY) return r;
+    } else if (maxage == CACHE_ONLY) {
+        return r;
     }
 
-    HttpResp r = gogget(app, perm, url, 1<<26);
-    if (!r.err.data && r.status==200) {
-        savefile(app, *perm, path, r.body);
-        return r.body;
+    HttpResp h = gogget(app, perm, url, API_MAX, c);
+    if (!h.err.data && h.status==200) {
+        savefile(app, *perm, path, h.body);
+        r.body  = h.body;
+        r.mtime = now;
+        r.fresh = 1;
+        return r;
     }
 
-    print(app->err, "magog: ");
-    print(app->err, url);
-    print(app->err, ": ");
-    if (r.err.data) {
-        print(app->err, r.err);
+    Buf b(perm);
+    print(&b, url);
+    print(&b, ": ");
+    if (h.err.data) {
+        print(&b, h.err);
     } else {
-        print(app->err, "HTTP status ");
-        print(app->err, (i64)r.status);
+        print(&b, "HTTP status ");
+        print(&b, (i64)h.status);
     }
     if (st.exists) {
-        print(app->err, " (using stale cache)");
+        print(&b, " (using stale cache)");
     }
-    putbyte(app->err, '\n');
-    return st.exists ? os_read(app->os, perm, path, 1<<26) : Str{};
+    r.err = finish(&b);
+    if (st.exists) {
+        r.body  = os_read(app->os, perm, path, API_MAX);
+        r.mtime = st.mtime;
+    }
+    return r;
 }
 
 // One page of the owned products list, counting from 1.
@@ -690,14 +958,12 @@ static void saveresolved(App *app, Arena scratch, ResolveJob *job)
 
 // Resolve one download, from the cache or the network. Results go in
 // perm; errors are recorded in job->r.err.
-static void resolve(App *app, Arena *perm, Arena scratch, ResolveJob *job, b32 force)
+static void resolve(App *app, Arena *perm, Arena scratch, ResolveJob *job, b32 force, Cancel *cancel)
 {
-    if (!force) {
-        Resolved c = loadresolved(app, perm, job->url, job->version, job->size);
-        if (c.ok) {
-            job->r = c;
-            return;
-        }
+    Resolved prev = loadresolved(app, perm, job->url, job->version, job->size);
+    if (!force && prev.ok) {
+        job->r = prev;
+        return;
     }
 
     Resolved *d = &job->r;
@@ -708,7 +974,7 @@ static void resolve(App *app, Arena *perm, Arena scratch, ResolveJob *job, b32 f
         return;
     }
     Str      url = concat(&scratch, "https://embed.gog.com", job->url);
-    HttpResp r   = gogget(app, &scratch, url, 1<<16);
+    HttpResp r   = gogget(app, &scratch, url, 1<<16, cancel);
     if (r.err.data || r.status/100!=3 || !r.location.len) {
         d->err = r.err.data ? clone(perm, r.err) : Str{"no redirect to the CDN"};
         return;
@@ -726,7 +992,7 @@ static void resolve(App *app, Arena *perm, Arena scratch, ResolveJob *job, b32 f
         req.method   = "GET";
         req.url      = concat(&scratch, cdn, ".xml");
         __atomic_fetch_add(&app->requests, 1, __ATOMIC_RELAXED);
-        HttpResp x = fetch(app->os, &scratch, req, 1<<22, 0);
+        HttpResp x = fetch(app->os, &scratch, req, 1<<22, cancel);
         if (!x.err.data && x.status==200) {
             Checksum c = parsexml(&scratch, x.body);
             if (c.err.data) {
@@ -762,85 +1028,20 @@ static void resolve(App *app, Arena *perm, Arena scratch, ResolveJob *job, b32 f
         req.url      = cdn;
         req.raw      = 1;
         __atomic_fetch_add(&app->requests, 1, __ATOMIC_RELAXED);
-        HttpResp h = fetch(app->os, &scratch, req, 1<<16, 0);
+        HttpResp h = fetch(app->os, &scratch, req, 1<<16, cancel);
         if (!h.err.data && h.status==200) {
             Int n = parseint(header(h.headers, "Content-Length"));
             d->bytes = n.ok ? n.val : -1;
+        } else if (h.kind == HTTP_ECANCEL) {
+            d->err = "stopped";
+            return;
+        }
+        // A size known before isn't forgotten over a failed HEAD
+        if (d->bytes<0 && prev.ok && prev.bytes>=0 && prev.filename==d->filename) {
+            d->bytes = prev.bytes;
         }
     }
 
     d->ok = 1;
     saveresolved(app, scratch, job);
-}
-
-struct Pool {
-    App          *app;
-    ResolveJob  **jobs;
-    iz            njobs;
-    iz            next;      // atomic: next job to take
-    iz            done;      // atomic: jobs finished
-    b32           force;
-    Arena        *perms;     // one per worker
-    Arena        *scratches; // one per worker
-};
-
-static void worker(void *arg, i32 id)
-{
-    Pool *p = (Pool *)arg;
-    for (;;) {
-        iz i = __atomic_fetch_add(&p->next, 1, __ATOMIC_RELAXED);
-        if (i >= p->njobs) {
-            return;
-        }
-        resolve(p->app, p->perms+id, p->scratches[id], p->jobs[i], p->force);
-        iz n = __atomic_add_fetch(&p->done, 1, __ATOMIC_RELAXED);
-        if (n%100==0 || n==p->njobs) {
-            u8  tmp[64];
-            Buf b  = {};
-            b.data = tmp;
-            b.cap  = countof(tmp);
-            print(&b, (i64)n);
-            putbyte(&b, '/');
-            print(&b, (i64)p->njobs);
-            putbyte(&b, '\n');
-            os_print(p->app->os, 2, finish(&b));
-        }
-    }
-}
-
-// Resolve every job in parallel, reporting the failures. Results are
-// allocated in perm.
-static iz resolveall(App *app, Arena *perm, Slice<ResolveJob *> jobs, b32 force, i32 nworkers)
-{
-    // Split the remaining memory among the workers
-    Pool p = {};
-    p.app       = app;
-    p.jobs      = jobs.data;
-    p.njobs     = jobs.len;
-    p.force     = force;
-    p.perms     = alloc<Arena>(perm, nworkers);
-    p.scratches = alloc<Arena>(perm, nworkers);
-    iz share = (perm->end - perm->beg) / 2 / nworkers;
-    for (i32 i = 0; i < nworkers; i++) {
-        Arena *a = &p.perms[i];
-        a->beg = (byte *)allocbytes(perm, share);
-        a->end = a->beg + share/2;
-        p.scratches[i].beg = a->end;
-        p.scratches[i].end = a->beg + share;
-    }
-    os_parallel(app->os, nworkers, worker, &p);
-
-    iz failed = 0;
-    for (iz i = 0; i < jobs.len; i++) {
-        ResolveJob *j = jobs[i];
-        if (!j->r.ok) {
-            failed++;
-            print(app->err, "magog: ");
-            print(app->err, j->url);
-            print(app->err, ": ");
-            print(app->err, j->r.err);
-            putbyte(app->err, '\n');
-        }
-    }
-    return failed;
 }

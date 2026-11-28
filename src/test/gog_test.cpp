@@ -31,11 +31,12 @@ static void test_goghost(Test *t)
     // The token goes to embed but never to the CDN
     App *app = newapp(&a);
     app->token.access = "secret";
+    app->token.expires = I64MAX;
     vroute(app->os, "GET", "https://embed.gog.com/x", 200, "{}");
-    HttpResp r = gogget(app, &a, "https://embed.gog.com/x", 1<<10);
+    HttpResp r = gogget(app, &a, "https://embed.gog.com/x", 1<<10, 0);
     expect(t, "gogget status", istr(&a, r.status), "200");
     expect(t, "gogget header", app->os->lastreq, "Authorization: Bearer secret\r\n");
-    r = gogget(app, &a, "https://gog-cdn.gog.com/x", 1<<10);
+    r = gogget(app, &a, "https://gog-cdn.gog.com/x", 1<<10, 0);
     expect(t, "gogget refused", istr(&a, r.err.data!=0), "1");
     expect(t, "gogget requests", istr(&a, app->os->requests), "1");
 }

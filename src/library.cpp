@@ -62,6 +62,7 @@ struct Game {
     i32 file;       // files[file .. file+nfile), in listing order
     i32 nfile;
     b32 updated;    // GOG marks it as updated
+    i64 listedat;   // when GOG sent the listing page it is on
     b32 hidden;
     b32 nodetails;  // its details could not be loaded
 };
@@ -90,6 +91,8 @@ struct Library {
     Map<Slice<i32>> *byname;   // case-folded file name to files indexes
     iz               missing;  // games whose details could not be loaded
     iz               unnamed;  // files not resolved to a name
+    Slice<Str>       errs;     // what failed while building it, as
+                               //   "URL: why", in order
     b32              ok;       // the whole listing was loaded
 };
 
@@ -490,18 +493,24 @@ static void setresolved(Arena *perm, LibFile *f, Resolved r)
 }
 
 // The first half of building a library: the games in the listing, from
-// the cache when younger than maxage, else from GOG. Temporaries go in
-// scratch, which must not overlap perm. Without the whole listing, the
-// library is empty and not ok.
+// the cache when younger than maxage (only the cache with CACHE_ONLY),
+// else from GOG. Temporaries go in scratch, which must not overlap perm.
+// Without the whole listing, the library has no games and is not ok.
 static Library listgames(App *app, Arena *perm, Arena scratch, i64 maxage)
 {
     Library lib = {};
     for (i64 page = 1, pages = 1; page <= pages; page++) {
-        Arena tmp = scratch;
-        Str   src = cachedget(app, &tmp, listingurl(&tmp, page), maxage);
-        if (!src.data) {
-            return {};
+        Arena  tmp = scratch;
+        Cached c   = cachedget(app, &tmp, listingurl(&tmp, page), maxage, 0);
+        if (c.err.data) {
+            lib.errs = push(perm, lib.errs, clone(perm, c.err));
         }
+        if (!c.body.data) {
+            Library none = {};
+            none.errs = lib.errs;
+            return none;
+        }
+        Str     src = c.body;
         JsonDoc doc = jsonparse(&tmp, src);
         pages = jsonint(jsonget(doc.root, "totalPages"), 0);
         for (Json *p = jsonget(doc.root, "products")->child; p; p = p->next) {
@@ -511,6 +520,7 @@ static Library listgames(App *app, Arena *perm, Arena scratch, i64 maxage)
             g.slug    = keep(perm, jsonstr(jsonget(p, "slug")));
             g.image   = keep(perm, jsonstr(jsonget(p, "image")));
             g.updated = jsonint(jsonget(p, "updates"), 0) > 0;
+            g.listedat = c.mtime;
             g.hidden  = jsonbool(jsonget(p, "isHidden"), 0);
             lib.games = push(perm, lib.games, g);
         }
@@ -522,9 +532,8 @@ static Library listgames(App *app, Arena *perm, Arena scratch, i64 maxage)
     return lib;
 }
 
-// The second half: every game's details, from the cache when younger
-// than maxage, else from GOG, then the cached records of resolved files,
-// the sets, and the name index.
+// The second half: every game's details, likewise, then the cached
+// records of resolved files, the sets, and the name index.
 static void loaddetails(App *app, Arena *perm, Arena scratch, Library *lib, i64 maxage)
 {
     for (iz i = 0; i < lib->games.len; i++) {
@@ -532,8 +541,12 @@ static void loaddetails(App *app, Arena *perm, Arena scratch, Library *lib, i64 
         g->product = (i32)lib->products.len;
         g->file    = (i32)lib->files.len;
 
-        Arena tmp = scratch;
-        Str   src = cachedget(app, &tmp, detailsurl(&tmp, g->id), maxage);
+        Arena  tmp = scratch;
+        Cached c   = cachedget(app, &tmp, detailsurl(&tmp, g->id), maxage, 0);
+        Str    src = c.body;
+        if (c.err.data) {
+            lib->errs = push(perm, lib->errs, clone(perm, c.err));
+        }
         if (src.data) {
             JsonDoc doc = jsonparse(&tmp, src);
             addproduct(perm, lib, (i32)i, doc.root, g->title, g->slug);

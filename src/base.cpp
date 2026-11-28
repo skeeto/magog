@@ -26,13 +26,46 @@ enum : i64 {
 template<typename T>
 void *operator new(uz, T *p) noexcept { return p; }
 
+// A reserved range of address space, committed on demand. The platform
+// places this header at the start of the reservation (os_reserve).
+struct Region {
+    byte *base;
+    iz    cap;        // reserved bytes from base
+    iz    committed;  // usable bytes from base
+};
+
+// Arenas with a region grow by committing more of it. Only the arena at
+// the top of a region may grow: when splitting one, clear the region on
+// every part but the last.
 struct Arena {
-    byte *beg = {};
-    byte *end = {};
+    byte   *beg    = {};
+    byte   *end    = {};
+    Region *region = {};
 };
 
 // Provided by the platform layer: report out-of-memory and exit.
 [[noreturn]] static void os_oom();
+// Provided by the platform layer: commit a region from its base up to
+// the given size, updating committed. Returns 0 on failure.
+static b32 os_commit(Region *, iz upto);
+
+// Extend a region-backed arena so that count objects of the given size
+// fit after pad bytes, or report out-of-memory.
+static void arenagrow(Arena *a, iz pad, iz count, iz size)
+{
+    Region *r = a->region;
+    if (!r || count<0 || count >= (r->base + r->cap - a->beg - pad)/size) {
+        os_oom();  // a negative count too: never the frontier moved back
+    }
+    iz grain = (iz)1 << 20;
+    iz upto  = a->beg - r->base + pad + (count+1)*size;
+    upto += -upto & (grain - 1);
+    upto  = upto<r->cap ? upto : r->cap;
+    if (upto>r->committed && !os_commit(r, upto)) {
+        os_oom();
+    }
+    a->end = r->base + r->committed;
+}
 
 template<typename T>
 static T *alloc(Arena *a, iz count = 1)
@@ -40,7 +73,7 @@ static T *alloc(Arena *a, iz count = 1)
     iz size = sizeof(T);
     iz pad  = -(uz)a->beg & (alignof(T) - 1);
     if (count<0 || count >= (a->end - a->beg - pad)/size) {
-        os_oom();
+        arenagrow(a, pad, count, size);
     }
     T *r = (T *)(a->beg + pad);
     a->beg += pad + count*size;
@@ -50,26 +83,40 @@ static T *alloc(Arena *a, iz count = 1)
     return r;
 }
 
-// Whether need more bytes can be allocated. Strictly less than the room:
-// alloc<u8> refuses a request that would end exactly at the limit.
+// Whether need more bytes can be allocated, counting uncommitted space.
+// Strictly less than the room: arenagrow and alloc<u8> refuse a request
+// that would end exactly at the limit.
 static b32 fits(Arena *a, iz need)
 {
-    return need>=0 && need<a->end-a->beg;
+    byte *limit = a->region ? a->region->base+a->region->cap : a->end;
+    return need>=0 && need<limit-a->beg;
 }
 
 // Like alloc<u8>, but does not zero the memory.
 static u8 *allocbytes(Arena *a, iz count)
 {
     if (count<0 || count > a->end - a->beg) {
-        os_oom();
+        arenagrow(a, 0, count, 1);
     }
     u8 *r = (u8 *)a->beg;
     a->beg += count;
     return r;
 }
 
+// A growable arena over a reservation, or a null arena given null.
+static Arena newarena(Region *r)
+{
+    Arena a = {};
+    if (r) {
+        a.beg    = r->base;
+        a.end    = r->base + r->committed;
+        a.region = r;
+    }
+    return a;
+}
+
 // Take a block of the arena as an arena of its own, for temporaries
-// that must not overlap what the arena allocates next.
+// that must not overlap what the arena allocates next. It cannot grow.
 static Arena carve(Arena *a, iz cap)
 {
     Arena r = {};

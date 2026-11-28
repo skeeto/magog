@@ -50,6 +50,8 @@ enum : i32 {
     MAXIMUM_REPARSE_DATA_BUFFER_SIZE = 16*1024,
     MEM_COMMIT                     = 0x1000,
     MEM_RESERVE                    = 0x2000,
+    MEM_RELEASE                    = 0x8000,
+    PAGE_NOACCESS                  = 0x01,
     MOVEFILE_REPLACE_EXISTING      = 1,
     MOVEFILE_WRITE_THROUGH         = 8,
     OPEN_ALWAYS                    = 4,
@@ -220,6 +222,7 @@ W32(void,   Sleep(i32));
 W32(b32,    SystemTimeToFileTime(SystemTime *, Filetime *));
 W32(b32,    SystemTimeToTzSpecificLocalTime(void *, SystemTime *, SystemTime *));
 W32(byte *, VirtualAlloc(uz, iz, i32, i32));
+W32(b32,    VirtualFree(uz, iz, i32));
 W32(i32,    WaitForSingleObject(uz, i32));
 W32(b32,    WriteConsoleW(uz, c16 *, i32, i32 *, uz));
 W32(b32,    WriteFile(uz, u8 *, i32, i32 *, Overlapped *));
@@ -416,6 +419,47 @@ static c16 *guardpath(Os *os, Arena *a, Str path)
 {
     writeall(GetStdHandle(-12), "magog: out of memory\n");
     ExitProcess(2);
+}
+
+// Reservations are committed on demand, a page at a time at minimum.
+static Region *os_reserve(Os *, iz cap)
+{
+    iz    page = 1<<12;
+    byte *p    = VirtualAlloc(0, cap, MEM_RESERVE, PAGE_NOACCESS);
+    if (!p) {
+        return 0;
+    }
+    if (!VirtualAlloc((uz)p, page, MEM_COMMIT, PAGE_READWRITE)) {
+        VirtualFree((uz)p, 0, MEM_RELEASE);
+        return 0;
+    }
+    iz      hdr = (iz)sizeof(Region) + (-(iz)sizeof(Region) & 63);
+    Region *r   = (Region *)p;
+    r->base      = p + hdr;
+    r->cap       = cap - hdr;
+    r->committed = page - hdr;
+    return r;
+}
+
+static b32 os_commit(Region *r, iz upto)
+{
+    if (upto <= r->committed) {
+        return 1;
+    }
+    iz    len = upto - r->committed;
+    byte *beg = r->base + r->committed;
+    if (!VirtualAlloc((uz)beg, len, MEM_COMMIT, PAGE_READWRITE)) {
+        return 0;
+    }
+    r->committed = upto;
+    return 1;
+}
+
+static void os_release(Os *, Region *r)
+{
+    if (r) {
+        VirtualFree((uz)r, 0, MEM_RELEASE);
+    }
 }
 
 static i64 os_time(Os *)
@@ -1627,42 +1671,6 @@ static void os_signal(Event *e)
 static b32 os_wait(Event *e, i32 ms)
 {
     return WaitForSingleObject((uz)e->h[0], ms<0 ? -1 : ms) == WAIT_OBJECT_0;
-}
-
-struct Parallel {
-    void (*fn)(void *, i32);
-    void  *arg;
-    i32    id;
-};
-
-__attribute((force_align_arg_pointer))
-static u32 __stdcall parallelentry(void *arg)
-{
-    Parallel *t = (Parallel *)arg;
-    t->fn(t->arg, t->id);
-    return 0;
-}
-
-static void os_parallel(Os *, i32 n, void (*fn)(void *, i32), void *arg)
-{
-    Parallel t[64] = {};
-    uz       h[64] = {};
-    assert(n>0 && n<=countof(t));
-    for (i32 i = 0; i < n; i++) {
-        t[i].fn  = fn;
-        t[i].arg = arg;
-        t[i].id  = i;
-        h[i] = CreateThread(0, 0, parallelentry, t+i, 0, 0);
-        if (!h[i]) {
-            parallelentry(t+i);  // run it here instead
-        }
-    }
-    for (i32 i = 0; i < n; i++) {
-        if (h[i]) {
-            WaitForSingleObject(h[i], -1);
-            CloseHandle(h[i]);
-        }
-    }
 }
 
 extern "C" __attribute((force_align_arg_pointer))

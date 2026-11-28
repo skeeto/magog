@@ -20,6 +20,7 @@ static void usage(Out *o)
         "  -j N              parallel requests (default: 8)\n"
         "  -v                list every file, not only differences (scan)\n"
         "  --datadir DIR     keep data in DIR, not in LOCALAPPDATA/magog\n"
+        "  --tokendir DIR    keep the sign-in in DIR, not in the data folder\n"
     );
 }
 
@@ -31,17 +32,6 @@ struct Opts {
     b32        verbose;
     b32        ok;
 };
-
-static Slice<Str> splitlist(Arena *a, Str s)
-{
-    Slice<Str> r = {};
-    while (s.len) {
-        Cut c = cut(s, ',');
-        if (c.head.len) r = push(a, r, c.head);
-        s = c.tail;
-    }
-    return r;
-}
 
 static Opts parseopts(Arena *a, Out *err, Slice<Str> args)
 {
@@ -64,8 +54,11 @@ static Opts parseopts(Arena *a, Out *err, Slice<Str> args)
             if (member(o.filter.langs, "all")) o.filter.langs = {};
         } else if (arg=="-j" && more) {
             Int n = parseint(args[++i]);
-            if (!n.ok || n.val<1 || n.val>32) {
-                print(err, "magog: -j must be 1 to 32\n");
+            i64 max = sizeof(void *)==8 ? 32 : 8;  // i686: address space
+            if (!n.ok || n.val<1 || n.val>max) {
+                print(err, "magog: -j must be 1 to ");
+                print(err, max);
+                putbyte(err, '\n');
                 return o;
             }
             o.jobs = (i32)n.val;
@@ -119,7 +112,11 @@ static i32 cmdlogin(App *app, Arena scratch, Slice<Str> args)
         }
     }
 
-    if (!tokenrequest(app, scratch, "authorization_code", code)) {
+    Str err = tokenlogin(app, scratch, code);
+    if (err.data) {
+        print(app->err, "magog: ");
+        print(app->err, err);
+        putbyte(app->err, 10);
         return 1;
     }
     print(app->out, "Signed in.\n");
@@ -140,7 +137,7 @@ static i32 cmdget(App *app, Arena scratch, Slice<Str> args)
     if (!loadtoken(app, &scratch, 1)) {
         return 1;
     }
-    HttpResp r = gogget(app, &scratch, url, 1<<26);
+    HttpResp r = gogget(app, &scratch, url, 1<<26, 0);
     if (r.err.data) {
         print(app->err, "magog: ");
         print(app->err, r.err);
@@ -150,7 +147,18 @@ static i32 cmdget(App *app, Arena scratch, Slice<Str> args)
     print(app->err, "HTTP ");
     print(app->err, (i64)r.status);
     putbyte(app->err, '\n');
-    print(app->err, r.headers);
+    // Every header but a Location, which may be a signed URL
+    for (Str rest = r.headers; rest.len;) {
+        Cut line = cut(rest, '\n');
+        Cut kv   = cut(line.head, ':');
+        if (kv.ok && equalfold(trim(kv.head), "location")) {
+            print(app->err, "Location: (not shown)\n");
+        } else {
+            print(app->err, line.head);
+            putbyte(app->err, '\n');
+        }
+        rest = line.tail;
+    }
     flush(app->err);
     print(app->out, r.body);
     putbyte(app->out, '\n');
@@ -159,66 +167,42 @@ static i32 cmdget(App *app, Arena scratch, Slice<Str> args)
 
 static i32 cmdsync(App *app, Arena scratch, Opts *o)
 {
-    i64 maxage = o->force ? 0 : (i64)MAXAGE;
     if (!loadtoken(app, &scratch, 1)) {
         return 1;
     }
-    importxmls(app, scratch);
-    Arena   tmp = carve(&scratch, (iz)64<<20);
-    Library lib = listgames(app, &scratch, tmp, maxage);
-    if (!lib.ok) {
+    iz lock = enginelock(app, scratch);
+    if (lock == LOCK_NODATA) {
+        print(app->err, "magog: cannot create the data folder ");
+        print(app->err, app->datadir);
+        putbyte(app->err, '\n');
+        return 1;
+    } else if (lock == LOCK_HELD) {
+        print(app->err, "magog: cannot take engine.lock, is another magog sync running?\n");
         return 1;
     }
-    print(app->err, "library: ");
-    print(app->err, (i64)lib.games.len);
-    print(app->err, " games\n");
-    flush(app->err);
-
-    loaddetails(app, &scratch, tmp, &lib, maxage);
-    iz failed = lib.missing;
-    print(app->err, "details: ");
-    print(app->err, (i64)app->requests);
-    print(app->err, " requests so far\n");
-    flush(app->err);
-
-    // Every wanted file, as the cache already resolved it or not
-    Slice<ResolveJob *> jobs = {};
-    for (iz i = 0; i < lib.files.len; i++) {
-        LibFile *f = &lib.files[i];
-        if (wanted(&o->filter, f)) {
-            ResolveJob *j = alloc<ResolveJob>(&scratch);
-            j->url     = f->url;
-            j->version = f->version;
-            j->size    = f->size;
-            j->extra   = f->kind == KIND_EXTRA;
-            jobs = push(&scratch, jobs, j);
-        }
+    i32 counts[POOL_COUNT] = {};
+    counts[POOL_NET]  = o->jobs;
+    counts[POOL_DISK] = 1;
+    counts[POOL_AUX]  = 1;
+    Engine *e = newengine(app, counts, 1);
+    if (!e) {
+        print(app->err, "magog: could not start the engine\n");
+        os_fclose(app->os, lock);
+        return 1;
     }
-    failed += resolveall(app, &scratch, jobs, o->force, o->jobs);
-    print(app->err, "done, ");
-    print(app->err, (i64)app->requests);
-    print(app->err, " requests, ");
-    print(app->err, (i64)failed);
-    print(app->err, " failed\n");
-    return failed ? 1 : 0;
+    SyncTask *s = startsync(e, &scratch, app->err, &o->filter, o->force);
+    runtask(e, &s->t);
+    enginequit(e, scratch);
+    os_fclose(app->os, lock);
+    return s->status;
 }
 
-static i32 cmdscan(App *app, Arena scratch, Opts *o)
+// Print what a scan found, as every version of magog has.
+static i32 scanreport(App *app, Arena scratch, Opts *o, Library *lib, Scan *s)
 {
-    if (o->args.len != 1) {
-        usage(app->err);
-        return 1;
-    }
-    Str dir = scanroot(&scratch, o->args[0]);
-
-    // Everything from the cache: a scan never needs the network unless
-    // something was never synced, and never renews the session, which
-    // would rotate the refresh token under a concurrent sync.
-    loadtoken(app, &scratch, 0);
-    Arena   tmp = carve(&scratch, (iz)64<<20);
-    Library lib = buildlibrary(app, &scratch, tmp, I64MAX);
-    Scan    s   = scanfolder(app->os, &scratch, tmp, &lib, &o->filter, dir);
-    if (!s.listed) {
+    Str   dir = s->root;
+    Arena tmp = carve(&scratch, (iz)64<<20);
+    if (!s->listed) {
         print(app->err, "magog: cannot list ");
         print(app->err, dir);
         putbyte(app->err, '\n');
@@ -232,9 +216,9 @@ static i32 cmdscan(App *app, Arena scratch, Opts *o)
     i64 oldbytes  = 0;
     iz  nofolder  = 0;
     iz  current   = 0;
-    for (iz gi = 0; gi < lib.games.len; gi++) {
-        Game     *g  = &lib.games[gi];
-        GameScan *gs = s.games + gi;
+    for (iz gi = 0; gi < lib->games.len; gi++) {
+        Game     *g  = &lib->games[gi];
+        GameScan *gs = s->games + gi;
         if (!gs->nwanted) continue;
         nofolder += !gs->folder;
 
@@ -242,8 +226,8 @@ static i32 cmdscan(App *app, Arena scratch, Opts *o)
         Arena t = tmp;
         Buf   report(&t);
         for (i32 k = 0; k < g->nfile; k++) {
-            LibFile   *d  = &lib.files[g->file+k];
-            FileState *fs = s.files + g->file + k;
+            LibFile   *d  = &lib->files[g->file+k];
+            FileState *fs = s->files + g->file + k;
             if (!fs->wanted) continue;
             i32 status = fs->status;
             counts[status]++;
@@ -306,7 +290,7 @@ static i32 cmdscan(App *app, Arena scratch, Opts *o)
             print(&report, "    listed   ");
             print(&report, e->name);
             print(&report, "  (by ");
-            print(&report, lib.games[e->lister].title);
+            print(&report, lib->games[e->lister].title);
             print(&report, e->samesize ? Str(")\n") : Str(", another build)\n"));
         }
 
@@ -320,15 +304,15 @@ static i32 cmdscan(App *app, Arena scratch, Opts *o)
         }
     }
 
-    for (iz k = 0; k < s.strays.len; k++) {
+    for (iz k = 0; k < s->strays.len; k++) {
         if (!k) print(app->out, "Folders not matching a library slug:\n");
         print(app->out, "    ");
-        print(app->out, s.strays[k]);
+        print(app->out, s->strays[k]);
         putbyte(app->out, '\n');
     }
 
     print(app->out, "\n");
-    print(app->out, (i64)lib.games.len);
+    print(app->out, (i64)lib->games.len);
     print(app->out, " games, ");
     print(app->out, (i64)current);
     print(app->out, " complete, ");
@@ -350,19 +334,79 @@ static i32 cmdscan(App *app, Arena scratch, Opts *o)
     print(app->out, " older installer files (");
     printsize(app->out, oldbytes);
     print(app->out, "), ");
-    print(app->out, (i64)s.strays.len);
+    print(app->out, (i64)s->strays.len);
     print(app->out, " stray folders\n");
     if (nlisted) {
         print(app->out, (i64)nlisted);
         print(app->out, " installer files listed by other games\n");
     }
-    if (lib.unnamed) {
+    if (lib->unnamed) {
         // An unnamed file of another game might be any local file, so
         // no verdict of "old" is final until every file has a name
-        print(app->out, (i64)lib.unnamed);
+        print(app->out, (i64)lib->unnamed);
         print(app->out, " files in the library have no name yet, so \"old\" is provisional\n");
     }
     return 0;
+}
+
+static i32 cmdscan(App *app, Arena scratch, Opts *o)
+{
+    if (o->args.len != 1) {
+        usage(app->err);
+        return 1;
+    }
+    Str dir = scanroot(&scratch, o->args[0]);
+
+    // Everything from the cache: a scan never needs the network unless
+    // something was never synced, and never renews the session, which
+    // would rotate the refresh token under a concurrent sync. Nor does it
+    // take engine.lock, so it runs during a sync.
+    app->norenew = 1;
+    loadtoken(app, &scratch, 0);
+    i32 counts[POOL_COUNT] = {};
+    counts[POOL_DISK] = 1;
+    counts[POOL_AUX]  = 1;
+    Engine *e = newengine(app, counts, 1);
+    if (!e) {
+        print(app->err, "magog: could not start the engine\n");
+        return 1;
+    }
+    JobSpec build = {};
+    build.kind = JOB_LIBRARY;
+    build.n[0] = I64MAX;
+    JobOut lo = runone(e, &scratch, POOL_AUX, build);
+    if (!lo.snap) {
+        print(app->err, "magog: ");
+        print(app->err, lo.err);
+        putbyte(app->err, '\n');
+        enginequit(e, scratch);
+        return 1;
+    }
+    Library *lib = &lo.snap->lib;
+    for (iz i = 0; i < lib->errs.len; i++) {
+        print(app->err, "magog: ");
+        print(app->err, lib->errs[i]);
+        putbyte(app->err, '\n');
+    }
+
+    JobSpec sc = {};
+    sc.kind = JOB_SCAN;
+    sc.ref  = lo.snap;
+    sc.s[0] = dir;
+    sc.s[1] = joinlist(&scratch, o->filter.oses);
+    sc.s[2] = joinlist(&scratch, o->filter.langs);
+    sc.n[0] = o->filter.noextras;
+    JobOut so = runone(e, &scratch, POOL_DISK, sc);
+    i32    r  = so.snap ? scanreport(app, scratch, o, lib, &so.snap->scan) : 1;
+    if (!so.snap) {
+        print(app->err, "magog: ");
+        print(app->err, so.err);
+        putbyte(app->err, '\n');
+    }
+    release(so.snap);
+    release(lo.snap);
+    enginequit(e, scratch);
+    return r;
 }
 
 static i32 cmdversion(App *app)
@@ -462,7 +506,7 @@ static i32 cmdprobe(App *app, Arena a, Slice<Str> args)
     if (!loadtoken(app, &a, 1)) {
         return 1;
     }
-    HttpResp r = gogget(app, &a, concat(&a, "https://embed.gog.com", args[2]), 1<<16);
+    HttpResp r = gogget(app, &a, concat(&a, "https://embed.gog.com", args[2]), 1<<16, 0);
     if (r.err.data || r.status/100!=3 || !startswith(r.location, "https://")) {
         print(app->err, "magog: no redirect to the CDN\n");
         return 1;
@@ -492,18 +536,21 @@ static i32 cmdprobe(App *app, Arena a, Slice<Str> args)
     return first.head.status==206 ? 0 : 1;
 }
 
-// Take "--datadir DIR" out of the arguments, wherever it is.
+// Take "--datadir DIR" and "--tokendir DIR" out of the arguments,
+// wherever they are.
 static Slice<Str> takedatadir(Arena *a, App *app, Slice<Str> args)
 {
     Slice<Str> r = {};
     for (iz i = 0; i < args.len; i++) {
-        if (args[i]=="--datadir" && i+1<args.len) {
+        b32 data  = args[i]=="--datadir";
+        b32 token = args[i]=="--tokendir";
+        if ((data || token) && i+1<args.len) {
             Str d = args[++i];
             for (iz k = 0; k < d.len; k++) {
                 d[k] = d[k]=='\\' ? '/' : d[k];
             }
             for (; d.len>1 && d[d.len-1]=='/'; d.len--) {}
-            app->datadir = d;
+            *(data ? &app->datadir : &app->tokendir) = d;
         } else {
             r = push(a, r, args[i]);
         }
@@ -518,14 +565,24 @@ static i32 app_main(Os *os, Arena a, Slice<Str> args)
     app.out     = newout(&a, os, 1);
     app.err     = newout(&a, os, 2);
     app.datadir = os_datadir(os, &a);
+    appinit(&app, &a);
     args = takedatadir(&a, &app, args);
     Str d = app.datadir;
+    Str t = app.tokendir.len ? app.tokendir : d;
+    app.tokendir = t;
     if (!d.len) {
         print(app.err, "magog: no place for its data (LOCALAPPDATA unset)\n");
         flush(app.err);
         return 1;
-    } else if (!(d.len>=3 && letter(d[0]) && d[1]==':' && d[2]=='/')) {
-        print(app.err, "magog: --datadir must be an absolute path\n");
+    } else if (!(d.len>=3 && letter(d[0]) && d[1]==':' && d[2]=='/') ||
+               !(t.len>=3 && letter(t[0]) && t[1]==':' && t[2]=='/')) {
+        print(app.err, "magog: --datadir and --tokendir must be absolute paths\n");
+        flush(app.err);
+        return 1;
+    } else if (t!=d && !os_stat(os, a, t).isdir) {
+        print(app.err, "magog: no such --tokendir: ");
+        print(app.err, t);
+        putbyte(app.err, '\n');
         flush(app.err);
         return 1;
     }
@@ -553,6 +610,10 @@ static i32 app_main(Os *os, Arena a, Slice<Str> args)
         usage(app.err);
     }
 
+    if (!tokenflush(&app, a)) {
+        print(app.err, "magog: could not save the renewed token, the next run may need: magog login\n");
+        r = r ? r : 1;
+    }
     flush(app.out);
     flush(app.err);
     return app.out->err ? 1 : r;

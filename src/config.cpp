@@ -5,9 +5,8 @@
 // Whether path names something strictly inside the data directory:
 // below it, with no empty, ".", or ".." components and no backslash or
 // colon that could lead elsewhere.
-static b32 indatadir(App *app, Str path)
+static b32 inside(Str dir, Str path)
 {
-    Str dir = app->datadir;
     if (!dir.len || path.len<=dir.len+1 || !startswith(path, dir) || path[dir.len]!='/') {
         return 0;
     }
@@ -25,14 +24,38 @@ static b32 indatadir(App *app, Str path)
     return 1;
 }
 
-// Write a file under the data directory, which is the only place magog
-// ever writes in this version. Refuses, at run time, any other path.
+static b32 indatadir(App *app, Str path)
+{
+    return inside(app->datadir, path);
+}
+
+// A token file directly in the token folder (--tokendir, by default the
+// data folder): token.json, token.lock, and the token set aside.
+static b32 intokendir(App *app, Str path)
+{
+    Str dir = app->tokendir;
+    if (!inside(dir, path)) {
+        return 0;
+    }
+    Str name = cuthead(path, dir.len+1);
+    return !cut(name, '/').ok && startswith(name, "token");
+}
+
+// Write a file under the data directory, or a token file in the token
+// folder, the only places magog writes outside a library. Refuses, at
+// run time, any other path.
 static b32 savefile(App *app, Arena scratch, Str path, Str data)
 {
+    if (intokendir(app, path) && !indatadir(app, path)) {
+        return os_write(app->os, scratch, path, data);  // the folder exists
+    }
     if (!indatadir(app, path)) {
-        print(app->err, "magog: refusing to write outside the data folder: ");
-        print(app->err, path);
-        putbyte(app->err, '\n');
+        // Straight to stderr: this may run on any thread
+        Buf b(&scratch);
+        print(&b, "magog: refusing to write outside the data folder: ");
+        print(&b, path);
+        putbyte(&b, '\n');
+        os_print(app->os, 2, finish(&b));
         return 0;
     }
     Str dir = path;
@@ -47,9 +70,64 @@ static b32 makedatadir(App *app, Arena scratch)
     return app->datadir.len && os_mkdirs(app->os, scratch, app->datadir);
 }
 
+// What every App needs before its first request.
+static void appinit(App *app, Arena *perm)
+{
+    os_lockinit(&app->tokenlock);
+    os_lockinit(&app->renewlock);
+    app->tokenmem  = carve(perm, 1<<16);
+    app->tokenbase = app->tokenmem.beg;
+}
+
+// A lock file in an existing folder, waiting up to ms for another holder
+// to let go, or less if c is stopped: -1 if it doesn't, or the folder is
+// missing, so a lock that can never be taken fails at once.
+static iz lockwait(App *app, Arena scratch, Str dir, Str name, i32 ms, Cancel *c)
+{
+    if (!os_stat(app->os, scratch, dir).isdir) {
+        return -1;
+    }
+    Str path = concat(&scratch, concat(&scratch, dir, "/"), name);
+    for (i32 waited = 0;; waited += 50) {
+        iz h = os_lockfile(app->os, scratch, path);
+        if (h!=-1 || waited>=ms || (c && __atomic_load_n(&c->stop, __ATOMIC_RELAXED))) {
+            return h;
+        }
+        os_sleep(app->os, 50);
+    }
+}
+
+enum : i32 {
+    TOKEN_WAIT = 200*1000,  // longer than the slowest refresh can take
+};
+
+// token.lock, beside token.json: every writer of it holds this. The
+// data folder is made if it holds them (another --tokendir must exist).
+static iz tokenlock(App *app, Arena scratch, Cancel *c)
+{
+    if (app->tokendir==app->datadir && !makedatadir(app, scratch)) {
+        return -1;
+    }
+    return lockwait(app, scratch, app->tokendir, "token.lock", TOKEN_WAIT, c);
+}
+
+enum : iz {
+    LOCK_HELD   = -1,  // enginelock: another process has it, or it failed
+    LOCK_NODATA = -2,  // enginelock: no data folder, and none can be made
+};
+
+// engine.lock in the data folder: one engine at a time, held until exit.
+static iz enginelock(App *app, Arena scratch)
+{
+    if (!makedatadir(app, scratch)) {
+        return LOCK_NODATA;
+    }
+    return lockwait(app, scratch, app->datadir, "engine.lock", 0, 0);
+}
+
 static Str tokenpath(App *app, Arena *a)
 {
-    return concat(a, app->datadir, "/token.json");
+    return concat(a, app->tokendir, "/token.json");
 }
 
 // The cache file of a GOG API response, named after its URL.

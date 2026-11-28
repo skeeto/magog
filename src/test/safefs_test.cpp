@@ -86,7 +86,7 @@ static Str fixresolve(App *app, Arena *a, Str cdn, Str xml, b32 extra)
     j.version = "1";
     j.size    = "1 KB";
     j.extra   = extra;
-    resolve(app, a, *a, &j, 1);
+    resolve(app, a, *a, &j, 1, 0);
     app->os->routes = 0;
 
     Buf b(a);
@@ -106,6 +106,7 @@ static void test_resolvenames(Test *t)
     Arena a   = t->perm;
     App  *app = newapp(&a);
     app->token.access = "test";
+    app->token.expires = I64MAX;
 
     Str cdn = "https://gog-cdn.example/token/setup_game_1.0.exe";
     Str xml = fixxml(&a, "setup_game_1.0.exe", 777);
@@ -148,6 +149,7 @@ static void test_resolvexml(Test *t)
     App  *app = newapp(&a);
     Os   *os  = app->os;
     app->token.access = "test";
+    app->token.expires = I64MAX;
 
     Str cdn = "https://gog-cdn.example/token/setup_game_1.0.exe";
     Str got = fixresolve(app, &a, cdn, {}, 0);  // no route: 404
@@ -161,7 +163,7 @@ static void test_resolvexml(Test *t)
     r->location = cdn;
     ResolveJob j = {};
     j.url = "/downloads/game/en1installer0";
-    resolve(app, &a, a, &j, 1);
+    resolve(app, &a, a, &j, 1, 0);
     expect(t, "xml 503", j.r.err, "checksum XML: HTTP status 503");
     expect(t, "xml 503 not ok", istr(&a, j.r.ok), "0");
     expect(t, "xml 503 not cached", istr(&a, os->files!=0), "0");

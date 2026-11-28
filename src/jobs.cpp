@@ -1,0 +1,216 @@
+// Jobs: what workers run, by kind
+//
+// Each job reads only its JobSpec (strings in its own arena) and the
+// snapshot it was handed, and reports through its JobOut. None prints:
+// messages go into err for the coordinator. The outcome's n[3] echoes
+// the spec's n[3], a tag the coordinator chose.
+//
+// This is free and unencumbered software released into the public domain.
+
+enum : i32 {
+    JOB_WAIT = 1,  // n[0] ms: sleep, unless stopped (tests, selftest)
+    JOB_API,       // s[0] URL, n[0] maxage, n[1] a listing page: a cached
+                   //   API response. out n[0] fetched, n[1] listing pages
+    JOB_IMPORT,    // checksum XMLs kept the old way, once
+    JOB_LISTED,    // the cached listing's games, with pending.json and
+                   //   icons.json, as a snapshot
+    JOB_LIBRARY,   // n[0] maxage, n[1] with record times: the library
+    JOB_RESOLVE,   // s[0] manualUrl, s[1] version, s[2] size, n[0] extra,
+                   //   n[1] force
+    JOB_ICONS,     // s[0] product ids, comma-separated: "id url" lines
+    JOB_SAVE,      // s[0] path, ref a blob: save it in the data folder
+    JOB_SCAN,      // ref a library, s[0] root, s[1] OSes, s[2] languages,
+                   //   n[0] no extras: a scan snapshot
+};
+
+enum : iz {
+    SNAP_RESERVE = (iz)1<<30,  // address space per snapshot, 64-bit
+};
+
+static Slice<Str> splitlist(Arena *a, Str s)
+{
+    Slice<Str> r = {};
+    while (s.len) {
+        Cut c = cut(s, ',');
+        if (c.head.len) r = push(a, r, c.head);
+        s = c.tail;
+    }
+    return r;
+}
+
+static Str joinlist(Arena *a, Slice<Str> list)
+{
+    Buf b(a);
+    for (iz i = 0; i < list.len; i++) {
+        if (i) putbyte(&b, ',');
+        print(&b, list[i]);
+    }
+    return finish(&b);
+}
+
+static Str pendingpath(App *app, Arena *a)
+{
+    return concat(a, app->datadir, "/cache/pending.json");
+}
+
+static Str iconspath(App *app, Arena *a)
+{
+    return concat(a, app->datadir, "/cache/icons.json");
+}
+
+static Snapshot *jobsnapshot(Worker *w, i32 kind, JobOut *o)
+{
+    Snapshot *s = newsnapshot(w->e->app, kind, reservesize(SNAP_RESERVE));
+    if (!s) {
+        o->err = "out of address space";
+    }
+    return s;
+}
+
+static void jobapi(Worker *w, Arena *a, JobSpec *j, JobOut *o)
+{
+    App   *app = w->e->app;
+    Cached c   = cachedget(app, a, j->s[0], j->n[0], &w->cancel);
+    o->ok   = c.body.data != 0;
+    o->err  = c.err;
+    o->n[0] = c.fresh;
+    if (c.body.data && j->n[1]) {
+        JsonDoc doc = jsonparse(a, c.body);
+        o->n[1] = jsonint(jsonget(doc.root, "totalPages"), 0);
+    }
+}
+
+static void joblisted(Worker *w, Arena *a, JobOut *o)
+{
+    App      *app = w->e->app;
+    Snapshot *s   = jobsnapshot(w, SNAP_LIBRARY, o);
+    if (!s) return;
+    s->lib     = listgames(app, &s->mem, *a, CACHE_ONLY);
+    s->pending = os_read(app->os, &s->mem, pendingpath(app, a), 1<<24);
+    Str  ip    = iconspath(app, a);
+    Stat st    = os_stat(app->os, *a, ip);
+    s->icons      = os_read(app->os, &s->mem, ip, 1<<24);
+    s->iconsmtime = st.exists ? st.mtime : 0;
+    o->ok   = s->lib.ok;
+    o->snap = s;
+    if (!o->ok) {
+        o->err = "the cached listing is incomplete";
+    }
+}
+
+static void joblibrary(Worker *w, Arena *a, JobSpec *j, JobOut *o)
+{
+    App      *app = w->e->app;
+    Snapshot *s   = jobsnapshot(w, SNAP_LIBRARY, o);
+    if (!s) return;
+    s->lib = buildlibrary(app, &s->mem, *a, j->n[0]);
+    if (j->n[1]) {
+        s->recmtime = alloc<i64>(&s->mem, s->lib.files.len);
+        for (iz i = 0; i < s->lib.files.len; i++) {
+            LibFile *f = &s->lib.files[i];
+            if (f->resolved) {
+                Arena t = *a;
+                s->recmtime[i] = os_stat(app->os, t, filecache(app, &t, f->url, ".json")).mtime;
+            }
+        }
+    }
+    o->ok   = 1;
+    o->snap = s;
+}
+
+static void jobresolve(Worker *w, Arena *a, JobSpec *j, JobOut *o)
+{
+    ResolveJob r = {};
+    r.url     = j->s[0];
+    r.version = j->s[1];
+    r.size    = j->s[2];
+    r.extra   = (b32)j->n[0];
+    Arena scratch = carve(a, (iz)16<<20);
+    resolve(w->e->app, a, scratch, &r, (b32)j->n[1], &w->cancel);
+    o->ok  = r.r.ok;
+    o->err = r.r.err;
+}
+
+// The icon of each product: images.icon, or else its sidebar icon,
+// absolute, or empty if it has neither.
+static void jobicons(Worker *w, Arena *a, JobSpec *j, JobOut *o)
+{
+    App    *app = w->e->app;
+    HttpReq req = {};
+    req.method  = "GET";
+    req.url     = concat(a, "https://api.gog.com/products?ids=", j->s[0]);
+    // No token: the icon list is public, and fetch never adds one
+    __atomic_fetch_add(&app->requests, 1, __ATOMIC_RELAXED);
+    HttpResp r = fetch(app->os, a, req, API_MAX, &w->cancel);
+    if (r.err.data || r.status!=200) {
+        Buf b(a);
+        print(&b, "icons: ");
+        if (r.err.data) {
+            print(&b, r.err);
+        } else {
+            print(&b, "HTTP status ");
+            print(&b, (i64)r.status);
+        }
+        o->err = finish(&b);
+        return;
+    }
+    JsonDoc doc = jsonparse(a, r.body);
+    Buf     b(a);
+    for (Json *p = doc.root->child; doc.root->type==JSON_ARRAY && p; p = p->next) {
+        i64 id = jsonint(jsonget(p, "id"), 0);
+        if (id <= 0) continue;
+        Json *img = jsonget(p, "images");
+        Str   url = jsonstr(jsonget(img, "icon"));
+        if (!url.len) url = jsonstr(jsonget(img, "sidebarIcon2x"));
+        if (startswith(url, "//")) url = concat(a, "https:", url);
+        if (cut(url, ' ').ok || cut(url, '\n').ok) url = {};
+        print(&b, id);
+        putbyte(&b, ' ');
+        print(&b, url);
+        putbyte(&b, '\n');
+    }
+    o->data = finish(&b);
+    o->ok   = 1;
+}
+
+static void jobscan(Worker *w, Arena *a, JobSpec *j, JobOut *o)
+{
+    Snapshot *lib = j->ref;
+    Snapshot *s   = jobsnapshot(w, SNAP_SCAN, o);
+    if (!s) return;
+    Filter f = {};
+    f.oses     = splitlist(&s->mem, j->s[1]);
+    f.langs    = splitlist(&s->mem, j->s[2]);
+    f.noextras = (b32)j->n[0];
+    s->base = retain(lib);
+    s->scan = scanfolder(w->e->app->os, &s->mem, *a, &lib->lib, &f, keep(&s->mem, j->s[0]));
+    o->ok   = 1;
+    o->snap = s;
+}
+
+static JobOut runjob(Worker *w, Arena *a, JobSpec *j)
+{
+    JobOut o = {};
+    App   *app = w->e->app;
+    switch (j->kind) {
+    case JOB_WAIT:
+        __atomic_store_n(&w->slot.total, j->n[0], __ATOMIC_RELAXED);
+        o.ok = !jobsleep(w, (i32)j->n[0]);
+        break;
+    case JOB_API:     jobapi(w, a, j, &o);     break;
+    case JOB_IMPORT:  importxmls(app, *a); o.ok = 1; break;
+    case JOB_LISTED:  joblisted(w, a, &o);     break;
+    case JOB_LIBRARY: joblibrary(w, a, j, &o); break;
+    case JOB_RESOLVE: jobresolve(w, a, j, &o); break;
+    case JOB_ICONS:   jobicons(w, a, j, &o);   break;
+    case JOB_SAVE:
+        o.ok  = j->ref && savefile(app, *a, j->s[0], j->ref->blob);
+        o.err = o.ok ? Str{} : concat(a, "could not save ", j->s[0]);
+        break;
+    case JOB_SCAN:    jobscan(w, a, j, &o);    break;
+    default:
+        o.err = "unknown job";
+    }
+    o.n[3] = j->n[3];
+    return o;
+}

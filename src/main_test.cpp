@@ -1,5 +1,8 @@
 // Unit tests: a platform layer with an in-memory file system, canned
-// HTTP responses, and a fake clock. Threads run one after another.
+// HTTP responses, and a fake clock. There are no threads: the engine's
+// workers are stepped by the tests, and a wait that would block forever
+// is a test bug, so it traps. A timed wait or sleep advances the clock,
+// and a test hook may act at each one, and at each piece of a response.
 // $ cmake --build build && ./build/magog_test
 //
 // The file system is one volume, case-insensitive and case-preserving
@@ -45,6 +48,7 @@ struct VRoute {
     Str     location;
     Str     body;
     Str     err;       // a failure before any response (HTTP_ECONNECT)
+    b32     prefix;    // matches any URL starting with url
     b32     ranges;    // answer "Range: bytes=A-B" with 206
     Str     validator; // with ranges: If-Range must match it, or 200
     i32     hits;
@@ -78,12 +82,28 @@ struct Os {
     Str      lastreq;   // headers of the latest request
     Buf      out;       // what was printed to fd 1
     Buf      err;       // and fd 2
+    Arena    errmem;    // err's own, so it grows in place
     VHandle  handles[32];
     i32      mutations; // calls to the mutating primitives
     i32      failat;    // make this call (from 1) fail, 0 for none
     i32      syncs;     // os_logsync calls
+    i32      regions;   // reserved and not yet released
     i32      ioops;     // writes, size changes, appends, syncs
     i32      failio;    // make this one (from 1) fail, 0 for none
+    i32      writes;    // os_write calls
+    i32      failwrite; // make this one (from 1) fail, 0 for none
+    i32      nfailwrite; // writes failing from there, at least one
+    b32      failthread; // os_thread fails rather than trapping
+    iz       regionmax; // bytes a Region really gets, at most
+    // Called at each sleep or timed wait (arg: ms), before the clock
+    // moves, and before each piece of a response body (arg: offset)
+    void   (*hook)(Os *, i32 event, iz arg);
+    void    *hookctx;
+};
+
+enum : i32 {
+    HOOK_SLEEP,
+    HOOK_PIECE,
 };
 
 [[noreturn]] static void os_oom()
@@ -242,10 +262,45 @@ static b32 vlocked(Os *os, VNode *n)
     return 0;
 }
 
+// Regions are malloc'd whole, with everything committed at once, but
+// no larger than regionmax.
+static Region *os_reserve(Os *os, iz cap)
+{
+    cap = cap<os->regionmax ? cap : os->regionmax;
+    byte *p = (byte *)malloc((uz)cap);
+    if (!p) {
+        return 0;
+    }
+    Region *r = (Region *)p;
+    iz      hdr = (iz)sizeof(Region) + (-(iz)sizeof(Region) & 63);
+    r->base      = p + hdr;
+    r->cap       = cap - hdr;
+    r->committed = r->cap;
+    __atomic_add_fetch(&os->regions, 1, __ATOMIC_RELAXED);
+    return r;
+}
+
+static b32 os_commit(Region *r, iz upto)
+{
+    return upto <= r->cap;
+}
+
+static void os_release(Os *os, Region *r)
+{
+    if (r) {
+        __atomic_sub_fetch(&os->regions, 1, __ATOMIC_RELAXED);
+        free(r);
+    }
+}
+
 static i64  os_time(Os *os) { return os->now; }
 static i64  os_ticks(Os *os) { return os->now * 1000; }
 static i64  os_utcoffset(Os *os, i64) { return os->utcoffset; }
-static void os_sleep(Os *os, i32 ms) { os->now += ms; }
+static void os_sleep(Os *os, i32 ms)
+{
+    if (os->hook) os->hook(os, HOOK_SLEEP, ms);
+    os->now += ms;
+}
 
 static Str os_read(Os *os, Arena *a, Str path, iz max)
 {
@@ -272,6 +327,11 @@ static Str os_readat(Os *os, Arena *a, Str path, i64 off, iz len)
 
 static b32 os_write(Os *os, Arena, Str path, Str data)
 {
+    i32 n = os->nfailwrite>1 ? os->nfailwrite : 1;
+    ++os->writes;
+    if (os->failwrite && os->writes>=os->failwrite && os->writes<os->failwrite+n) {
+        return 0;
+    }
     vput(os, path, data);
     return 1;
 }
@@ -715,7 +775,10 @@ static HttpResult os_http(Os *os, Arena scratch, HttpReq req, HttpSink *sink, Ca
     }
 
     VRoute *r = os->routes;
-    for (; r && (r->url!=req.url || r->method!=req.method); r = r->next) {}
+    for (; r; r = r->next) {
+        b32 url = r->prefix ? startswith(req.url, r->url) : r->url==req.url;
+        if (url && r->method==req.method) break;
+    }
     HttpHead head = {};
     Str      body = {};
     if (!r) {
@@ -761,6 +824,7 @@ static HttpResult os_http(Os *os, Arena scratch, HttpReq req, HttpSink *sink, Ca
     }
     iz piece = os->piece ? os->piece : body.len;
     for (iz off = 0; off < body.len; off += piece) {
+        if (os->hook) os->hook(os, HOOK_PIECE, off);
         if (c && c->stop) {
             res.err = HTTP_ECANCEL;
             res.msg = "cancelled";
@@ -796,12 +860,15 @@ static VRoute *vroute(Os *os, Str method, Str url, i32 status, Str body)
     return r;
 }
 
-// Threads run at once, to completion; locks do nothing; an event is a
-// flag that a wait takes.
-static b32 os_thread(Os *, void (*fn)(void *), void *arg)
+// No threads; locks do nothing; an event is a flag that a wait takes.
+static b32 os_thread(Os *os, void (*)(void *), void *)
 {
-    fn(arg);
-    return 1;
+    if (os->failthread) {
+        return 0;
+    }
+    fprintf(stderr, "magog_test: a test started a thread\n");
+    fflush(stderr);
+    __builtin_trap();
 }
 
 static void os_lockinit(Lock *) {}
@@ -819,18 +886,23 @@ static void os_signal(Event *e)
     e->h[0] = 1;
 }
 
-static b32 os_wait(Event *e, i32)
+// The current test platform, for os_wait, which isn't given one.
+static Os *vcurrent;
+
+static b32 os_wait(Event *e, i32 ms)
 {
+    if (!e->h[0] && ms) {
+        if (ms < 0) {
+            fprintf(stderr, "magog_test: waiting forever on an event\n");
+            fflush(stderr);
+            __builtin_trap();
+        }
+        if (vcurrent && vcurrent->hook) vcurrent->hook(vcurrent, HOOK_SLEEP, ms);
+        if (!e->h[0] && vcurrent) vcurrent->now += ms;
+    }
     b32 r = e->h[0] != 0;
     e->h[0] = 0;
     return r;
-}
-
-static void os_parallel(Os *, i32 n, void (*fn)(void *, i32), void *arg)
-{
-    for (i32 i = 0; i < n; i++) {
-        fn(arg, i);
-    }
 }
 
 // A fresh test platform with its own storage carved from the arena.
@@ -839,10 +911,12 @@ static Os *newos(Arena *a, iz cap)
     Os *os  = alloc<Os>(a);
     os->mem = carve(a, cap);
     os->out = Buf(a, 1<<12);
-    Arena e = carve(a, 1<<20);
-    os->err = Buf(&e, 1<<12);
+    os->errmem = carve(a, (iz)4<<20);
+    os->err    = Buf(&os->errmem, 1<<12);
     os->now = (i64)1764000000 * 1000;  // late 2025
-    os->diskfree = (i64)1 << 40;
+    os->diskfree  = (i64)1 << 40;
+    os->regionmax = (iz)32 << 20;
+    vcurrent = os;
     return os;
 }
 
@@ -853,7 +927,9 @@ static App *newapp(Arena *a)
     app->os      = newos(a, (iz)16<<20);
     app->out     = newout(a, app->os, 1);
     app->err     = newout(a, app->os, 2);
-    app->datadir = os_datadir(app->os, a);
+    app->datadir  = os_datadir(app->os, a);
+    app->tokendir = app->datadir;
+    appinit(app, a);
     return app;
 }
 
@@ -908,6 +984,8 @@ static Str istr(Arena *a, i64 v)
 #include "test/mailbox_test.cpp"
 #include "test/faults_test.cpp"
 #include "test/http_test.cpp"
+#include "test/engine_test.cpp"
+#include "test/cache_test.cpp"
 
 int main()
 {
@@ -933,6 +1011,13 @@ int main()
     test_faults(&t);
     test_configjson(&t);
     test_fetch(&t);
+    test_engine(&t);
+    test_token(&t);
+    test_sync(&t);
+    char *cache = getenv("MAGOG_CACHE");
+    if (cache) {
+        test_realcache(&t, Str{(u8 *)cache, (iz)__builtin_strlen(cache)});
+    }
 
     fprintf(stderr, "%d tests, %d failed\n", t.run, t.failed);
     return t.failed ? 1 : 0;

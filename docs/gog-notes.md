@@ -27,6 +27,59 @@ watches the clipboard for the address of the page GOG lands on, taking
 - `api.gog.com/products/ID?expand=downloads`: the same files with ids
   and language codes, but sizes still rounded to MiB.
 
+### Hidden products (checked 2026-11-28)
+
+- The listing reports `hasHiddenProducts: true`, yet no product in it
+  has `isHidden` set, and `&hiddenFlag=1` (with any `mediaType`) gives
+  0 products and `hasHiddenProducts: false` with the bearer token on
+  embed.gog.com. `hidden=1`, `showHidden=1` and `isHidden=1` change
+  nothing.
+- `embed.gog.com/user/data/games` lists every owned id: 626 against the
+  listing's 513. Of the 113 not listed, `api.gog.com/products?ids=`
+  calls 79 packs and 24 DLCs, and 10 are gone (404). The gameDetails
+  of those 10 have no downloads, extras or DLCs.
+- So nothing downloadable is missing from the plain listing, which
+  magog keeps using. A product the listing marks `isHidden` gets the
+  "Hidden on GOG" chip.
+
+### Languages
+
+Lure of the Temptress lists `en2installer0` and `de2installer0` with
+matching names and versions in gameDetails, but they are different
+files: different CDN names (`..._enUS_...pkg`, `..._deDE_...pkg`),
+sizes and MD5s. The same holds for its Windows and Linux installers.
+Entries in different languages are not merged.
+
+### The updates flag
+
+The listing cached on 2026-11-27 flagged 273 products (`updates` 1,
+`updatedProductsCount` 273). A sync then fetched every gameDetails,
+and the live listing on 2026-11-28 flagged none. So fetching a game's
+details very likely clears GOG's flag, along with the "updated" badges
+on the website, and a flag can be seen only once.
+
+magog therefore keeps its own marks in `cache/pending.json`:
+`{"marks":{"ID":{"seen":MS,"cleared":MS}}}`, where `seen` is the time
+of the listing page that flagged the game. A game is marked while
+`seen > cleared`. Each sync saves the marks before fetching any
+details, and clears a mark only when that game's details were fetched
+fresh and all its records refreshed without error. A marked game's
+files are all resolved again, even if cached, and whatever the
+filter: the flag is about the whole game. A mark that is cleared and no
+longer flagged is dropped.
+
+The flag is only a hint: each sync also re-resolves the oldest
+thirtieth of the resolved records (by record time), so every record
+is refreshed about once a month of daily syncs.
+
+### Icons
+
+`api.gog.com/products?ids=A,B,...` (up to 50 ids, no token) gives
+`images.icon` (or `sidebarIcon2x`), protocol-relative. A sync keeps
+the URLs in `cache/icons.json` as `{"ID":"https://..."}`, refetches
+them all once the file is older than the sync's maximum age, and
+otherwise fetches only ids it lacks.
+
 ## Files
 
 - `embed.gog.com` + `manualUrl` (with the bearer token) redirects once
