@@ -2,37 +2,108 @@
 // This is free and unencumbered software released into the public domain.
 
 // Galaxy's partial downloads: <dir>/<slug>/!Temp/<slug>/<file>.download
-// beside <file>.state. The .download file is allocated at full size; the
-// .state file is a count (u32 after a tag byte) followed by six-byte
-// records, one per 10 MiB chunk, whose first byte is 0 for not yet
-// fetched, 1 for in progress, and 2 for done. Files without a .state
-// appear to be complete but not yet moved into place.
+// beside <file>.state. The .download is allocated at full size, and a
+// .download without a .state was never started. The .state is a
+// version byte (2) and a u32 count of 10 MiB chunks, then per chunk a
+// record: its state (0 not started, 1 in progress, 2 done), a u32 count
+// of sub-chunks, and one byte per sub-chunk. Galaxy writes one sub-chunk
+// per chunk, flagged 1 unless not started: 00 01 00 00 00 00 for not
+// started, 01 01 00 00 00 01 in progress, 02 01 00 00 00 01 done.
+
+enum : u8 {
+    CHUNK_TODO,
+    CHUNK_STARTED,
+    CHUNK_DONE,
+};
+
+struct ChunkStates {
+    u8  *state;  // one per chunk
+    i32  n;
+    b32  ok;     // well formed, ending exactly after the last record
+    b32  plain;  // every record in one of the three shapes Galaxy writes
+};
+
+static u32 load32(Str s, iz i)
+{
+    return (u32)s[i] | (u32)s[i+1]<<8 | (u32)s[i+2]<<16 | (u32)s[i+3]<<24;
+}
+
+static ChunkStates statedecode(Arena *a, Str s)
+{
+    ChunkStates r = {};
+    if (s.len<5 || s[0]!=2) {
+        return r;
+    }
+    u32 n = load32(s, 1);
+    if (n > (u32)((s.len-5)/6)) {  // a record is at least 6 bytes
+        return r;
+    }
+    u8 *state = alloc<u8>(a, n);
+    b32 plain = 1;
+    iz  i     = 5;
+    for (u32 k = 0; k < n; k++) {
+        if (s.len-i < 5) {
+            return r;
+        }
+        u8  st = s[i];
+        u32 m  = load32(s, i+1);
+        i += 5;
+        if (st>CHUNK_DONE || m>(u32)(s.len-i)) {
+            return r;
+        }
+        plain &= m==1 && s[i]==(st!=CHUNK_TODO);
+        state[k] = st;
+        i += m;
+    }
+    if (i != s.len) {
+        return r;
+    }
+    r.state = state;
+    r.n     = (i32)n;
+    r.ok    = 1;
+    r.plain = plain;
+    return r;
+}
+
+// A .state as Galaxy writes it, with each chunk done or not started:
+// in-progress chunks are written as not started.
+static Str stateencode(Arena *a, u8 *state, i32 n)
+{
+    Buf b(a, 5 + 6*(iz)n);
+    putbyte(&b, 2);
+    for (i32 i = 0; i < 4; i++) {
+        putbyte(&b, (u8)((u32)n >> (8*i)));
+    }
+    for (i32 k = 0; k < n; k++) {
+        b32 done = state[k] == CHUNK_DONE;
+        putbyte(&b, done ? CHUNK_DONE : CHUNK_TODO);
+        putbyte(&b, 1);  // one sub-chunk
+        for (i32 i = 0; i < 3; i++) putbyte(&b, 0);
+        putbyte(&b, (u8)done);
+    }
+    return finish(&b);
+}
+
 struct Partial {
-    i64 size;
+    i64 size;      // of the .download
     i32 chunks;
     i32 done;
     i32 started;
     b32 hasstate;
+    b32 valid;     // the .state could be read
 };
 
-static Partial parsestate(Str state, i64 size)
+static Partial parsestate(Arena scratch, Str state, i64 size)
 {
     Partial r = {};
     r.size     = size;
     r.hasstate = state.data != 0;
-    if (state.len < 5) {
-        return r;
-    }
-    i64 n = state[1] | state[2]<<8 | state[3]<<16 | (i64)state[4]<<24;
-    if (n > (state.len-5)/6) {
-        return r;
-    }
-    r.chunks = (i32)n;
-    for (i64 i = 0; i < n; i++) {
-        switch (state[5 + 6*i]) {
-        case 2: r.done++;    break;
-        case 1: r.started++; break;
-        }
+    ChunkStates c = statedecode(&scratch, state);
+    r.valid  = c.ok;
+    r.chunks = c.n;
+    for (i32 i = 0; i < c.n; i++) {
+        r.done    += c.state[i] == CHUNK_DONE;
+        r.started += c.state[i] == CHUNK_STARTED;
     }
     return r;
 }
@@ -172,7 +243,7 @@ static Scan scanfolder(Os *os, Arena *perm, Arena scratch, Library *lib, Filter 
                     fs->download = q != 0;
                     if (q) {
                         Str sp = join(&tmp, tempdir, concat(&tmp, d->filename, ".state"));
-                        fs->partial = parsestate(os_read(os, &tmp, sp, 1<<20), (*q)->size);
+                        fs->partial = parsestate(tmp, os_read(os, &tmp, sp, 1<<20), (*q)->size);
                     }
                 } else {
                     fs->status = FILE_MISSING;

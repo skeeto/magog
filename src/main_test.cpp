@@ -289,6 +289,7 @@ static Str istr(Arena *a, i64 v)
 #include "test/md5_test.cpp"
 #include "test/config_test.cpp"
 #include "test/library_test.cpp"
+#include "test/state_test.cpp"
 #include "test/scan_test.cpp"
 
 int main()
@@ -302,6 +303,7 @@ int main()
     test_config(&t);
     test_sets(&t);
     test_names(&t);
+    test_state(&t);
     test_scan(&t);
 
     fprintf(stderr, "%d tests, %d failed\n", t.run, t.failed);

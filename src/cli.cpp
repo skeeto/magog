@@ -249,13 +249,15 @@ static i32 cmdscan(App *app, Arena scratch, Opts *o)
             Str note = {};
             if (status==FILE_PARTIAL && fs->download) {
                 Buf nb(&t, 64);
-                if (fs->partial.hasstate) {
+                if (!fs->partial.hasstate) {
+                    print(&nb, "not started");
+                } else if (!fs->partial.valid) {
+                    print(&nb, "unreadable .state");
+                } else {
                     print(&nb, (i64)fs->partial.done);
                     putbyte(&nb, '/');
                     print(&nb, (i64)fs->partial.chunks);
                     print(&nb, " chunks done");
-                } else {
-                    print(&nb, "no state: likely complete");
                 }
                 note = finish(&nb);
             } else if (status == FILE_PARTIAL) {

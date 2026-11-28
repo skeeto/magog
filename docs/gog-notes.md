@@ -53,10 +53,13 @@ watches the clipboard for the address of the page GOG lands on, taking
   file names inside them is needed too.
 - Partial downloads: `<slug>/!Temp/<slug>/<file>.download`, allocated
   at full size, beside `<file>.state`. Each part is renamed into
-  `!Temp/<slug>/<file>` as it finishes. A part that had finished but was
-  not yet renamed had no `.state`.
-- `.state`: a tag byte (2), a u32 chunk count, then 6 bytes per 10 MiB
-  chunk. The first byte is 0 (not started), 1 (in progress) or
-  2 (done), followed by `01 00 00 00` and a flag byte (0 when not
-  started, else 1). The chunks match the checksum XML's, so they can be
-  checked and resumed by MD5.
+  `!Temp/<slug>/<file>` as it finishes, and its `.state` removed. A
+  `.download` without a `.state` was never started (Tropico 4's `-2.bin`:
+  full size, zeros wherever sampled).
+- `.state`: a version byte (2), a u32 chunk count, then a record per
+  10 MiB chunk: its state (0 not started, 1 in progress, 2 done), a u32
+  sub-chunk count, and a byte per sub-chunk. Galaxy writes one sub-chunk,
+  flagged 0 when not started and 1 otherwise, so every record is
+  `00 01 00 00 00 00`, `01 01 00 00 00 01` or `02 01 00 00 00 01`. The
+  chunks match the checksum XML's, so they can be checked and resumed by
+  MD5. An in-progress chunk holds part of its data.
