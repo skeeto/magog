@@ -77,6 +77,16 @@ struct SyncShown {
     iz  total;
 };
 
+// A finished download's line, kept a moment in the Active group as it
+// fades and folds away
+struct Leaving {
+    i64 item;
+    i64 start;      // ticks (µs)
+    i64 bytes;
+    i32 len;
+    u8  name[256];
+};
+
 // A download's speed, kept by job while it runs
 struct JobRate {
     u64  job;   // 0: free
@@ -239,7 +249,11 @@ struct Gui {
                              //   be rebuilt meanwhile), or 0
     i32          trashran;   // files it had run, as last drawn
     b32          xfersopen;  // the transfers panel, unfolded
-    i32          xfersrows;  // its rows, last frame
+    f32          xfersrows;  // its rows, last frame (folding ones in part)
+    Leaving      leaving[8]; // finished lines on their way out
+    i32          nleaving;
+    i64          wasactive[32];  // items in the Active group last frame
+    i32          nwasactive;
     Str          notice;     // the last action's outcome, in words
     i32          noticetone; // TONE_*
     u8           noticebuf[512];
@@ -1410,6 +1424,7 @@ static void gui_frame(Gui *g)
     }
 
     u32 busy = uiscan();
+    busy |= g->nleaving ? (u32)BUSY_APP : 0;
     uideadlines(g, s);
     if (syncing(g) || transferring(g)) {
         schedat(s, g->lasttick + period, DUE_STREAM);

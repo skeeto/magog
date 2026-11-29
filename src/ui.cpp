@@ -2386,6 +2386,126 @@ enum : i32 {
     XC_COUNT,
 };
 
+// A line's name: the game, then the file, or the set (m null).
+static Str xname(Arena *a, Item *it, Member *m)
+{
+    Buf b(a, 256);
+    print(&b, it->title);
+    print(&b, " \xe2\x80\xba ");
+    if (m) {
+        print(&b, m->rec.file);
+    } else if (it->members.len == 1) {
+        print(&b, it->members[0].rec.file);
+    } else {
+        print(&b, it->setkey);
+        print(&b, " (");
+        print(&b, (i64)it->members.len);
+        print(&b, " files)");
+    }
+    return finish(&b);
+}
+
+static i64 itembytes(Item *it)
+{
+    i64 bytes = 0;
+    for (iz k = 0; k < it->members.len; k++) {
+        bytes += it->members[k].state==M_KEEP ? 0 : it->members[k].rec.bytes;
+    }
+    return bytes;
+}
+
+// A finished line shows "done" a moment, fades, then folds shut, so it
+// doesn't vanish from under the eye.
+enum : i64 {
+    LEAVE_HOLD = 350000,  // µs
+    LEAVE_FADE = 250000,
+    LEAVE_FOLD = 200000,
+    LEAVE_ALL  = LEAVE_HOLD + LEAVE_FADE + LEAVE_FOLD,
+};
+
+// Drop the lines that are gone, and start one for each item that was
+// in the Active group last frame and is done now.
+static void noteleaving(Gui *g)
+{
+    QueueTask *q   = g->q;
+    i64        now = g->sched.now;
+    i32        n   = 0;
+    for (i32 i = 0; i < g->nleaving; i++) {
+        if (now-g->leaving[i].start < LEAVE_ALL) {
+            g->leaving[n++] = g->leaving[i];
+        }
+    }
+    g->nleaving = n;
+
+    for (i32 j = 0; j < g->nwasactive; j++) {
+        Item *it = itembyid(q, g->wasactive[j]);
+        if (!it || it->state!=I_DONE || it->removing) {
+            continue;
+        }
+        if (g->nleaving == countof(g->leaving)) {
+            for (i32 i = 1; i < g->nleaving; i++) {
+                g->leaving[i-1] = g->leaving[i];
+            }
+            g->nleaving--;
+        }
+        Leaving *l = g->leaving + g->nleaving++;
+        Arena    a = g->frame;
+        Str      s = xname(&a, it, 0);
+        *l = {};
+        l->item  = it->id;
+        l->start = now;
+        l->bytes = itembytes(it);
+        l->len   = (i32)(s.len<countof(l->name) ? s.len : countof(l->name));
+        copybytes(l->name, s.data, l->len);
+    }
+
+    g->nwasactive = 0;
+    for (iz i = 0; i < q->items.len && g->nwasactive<countof(g->wasactive); i++) {
+        Item *it = q->items.data + i;
+        if (!it->gone && xgroup(it)==G_ACTIVE) {
+            g->wasactive[g->nwasactive++] = it->id;
+        }
+    }
+}
+
+static f32 smoothstep(f32 t)
+{
+    t = t<0 ? 0 : t>1 ? 1 : t;
+    return t*t*(3 - 2*t);
+}
+
+// A leaving line, returning how much of a row it takes.
+static f32 leavingline(Gui *g, Leaving *l, i32 id)
+{
+    i64 t    = g->sched.now - l->start;
+    f32 fade = 1 - smoothstep((f32)(t-LEAVE_HOLD)/(f32)LEAVE_FADE);
+    f32 fold = 1 - smoothstep((f32)(t-LEAVE_HOLD-LEAVE_FADE)/(f32)LEAVE_FOLD);
+    if (fade <= 0) {
+        f32 rowh = ImGui::GetFrameHeight() + 2*ImGui::GetStyle().CellPadding.y;
+        ImGui::TableNextRow(0, rowh*fold);
+        return fold;
+    }
+    ImGui::TableNextRow();
+    ImGui::PushID(id);
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha*fade);
+    ImGui::TableSetColumnIndex(XC_ICON);
+    textcolor(ICON_DONE, g->pal->tone[TONE_OK]);
+    ImGui::TableSetColumnIndex(XC_NAME);
+    textfit(Str{l->name, l->len});
+    ImGui::TableSetColumnIndex(XC_STATE);
+    pushsmall(g);
+    textcolor("done", g->pal->tone[TONE_OK]);
+    popfont();
+    ImGui::TableSetColumnIndex(XC_BYTES);
+    pushsmall(g);
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + sizeslotwidth({}) + ImGui::CalcTextSize(" / ").x);
+    sizeslot(g, l->bytes, {}, g->pal->dim, 0);
+    popfont();
+    ImGui::PopStyleVar();
+    ImGui::PopID();
+    return 1;
+}
+
 static void xline(Gui *g, Item *it, Member *m, i32 group, i32 id)
 {
     Arena a = g->frame;
@@ -2405,20 +2525,7 @@ static void xline(Gui *g, Item *it, Member *m, i32 group, i32 id)
     }
 
     ImGui::TableSetColumnIndex(XC_NAME);
-    Buf nb(&a, 256);
-    print(&nb, it->title);
-    print(&nb, " \xe2\x80\xba ");
-    if (m) {
-        print(&nb, m->rec.file);
-    } else if (it->members.len == 1) {
-        print(&nb, it->members[0].rec.file);
-    } else {
-        print(&nb, it->setkey);
-        print(&nb, " (");
-        print(&nb, (i64)it->members.len);
-        print(&nb, " files)");
-    }
-    textfit(finish(&nb));
+    textfit(xname(&a, it, m));
 
     ImGui::TableSetColumnIndex(XC_STATE);
     Str word = m ? memberword(it, m) : Str(itemstates[it->state]);
@@ -2541,7 +2648,7 @@ static f32 xfersheight(Gui *g)
         return head;
     }
     f32 rowh = ImGui::GetFrameHeight() + 2*ImGui::GetStyle().CellPadding.y;
-    f32 body = (f32)(g->xfersrows>1 ? g->xfersrows : 1)*rowh + px(g, 8);
+    f32 body = (g->xfersrows>1 ? g->xfersrows : 1)*rowh + px(g, 8);
     f32 cap  = ImGui::GetMainViewport()->Size.y * 0.4f;
     cap  = cap<px(g, 160) ? px(g, 160) : cap;
     f32 h    = head + (body<cap ? body : cap);
@@ -2551,6 +2658,9 @@ static f32 xfersheight(Gui *g)
 
 static void uixfers(Gui *g)
 {
+    if (g->q) {
+        noteleaving(g);
+    }
     f32 height = xfersheight(g);
     if (height <= 0) {
         return;
@@ -2668,15 +2778,16 @@ static void uixfers(Gui *g)
             ImGui::TableSetupColumn("##v", 0, k*px(g, 80));
             ImGui::TableSetupColumn("##e", 0, k*px(g, 56));
             ImGui::TableSetupColumn("##a", 0, px(g, 92));
-            i32 id    = 0;
-            i32 heads = 0;
+            i32 id      = 0;
+            i32 heads   = 0;
+            f32 folding = 0;  // leaving lines' rows
             for (i32 grp = 0; grp < G_COUNT; grp++) {
                 if (grp == G_ACTIVE) {
                     for (iz i = 0; i < q->verifies.len; i++) {
                         if (q->verifies[i].state < V_DONE) vline(g, q->verifies.data+i, id++);
                     }
                 }
-                if (!count[grp]) {
+                if (!count[grp] && !(grp==G_ACTIVE && g->nleaving)) {
                     continue;
                 }
                 if (grp==G_QUEUED || grp==G_DONE) {
@@ -2685,9 +2796,7 @@ static void uixfers(Gui *g)
                     for (iz i = 0; i < q->items.len; i++) {
                         Item *it = q->items.data + i;
                         if (it->gone || xgroup(it)!=grp) continue;
-                        for (iz k = 0; k < it->members.len; k++) {
-                            bytes += it->members[k].state==M_KEEP ? 0 : it->members[k].rec.bytes;
-                        }
+                        bytes += itembytes(it);
                     }
                     ImGui::TableNextRow();
                     heads++;
@@ -2727,11 +2836,14 @@ static void uixfers(Gui *g)
                         xline(g, it, grp==G_ACTIVE ? it->members.data : 0, grp, id++);
                     }
                 }
+                for (i32 j = 0; grp==G_ACTIVE && j < g->nleaving; j++) {
+                    folding += leavingline(g, g->leaving+j, 1<<20 | j);
+                }
             }
             for (iz i = 0; i < q->verifies.len; i++) {
                 if (q->verifies[i].state >= V_DONE) vline(g, q->verifies.data+i, id++);
             }
-            g->xfersrows = heads + id;
+            g->xfersrows = (f32)(heads + id) + folding;
             ImGui::EndTable();
         }
         ImGui::PopStyleColor(2);
