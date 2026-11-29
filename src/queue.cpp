@@ -1585,6 +1585,30 @@ static void queuefeed(QueueTask *q)
     }
 }
 
+// Bytes still to download in the items that will fetch without help:
+// a fetch in flight counts what it hasn't got, a waiting member what
+// its partial lacks. A finished file being read back, and anything
+// paused, failed, blocked or held, counts nothing.
+static i64 bytesleft(Slice<Item> items)
+{
+    i64 left = 0;
+    for (iz i = 0; i < items.len; i++) {
+        Item *it   = items.data + i;
+        b32   runs = it->state==I_QUEUED || it->state==I_CHECKING ||
+                     it->state==I_ACTIVE;
+        if (it->gone || it->removing || it->paused) continue;
+        for (iz k = 0; k < it->members.len; k++) {
+            Member *m = it->members.data + k;
+            if (m->job && m->jobkind==JOB_FETCH) {
+                left += m->rec.bytes - m->done;
+            } else if (runs && m->state==M_TODO) {
+                left += m->rec.bytes - m->kept;
+            }
+        }
+    }
+    return left;
+}
+
 // When something held may start again (ms), or 0 if nothing waits.
 static i64 queuewake(QueueTask *q, b32 sweeps)
 {

@@ -402,6 +402,34 @@ static void test_adopt(Test *t)
     }
 }
 
+static void test_bytesleft(Test *t)
+{
+    Arena  a = t->perm;
+    Member ms[6] = {};
+    for (i32 i = 0; i < 6; i++) {
+        ms[i].rec.bytes = 100;
+    }
+    ms[0].job = 1;  ms[0].jobkind = JOB_FETCH;    ms[0].done = 30;    // 70
+    ms[1].state = M_TODO;  ms[1].kept = 40;                           // 60
+    ms[2].state = M_DOWNLOADED;  ms[2].job = 2;  ms[2].jobkind = JOB_READBACK;
+    ms[3].state = M_STAGED;
+    ms[4].state = M_TODO;                                             // paused
+    ms[5].state = M_TODO;                                             // failed
+    Item its[3] = {};
+    its[0].state   = I_ACTIVE;
+    its[0].members = {ms, 4, 4};
+    its[1].state   = I_PAUSED;
+    its[1].paused  = 1;
+    its[1].members = {ms+4, 1, 1};
+    its[2].state   = I_FAILED;
+    its[2].members = {ms+5, 1, 1};
+    expect(t, "left", istr(&a, bytesleft({its, 3, 3})), "130");
+    its[0].state = I_QUEUED;
+    ms[0]        = {};
+    ms[0].rec.bytes = 100;
+    expect(t, "left queued", istr(&a, bytesleft({its, 3, 3})), "160");
+}
+
 static void test_queue(Test *t)
 {
     // Beta is missing: queued, fetched, read back, placed, recorded

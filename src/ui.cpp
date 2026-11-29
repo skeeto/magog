@@ -2670,7 +2670,7 @@ static void uixfers(Gui *g)
 
     // Counts for the header
     i32 count[G_COUNT] = {};
-    i64 left = 0;
+    i64 left = bytesleft(q->items);
     i32 fetching = 0;
     for (iz i = 0; i < q->items.len; i++) {
         Item *it = q->items.data + i;
@@ -2679,9 +2679,6 @@ static void uixfers(Gui *g)
         for (iz k = 0; k < it->members.len; k++) {
             Member *m = it->members.data + k;
             fetching += m->job && m->jobkind==JOB_FETCH;
-            if (it->state!=I_DONE && (m->state==M_TODO || m->job)) {
-                left += m->rec.bytes - (m->job && m->jobkind==JOB_FETCH ? m->done : m->kept);
-            }
         }
     }
     i32 verifying = 0;
