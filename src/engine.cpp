@@ -100,6 +100,7 @@ struct Snapshot {
     Str       pending;   // cache/pending.json as read, or null
     Str       icons;     // cache/icons.json as read, or null
     i64       iconsmtime;
+    Str       owned;     // cache/owned.json as read, or null
     Str       blob;      // SNAP_BLOB: bytes to save
 };
 

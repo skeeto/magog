@@ -618,6 +618,7 @@ struct Cached {
     Str body;   // null on failure
     Str err;
     i64 mtime;  // of the body: when GOG sent it
+    i32 status; // GOG's HTTP status when it failed, else 0
     b32 fresh;  // just fetched
 };
 
@@ -647,6 +648,7 @@ static Cached cachedget(App *app, Arena *perm, Str url, i64 maxage, Cancel *c)
         return r;
     }
 
+    r.status = h.err.data ? 0 : h.status;
     Buf b(perm);
     print(&b, url);
     print(&b, ": ");
@@ -674,6 +676,15 @@ static Str listingurl(Arena *a, i64 page)
     print(&u, "https://embed.gog.com/account/getFilteredProducts"
               "?mediaType=1&sortBy=title&page=");
     print(&u, page);
+    return finish(&u);
+}
+
+// A product in the catalog: for a DLC, links to the games it requires.
+static Str v2gameurl(Arena *a, i64 id)
+{
+    Buf u(a);
+    print(&u, "https://api.gog.com/v2/games/");
+    print(&u, id);
     return finish(&u);
 }
 

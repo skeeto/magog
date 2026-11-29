@@ -9,11 +9,13 @@
 
 enum : i32 {
     JOB_WAIT = 1,  // n[0] ms: sleep, unless stopped (tests, selftest)
-    JOB_API,       // s[0] URL, n[0] maxage, n[1] a listing page: a cached
-                   //   API response. out n[0] fetched, n[1] listing pages
+    JOB_API,       // s[0] URL, n[0] maxage, n[1] a listing page, n[2]
+                   //   API_*: a cached API response. out n[0] fetched,
+                   //   n[1] listing pages, data the ids API_* asked for,
+                   //   status GOG's HTTP status if it failed
     JOB_IMPORT,    // checksum XMLs kept the old way, once
-    JOB_LISTED,    // the cached listing's games, with pending.json and
-                   //   icons.json, as a snapshot
+    JOB_LISTED,    // the cached listing's games, with pending.json,
+                   //   icons.json and owned.json, as a snapshot
     JOB_LIBRARY,   // n[0] maxage, n[1] with record times: the library
     JOB_RESOLVE,   // s[0] manualUrl, s[1] version, s[2] size, n[0] extra,
                    //   n[1] force, n[2] only its name
@@ -47,6 +49,12 @@ enum : i32 {
                    //   those empty, innermost first, unless Galaxy runs
                    //   (err, n[0] 1); data: those still there, one per
                    //   line; not ok if one was refused
+};
+
+// What a JOB_API returns in data, comma-separated
+enum : i64 {
+    API_OWNED    = 1,  // user/data/games: the owned product ids
+    API_REQUIRES = 2,  // a v2 game: the games a DLC requires
 };
 
 enum : i32 {
@@ -89,6 +97,48 @@ static Str iconspath(App *app, Arena *a)
     return concat(a, app->datadir, "/cache/icons.json");
 }
 
+static Str ownedpath(App *app, Arena *a)
+{
+    return concat(a, app->datadir, "/cache/owned.json");
+}
+
+// The product ids user/data/games lists, comma-separated.
+static Str ownedids(Arena *a, Str body)
+{
+    JsonDoc doc   = jsonparse(a, body);
+    Json   *owned = jsonget(doc.root, "owned");
+    Buf     b(a);
+    i32     n = 0;
+    for (Json *p = owned->type==JSON_ARRAY ? owned->child : 0; p; p = p->next) {
+        i64 id = jsonint(p, 0);
+        if (id <= 0) continue;
+        if (n++) putbyte(&b, ',');
+        print(&b, id);
+    }
+    return finish(&b);
+}
+
+// The ids of the games a v2 game (a DLC) requires, comma-separated, from
+// links such as "https://api.gog.com/v2/games/1435068351?locale=en-US".
+static Str requiredids(Arena *a, Str body)
+{
+    JsonDoc doc  = jsonparse(a, body);
+    Json   *reqs = jsonget(jsonget(doc.root, "_links"), "requiresGames");
+    Buf     b(a);
+    i32     n = 0;
+    for (Json *p = reqs->type==JSON_ARRAY ? reqs->child : 0; p; p = p->next) {
+        Cut c = cut(jsonstr(jsonget(p, "href")), '?');
+        Str s = c.head;
+        iz  i = s.len;
+        for (; i>0 && s[i-1]>='0' && s[i-1]<='9'; i--) {}
+        Str digits = cuthead(s, i);
+        if (!digits.len || !endswith(takehead(s, i), "/games/")) continue;
+        if (n++) putbyte(&b, ',');
+        print(&b, digits);
+    }
+    return finish(&b);
+}
+
 static Snapshot *jobsnapshot(Worker *w, i32 kind, JobOut *o)
 {
     Snapshot *s = newsnapshot(w->e->app, kind, reservesize(SNAP_RESERVE));
@@ -102,12 +152,18 @@ static void jobapi(Worker *w, Arena *a, JobSpec *j, JobOut *o)
 {
     App   *app = w->e->app;
     Cached c   = cachedget(app, a, j->s[0], j->n[0], &w->cancel);
-    o->ok   = c.body.data != 0;
-    o->err  = c.err;
-    o->n[0] = c.fresh;
+    o->ok     = c.body.data != 0;
+    o->err    = c.err;
+    o->status = c.status;
+    o->n[0]   = c.fresh;
     if (c.body.data && j->n[1]) {
         JsonDoc doc = jsonparse(a, c.body);
         o->n[1] = jsonint(jsonget(doc.root, "totalPages"), 0);
+    }
+    if (c.body.data && j->n[2]==API_OWNED) {
+        o->data = ownedids(a, c.body);
+    } else if (c.body.data && j->n[2]==API_REQUIRES) {
+        o->data = requiredids(a, c.body);
     }
 }
 
@@ -122,6 +178,7 @@ static void joblisted(Worker *w, Arena *a, JobOut *o)
     Stat st    = os_stat(app->os, *a, ip);
     s->icons      = os_read(app->os, &s->mem, ip, 1<<24);
     s->iconsmtime = st.exists ? st.mtime : 0;
+    s->owned      = os_read(app->os, &s->mem, ownedpath(app, a), 1<<24);
     o->ok   = s->lib.ok;
     o->snap = s;
     if (!o->ok) {

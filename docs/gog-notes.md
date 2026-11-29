@@ -72,6 +72,26 @@ The flag is only a hint: each sync also re-resolves the oldest
 thirtieth of the resolved records (by record time), so every record
 is refreshed about once a month of daily syncs.
 
+### New DLC (checked 2026-11-29)
+
+A DLC bought or given later shows in its game's gameDetails `dlcs`,
+but nothing in the listing changes: `dlcCount` is 0 for every product
+and the game's `updates` flag stays 0. Tropico 4's Complete DLC Pack
+was missing this way: its game's cached details, kept a day, were from
+before it.
+
+`embed.gog.com/user/data/games` gives every owned product id
+(`{"owned":[...]}`, DLCs included: 637 ids against 515 listed games),
+and `api.gog.com/v2/games/ID` names the games a DLC requires in
+`_links.requiresGames[].href` (`.../v2/games/1435068351?locale=en-US`).
+A sync fetches the owned ids alongside the listing, looks up each id
+that is new since `cache/owned.json` and not a listed game, and
+refetches the details of the listed games it requires. An id counts as
+known (saved in `owned.json`) once its lookup answered and those
+details were fetched fresh. The first such sync looks up every DLC.
+Ten owned DLCs are gone from the catalog (404 from v2/games), which
+settles them.
+
 ### Icons
 
 `api.gog.com/products?ids=A,B,...` (up to 50 ids, no token) gives

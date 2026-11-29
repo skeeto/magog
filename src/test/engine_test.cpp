@@ -517,6 +517,7 @@ static void syncroutes(App *app, Arena *a, b32 alphaflag, b32 betaflag)
     print(&l, (i64)betaflag);
     print(&l, "}]}");
     vroute(os, "GET", listingurl(a, 1), 200, finish(&l));
+    vroute(os, "GET", "https://embed.gog.com/user/data/games", 200, R"({"owned":[1,2]})");
     vroute(os, "GET", detailsurl(a, 1), 200,
         R"({"downloads":[["English",{"windows":[{"manualUrl":"/downloads/alpha/en1installer0","name":"Alpha","version":"1.0","size":"1 MB"}]}]],)"
         R"("extras":[{"manualUrl":"/downloads/alpha/100","name":"Manual","type":"manuals","size":"1 MB"}],"dlcs":[]})");
@@ -592,9 +593,9 @@ static void test_sync(Test *t)
     Str got = runsync(app, &a, &status);
     expect(t, "sync first", got,
            "library: 2 games\n"
-           "details: 3 requests so far\n"
+           "details: 4 requests so far\n"
            "3/3\n"
-           "done, 10 requests, 0 failed\n");
+           "done, 11 requests, 0 failed\n");
     expect(t, "sync first status", istr(&a, status), "0");
     expect(t, "sync icons", os_read(os, &a, "/data/cache/icons.json", 1<<20),
            "{\"1\":\"https://img.example/1.png\",\"2\":\"https://img.example/2s.png\"}\n");
@@ -618,9 +619,9 @@ static void test_sync(Test *t)
     got = runsync(app, &a, &status);
     expect(t, "sync cached", got,
            "library: 2 games\n"
-           "details: 1 requests so far\n"
+           "details: 2 requests so far\n"
            "3/3\n"
-           "done, 3 requests, 0 failed\n");
+           "done, 4 requests, 0 failed\n");
 
     // Two days later Beta is flagged, and its checksum XML fails: its
     // record stands and its mark stays
@@ -633,10 +634,10 @@ static void test_sync(Test *t)
     got = runsync(app, &a, &status);
     expect(t, "sync kept", got,
            "library: 2 games\n"
-           "details: 3 requests so far\n"
+           "details: 4 requests so far\n"
            "3/3\n"
            "magog: /downloads/beta/en1installer0: checksum XML: HTTP status 503 (kept the cached record)\n"
-           "done, 8 requests, 0 failed\n");
+           "done, 9 requests, 0 failed\n");
     expect(t, "sync kept status", istr(&a, status), "0");
     Str pending = os_read(os, &a, "/data/cache/pending.json", 1<<20);
     Json *m2 = jsonget(jsonget(jsonparse(&a, pending).root, "marks"), "2");
@@ -697,9 +698,9 @@ static void test_sync(Test *t)
     got = runsyncf(d, &a, &status, f);
     expect(t, "sync filtered", got,
            "library: 2 games\n"
-           "details: 3 requests so far\n"
+           "details: 4 requests so far\n"
            "2/2\n"
-           "done, 8 requests, 0 failed\n");
+           "done, 9 requests, 0 failed\n");
     expect(t, "sync filtered resolved", istr(&a,
            loadresolved(d, &a, "/downloads/alpha/100", "", "1 MB").bytes), "1234");
     expect(t, "sync filtered not resolved", istr(&a,
@@ -708,4 +709,73 @@ static void test_sync(Test *t)
     Json *m1 = jsonget(jsonget(jsonparse(&a, pending).root, "marks"), "1");
     expect(t, "sync filtered mark cleared",
            istr(&a, jsonint(jsonget(m1, "seen"), 0) == jsonint(jsonget(m1, "cleared"), 0)), "1");
+}
+
+// A DLC given since the last sync: neither the listing nor its game's
+// flag says so, but the owned products do, so its game's details are
+// refetched at once, and its files resolved.
+static void test_syncdlc(Test *t)
+{
+    Arena a   = t->perm;
+    App  *app = syncapp(&a);
+    Os   *os  = app->os;
+    syncroutes(app, &a, 0, 0);
+    i32 status = -1;
+    runsync(app, &a, &status);
+    expect(t, "dlc owned saved", os_read(os, &a, "/data/cache/owned.json", 1<<20),
+           "{\"owned\":[1,2]}\n");
+
+    // An hour later Alpha's details are still fresh, but product 3, a
+    // DLC requiring it, is owned now; its lookup fails first
+    Str dlc = R"({"downloads":[["English",{"windows":[{"manualUrl":"/downloads/alpha/en1installer0","name":"Alpha","version":"1.0","size":"1 MB"}]}]],)"
+              R"("extras":[],"dlcs":[{"title":"Alpha DLC","downloads":[["English",{"windows":[)"
+              R"({"manualUrl":"/downloads/alpha_dlc/en1installer0","name":"Alpha DLC","version":"1.0","size":"1 MB"}]}]],"extras":[]}]})";
+    os->now += HOUR;
+    for (VRoute *r = os->routes; r; r = r->next) {
+        if (endswith(r->url, "/user/data/games")) r->body = R"({"owned":[1,2,3]})";
+        if (r->url == detailsurl(&a, 1)) r->body = dlc;
+    }
+    VRoute *v2 = vroute(os, "GET", "https://api.gog.com/v2/games/3", 503, "");
+    VRoute *cdn = vroute(os, "GET", "https://embed.gog.com/downloads/alpha_dlc/en1installer0", 302, "");
+    cdn->location = "https://cdn.example/x/setup_alpha_dlc.exe";
+    vroute(os, "GET", "https://cdn.example/x/setup_alpha_dlc.exe.xml", 200, fixxml(&a, "setup_alpha_dlc.exe", 555));
+    Str got = runsync(app, &a, &status);
+    expect(t, "dlc lookup failed", got,
+           "library: 2 games\n"
+           "magog: https://api.gog.com/v2/games/3: HTTP status 503\n"
+           "details: 3 requests so far\n"
+           "3/3\n"
+           "done, 5 requests, 0 failed\n");
+    expect(t, "dlc not settled", os_read(os, &a, "/data/cache/owned.json", 1<<20),
+           "{\"owned\":[1,2]}\n");
+
+    // Then it answers: Alpha's details are refetched, the DLC's file named
+    v2->status = 200;
+    v2->body   = R"({"_links":{"requiresGames":[{"href":"https://api.gog.com/v2/games/1?locale=en-US"}]}})";
+    os->now += MINUTE;
+    got = runsync(app, &a, &status);
+    expect(t, "dlc found", got,
+           "library: 2 games\n"
+           "details: 2 requests so far\n"
+           "3/3\n"
+           "done, 6 requests, 0 failed\n");
+    expect(t, "dlc resolved", istr(&a,
+           loadresolved(app, &a, "/downloads/alpha_dlc/en1installer0", "1.0", "1 MB").bytes), "555");
+    expect(t, "dlc settled", os_read(os, &a, "/data/cache/owned.json", 1<<20),
+           "{\"owned\":[1,2,3]}\n");
+
+    // And is known from then on. Product 4, gone from the catalog
+    // (404), settles quietly.
+    os->now += HOUR;
+    for (VRoute *r = os->routes; r; r = r->next) {
+        if (endswith(r->url, "/user/data/games")) r->body = R"({"owned":[1,2,3,4]})";
+    }
+    got = runsync(app, &a, &status);
+    expect(t, "dlc known", got,
+           "library: 2 games\n"
+           "details: 3 requests so far\n"
+           "3/3\n"
+           "done, 5 requests, 0 failed\n");
+    expect(t, "dlc gone settled", os_read(os, &a, "/data/cache/owned.json", 1<<20),
+           "{\"owned\":[1,2,3,4]}\n");
 }

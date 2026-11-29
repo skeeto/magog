@@ -1282,6 +1282,7 @@ int main()
     test_engine(&t);
     test_token(&t);
     test_sync(&t);
+    test_syncdlc(&t);
     test_sched(&t);
     test_place(&t);
     test_firstgeom(&t);

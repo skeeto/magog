@@ -3,18 +3,26 @@
 // at a time
 //
 // Stages, each waiting for every job before it:
-//  1. NET: listing page 1, then the rest; DISK: the one-time XML import.
-//  2. AUX: the listed games from the cache, and pending.json. GOG's
-//     "updated" flags become marks, saved (AUX) before anything else.
-//  3. NET: each game's details, refetched for a marked game.
-//  4. AUX: the library from the cache, with each record's time.
-//  5. NET: resolve every wanted file without a record, plus every file
+//  1. NET: listing page 1, then the rest, and the owned product ids;
+//     DISK: the one-time XML import.
+//  2. AUX: the listed games from the cache, pending.json and owned.json.
+//     GOG's "updated" flags become marks, saved (AUX) before anything
+//     else.
+//  3. NET: the game each product owned since the last sync requires,
+//     unless it is a listed game itself: a DLC just bought or given.
+//  4. NET: each game's details, refetched for a marked game or one with
+//     such a DLC.
+//  5. AUX: the library from the cache, with each record's time.
+//  6. NET: resolve every wanted file without a record, plus every file
 //     of a marked game and the oldest thirtieth of the rest (a rolling
 //     refresh), or everything with -f.
-//  6. NET: the icon list, for games without one, or all once a day.
-//  7. AUX: save the marks and icons.
+//  7. NET: the icon list, for games without one, or all once a day.
+//  8. AUX: save the marks, icons and owned products.
 // A mark is cleared only once its game's details were refetched and its
-// files resolved again, so a flag GOG drops early loses nothing. Output
+// files resolved again, so a flag GOG drops early loses nothing. Neither
+// the listing nor a game's "updated" flag tells of a new DLC, so a new
+// product counts as known only once its game's details were refetched.
+// Output
 // goes to err in the order the CLI always printed it, whatever order the
 // jobs finish in.
 //
@@ -24,6 +32,7 @@ enum : i32 {
     SYNC_LISTING,
     SYNC_LISTED,
     SYNC_MARKS,
+    SYNC_PARENTS,
     SYNC_DETAILS,
     SYNC_BUILT,
     SYNC_RESOLVE,
@@ -42,6 +51,13 @@ enum : i32 {
 struct Mark {
     i64 seen;
     i64 cleared;
+};
+
+// A product owned since the last sync, and the listed games it requires
+struct NewOwned {
+    i64        id;
+    b32        done;     // its lookup answered
+    Slice<iz>  games;    // by place in the listing
 };
 
 struct SyncJob {
@@ -84,6 +100,15 @@ struct SyncTask {
     iz         nrefetch;  //   how many: each must be in the listing
     b32        refetchok; // each of those was, every file resolved
     b32        marksdirty;
+
+    Slice<i64> owned;     // from user/data/games, if it answered
+    b32        ownedok;
+    Str        ownederr;
+    Map<iz>   *gameat;    // listed game id (idkey) to its place
+    NewOwned  *news;
+    iz         nnews;
+    iz         nextnew;
+    b32       *newdlc;    // by game: a new product requires it
 
     iz         nextgame;
     Str       *detailerr; // by game
@@ -179,15 +204,28 @@ static void syncfeed(SyncTask *s)
             if (!enqueue(e, &s->t, POOL_NET, spec)) break;
             s->nextpage++;
         }
+    } else if (s->stage == SYNC_PARENTS) {
+        while (s->nextnew < s->nnews) {
+            Arena   tmp  = *s->perm;
+            JobSpec spec = {};
+            spec.kind = JOB_API;
+            spec.s[0] = v2gameurl(&tmp, s->news[s->nextnew].id);
+            spec.n[0] = s->maxage;
+            spec.n[2] = API_REQUIRES;
+            spec.n[3] = s->nextnew;
+            if (!enqueue(e, &s->t, POOL_NET, spec)) break;
+            s->nextnew++;
+        }
     } else if (s->stage == SYNC_DETAILS) {
         Library *lib = &s->listed->lib;
         while (s->nextgame < lib->games.len) {
             Game   *g    = &lib->games[s->nextgame];
             Arena   tmp  = *s->perm;
             JobSpec spec = {};
+            b32     now  = s->marked[s->nextgame] || s->newdlc[s->nextgame];
             spec.kind = JOB_API;
             spec.s[0] = detailsurl(&tmp, g->id);
-            spec.n[0] = s->marked[s->nextgame] ? 0 : s->maxage;
+            spec.n[0] = now ? 0 : s->maxage;
             spec.n[3] = s->nextgame;
             if (!enqueue(e, &s->t, POOL_NET, spec)) break;
             s->nextgame++;
@@ -264,6 +302,66 @@ static Str rendermarks(SyncTask *s, Arena *a)
             putintkey(&w, "seen", k->seen);
             putintkey(&w, "cleared", k->cleared);
             putend(&w);
+        }
+    }
+    putend(&w);
+    putend(&w);
+    putbyte(&b, '\n');
+    return finish(&b);
+}
+
+// The products owned since owned.json was saved (all of them without
+// one), but for the listed games: each one's games to look up.
+static void syncowned(SyncTask *s)
+{
+    Library *lib = &s->listed->lib;
+    s->newdlc = alloc<b32>(s->perm, lib->games.len);
+    for (iz i = 0; i < lib->games.len; i++) {
+        *upsert(&s->gameat, idkey(s->perm, lib->games[i].id), s->perm) = i;
+    }
+    if (!s->ownedok) {
+        return;
+    }
+    Map<b32> *known = 0;
+    JsonDoc   doc   = jsonparse(s->perm, s->listed->owned);
+    Json     *ids   = jsonget(doc.root, "owned");
+    for (Json *p = ids->type==JSON_ARRAY ? ids->child : 0; p; p = p->next) {
+        *upsert(&known, idkey(s->perm, jsonint(p, 0)), s->perm) = 1;
+    }
+    s->news = alloc<NewOwned>(s->perm, s->owned.len);
+    for (iz i = 0; i < s->owned.len; i++) {
+        Arena t   = *s->perm;
+        Str   key = idkey(&t, s->owned[i]);
+        if (!upsert(&known, key, 0) && !upsert(&s->gameat, key, 0)) {
+            s->news[s->nnews++].id = s->owned[i];
+        }
+    }
+}
+
+// owned.json: every owned product but those still to settle, a new one
+// whose lookup failed or one of whose games' details weren't refetched.
+static Str renderowned(SyncTask *s, Arena *a)
+{
+    Map<b32> *unsettled = 0;
+    for (iz k = 0; k < s->nnews; k++) {
+        NewOwned *n  = s->news + k;
+        b32       ok = n->done;
+        for (iz g = 0; g < n->games.len; g++) {
+            ok &= s->detailnew[n->games[g]] && !s->detailerr[n->games[g]].data;
+        }
+        if (!ok) {
+            *upsert(&unsettled, idkey(a, n->id), a) = 1;
+        }
+    }
+    Buf     b(a);
+    JsonOut w = {&b};
+    putobject(&w);
+    putkey(&w, "owned");
+    putarray(&w);
+    for (iz i = 0; i < s->owned.len; i++) {
+        u8 kb[24];
+        if (!upsert(&unsettled, idkeyin(kb, s->owned[i]), 0)) {
+            putint(&w, s->owned[i]);
         }
     }
     putend(&w);
@@ -471,7 +569,11 @@ static void syncadvance(SyncTask *s)
             print(s->err, (i64)s->listed->lib.games.len);
             print(s->err, " games\n");
             flush(s->err);
+            if (s->ownederr.data) {
+                syncline(s, "magog: ", s->ownederr, "");
+            }
             syncmarks(s);
+            syncowned(s);
             s->stage = SYNC_MARKS;
             if (s->marksdirty) {
                 // Before anything else is fetched
@@ -481,6 +583,11 @@ static void syncadvance(SyncTask *s)
         } break;
 
         case SYNC_MARKS: {
+            s->stage = SYNC_PARENTS;
+            syncfeed(s);
+        } break;
+
+        case SYNC_PARENTS: {
             iz n = s->listed->lib.games.len;
             s->detailerr = alloc<Str>(s->perm, n);
             s->detailnew = alloc<b32>(s->perm, n);
@@ -571,6 +678,12 @@ static void syncadvance(SyncTask *s)
             if (s->iconsdirty) {
                 syncsave(s, iconspath(s->app, s->perm), rendericons(s, s->perm));
             }
+            if (s->ownedok) {
+                Str owned = renderowned(s, s->perm);
+                if (!(owned == s->listed->owned)) {
+                    syncsave(s, ownedpath(s->app, s->perm), owned);
+                }
+            }
         } break;
 
         case SYNC_SAVE: {
@@ -595,7 +708,16 @@ static void syncdone(Task *t, JobDone *d)
         break;
 
     case JOB_API:
-        if (s->stage == SYNC_LISTING) {
+        if (s->stage==SYNC_LISTING && tag==0) {
+            s->ownederr = keep(s->perm, o->err);
+            s->ownedok  = o->ok;
+            for (Str rest = o->data; o->ok && rest.len;) {
+                Cut c  = cut(rest, ',');
+                Int id = parseint(c.head);
+                if (id.ok && id.val>0) s->owned = push(s->perm, s->owned, id.val);
+                rest = c.tail;
+            }
+        } else if (s->stage == SYNC_LISTING) {
             if (tag == 1) {
                 s->page1err = keep(s->perm, o->err);
                 s->pages    = o->ok ? o->n[1] : 1;
@@ -605,6 +727,24 @@ static void syncdone(Task *t, JobDone *d)
                 s->pageerr[tag] = keep(s->perm, o->err);
             }
             s->pagefail |= !o->ok;
+            syncfeed(s);
+        } else if (s->stage == SYNC_PARENTS) {
+            // Gone from the catalog: no game to find, ever
+            NewOwned *n    = s->news + tag;
+            b32       gone = !o->ok && o->status==404;
+            n->done = o->ok || gone;
+            for (Str rest = o->data; o->ok && rest.len;) {
+                Cut  c  = cut(rest, ',');
+                iz  *at = upsert(&s->gameat, c.head, 0);
+                if (at) {
+                    n->games = push(s->perm, n->games, *at);
+                    s->newdlc[*at] = 1;
+                }
+                rest = c.tail;
+            }
+            if (o->err.data && !gone) {
+                syncline(s, "magog: ", o->err, "");
+            }
             syncfeed(s);
         } else if (s->stage == SYNC_DETAILS) {
             s->detailerr[tag] = keep(s->perm, o->err);
@@ -692,6 +832,13 @@ static SyncTask *startsync(Engine *e, Arena *perm, Out *err, Filter *filter, b32
     page.n[1] = 1;
     page.n[3] = 1;
     enqueue(e, &s->t, POOL_NET, page);
+    JobSpec owned = {};
+    owned.kind = JOB_API;
+    owned.s[0] = "https://embed.gog.com/user/data/games";
+    owned.n[0] = page.n[0];
+    owned.n[2] = API_OWNED;
+    owned.n[3] = 0;
+    enqueue(e, &s->t, POOL_NET, owned);
     s->stage = SYNC_LISTING;
     return s;
 }
