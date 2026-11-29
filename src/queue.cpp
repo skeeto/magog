@@ -113,6 +113,7 @@ struct AddSum {
     i32 blocked;     // items blocked at once: names that disagree
     i32 toolong;     // sets refused: a path past the budget
     Str longest;     // the longest such path
+    iz  limit;       // the limit it passes
     i32 removing;    // sets whose item is still being removed
     i32 adopted;     // of the new items, those taking over Galaxy's
     i32 notgalaxy;   // sets to adopt with nothing of Galaxy's
@@ -125,7 +126,8 @@ enum : i64 {
 };
 
 enum : iz {
-    PATH_BUDGET = 240,  // characters, so installers in old/ still run
+    PATH_BUDGET = 240,   // characters, so installers in old/ still run
+    TEMP_BUDGET = 1000,  // in !Temp, as safefs allows (FS_MAXTEMP)
 };
 
 // The path budget, which a test's fault plan may lower (maxpath=N).
@@ -135,21 +137,33 @@ static iz pathbudget(Faults *f)
     return n.ok && n.val>0 && n.val<PATH_BUDGET ? (iz)n.val : PATH_BUDGET;
 }
 
-// The longest path magog would make for a member: its temporaries in
-// !Temp, its place, and old/<date>-N/ for a copy it may replace.
-static Str longestpath(Arena *a, Str root, Item *it, Member *m)
+struct LongPath {
+    Str path;   // null if every path fits
+    iz  limit;  // the one it passes
+};
+
+// A path magog would make for a member past its limit: its place, or
+// old/<date>-N/ for a copy it may replace, past budget, or one of its
+// temporaries in !Temp past TEMP_BUDGET.
+static LongPath longestpath(Arena *a, Str root, Item *it, Member *m, iz budget)
 {
-    Str  folder = concat(a, concat(a, root, "/"), it->folder);
-    Str  temp   = concat(a, concat(a, tempfolder(a, folder, it->slug), "/"), partname(a, &m->rec));
-    Str  paths[] = {
-        concat(a, temp, "s"),
-        concat(a, concat(a, folder, "/old/0000-00-00-99/"), m->rec.file),
-        concat(a, concat(a, tempfolder(a, folder, it->slug), "/"),
-               concat(a, m->rec.file, ".download")),
+    Str folder = concat(a, concat(a, root, "/"), it->folder);
+    Str temp   = concat(a, tempfolder(a, folder, it->slug), "/");
+    Str kept   = concat(a, concat(a, folder, "/old/0000-00-00-99/"), m->rec.file);
+    Str temps[] = {
+        concat(a, concat(a, temp, partname(a, &m->rec)), "s"),
+        concat(a, concat(a, temp, m->rec.file), ".download"),
     };
-    Str r = {};
-    for (i32 i = 0; i < countof(paths); i++) {
-        r = utf16len(paths[i])>utf16len(r) ? paths[i] : r;
+    LongPath r = {};
+    if (utf16len(kept) > budget) {
+        r.path  = kept;
+        r.limit = budget;
+    }
+    for (i32 i = 0; !r.path.data && i < countof(temps); i++) {
+        if (utf16len(temps[i]) > TEMP_BUDGET) {
+            r.path  = temps[i];
+            r.limit = TEMP_BUDGET;
+        }
     }
     return r;
 }
@@ -595,10 +609,14 @@ static Item planitem(Arena *perm, Fs *fs, View *v, i32 si, b32 anyfile, b32 adop
     r.id = id;
     for (iz k = 0; k < r.members.len; k++) {
         r.members[k].rec.item = id;
-        Str p = longestpath(perm, v->scan->root, &r, r.members.data+k);
-        if (utf16len(p) > budget) {
+        LongPath p = longestpath(perm, v->scan->root, &r, r.members.data+k, budget);
+        if (p.path.data) {
             sum->toolong++;
-            sum->longest = utf16len(p)>utf16len(sum->longest) ? p : sum->longest;
+            if (!sum->longest.data || p.limit<sum->limit ||
+                (p.limit==sum->limit && utf16len(p.path)>utf16len(sum->longest))) {
+                sum->longest = p.path;
+                sum->limit   = p.limit;
+            }
             r.members = {};
             break;
         }

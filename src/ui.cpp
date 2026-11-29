@@ -3680,7 +3680,7 @@ static void uiconfirm(Gui *g)
         print(&c, (i64)p->sum.toolong);
         print(&c, p->sum.toolong==1 ? Str(" set is refused: a path would pass ")
                                     : Str(" sets are refused: a path would pass "));
-        print(&c, (i64)pathbudget(g->fs->faults));
+        print(&c, (i64)p->sum.limit);
         print(&c, " characters, such as ");
         print(&c, p->sum.longest);
         textcolor(finish(&c), g->pal->tone[TONE_BAD]);

@@ -202,6 +202,48 @@ static void test_fsops(Test *t)
         (void)got;
     }
 
+    // Galaxy's !Temp paths name the game three times: past the budget
+    // of placed files, which still holds
+    {
+        Arena  a   = t->perm;
+        App   *app = newapp(&a);
+        Os    *os  = app->os;
+        Fs    *fs  = fixfs(app, &a);
+        Str    g   = "wing_commander_ii_vengeance_of_the_kilrathi_35th_anniversary_edition_base";
+        Str    tmp = concat(&a, concat(&a, g, "/!Temp/"), g);
+        Buf    b(&a);
+        print(&b, "setup_wing_commandertm_ii_vengeance_of_the_kilrathi_35th_anniversary_edition_v1.0_(95103)");
+        while (b.len < 170) putbyte(&b, 'x');
+        print(&b, ".exe");
+        Str    lng = finish(&b);  // placed, past 240
+        Str    exe = "setup_wing_commandertm_ii_vengeance_of_the_kilrathi_35th_anniversary_edition_v1.0_(95103).exe";
+        fsnewdir(fs, g);
+        b32 ok = fsmkdir(fs, a, g) && fsmkdir(fs, a, concat(&a, g, "/!Temp")) && fsmkdir(fs, a, tmp);
+        expect(t, "fs long dirs", istr(&a, ok), "1");
+        Str part = concat(&a, concat(&a, tmp, "/"), concat(&a, exe, ".magog-1m0"));
+        iz  f    = fscreate(fs, a, part);
+        expect(t, "fs long temp", istr(&a, f != -1), "1");
+        FileId id = f!=-1 ? os_ffileid(os, f) : FileId{};
+        if (f != -1) os_fclose(os, f);
+        Str download = concat(&a, concat(&a, tmp, "/"), concat(&a, exe, ".download"));
+        expect(t, "fs long temp len", istr(&a, utf16len(concat(&a, "F:/gog/", download))), "263");
+        ok = fsstage(fs, a, part, download, id) &&
+             fsstage(fs, a, download, concat(&a, concat(&a, tmp, "/"), exe), id) &&
+             fsplace(fs, a, concat(&a, concat(&a, tmp, "/"), exe), concat(&a, concat(&a, g, "/"), exe), id);
+        expect(t, "fs long placed", istr(&a, ok), "1");
+        Str lpart = concat(&a, concat(&a, tmp, "/"), concat(&a, lng, ".magog-2m0"));
+        f = fscreate(fs, a, lpart);
+        expect(t, "fs longer temp", istr(&a, f != -1), "1");
+        id = f!=-1 ? os_ffileid(os, f) : FileId{};
+        if (f != -1) os_fclose(os, f);
+        Str staged = concat(&a, concat(&a, tmp, "/"), lng);
+        ok = fsstage(fs, a, lpart, concat(&a, staged, ".download"), id) &&
+             fsstage(fs, a, concat(&a, staged, ".download"), staged, id);
+        expect(t, "fs longer staged", istr(&a, ok), "1");
+        ok = fsplace(fs, a, staged, concat(&a, concat(&a, g, "/"), lng), id);
+        expect(t, "fs longer placed refused", istr(&a, ok), "0");
+    }
+
     // Each operation's rule, and the containment checks before it
     {
         Arena  a   = t->perm;
@@ -281,8 +323,8 @@ static void test_fsops(Test *t)
 
         Str  slug = {};
         for (i32 i = 0; i < 24; i++) slug = concat(&a, slug, "slugslug10");
-        Str deep = concat(&a, "alpha/!Temp/", slug);
-        expect(t, "fs long", istr(&a, fsmkdir(fs, a, deep)), "0");
+        fsnewdir(fs, slug);
+        expect(t, "fs long", istr(&a, fsmkdir(fs, a, slug)), "0");
 
         fs->rootid.index++;
         expect(t, "fs root moved", istr(&a, fsmkdir(fs, a, "alpha/old")), "0");

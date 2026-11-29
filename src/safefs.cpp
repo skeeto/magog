@@ -104,8 +104,10 @@ static b32 safename(Str name)
 // with err null, and reads why after a refusal.
 
 enum : iz {
-    FS_MAXPATH = 240,  // UTF-16 units of anything magog creates, so an
-                       // installer in old/<date>/ stays runnable
+    FS_MAXPATH = 240,   // UTF-16 units of anything magog creates, so an
+                        // installer in old/<date>/ stays runnable
+    FS_MAXTEMP = 1000,  // inside a game's !Temp, never run: Galaxy's
+                        // paths there name the game three times
 };
 
 // What the copies of one Fs share and change, under app->fslock.
@@ -423,9 +425,11 @@ static FsAct fsbegin(Fs *fs, Arena *a, i32 op, Str rel, Str to, FileId id)
     if (!why.data) {
         full = concat(a, concat(a, fs->root, "/"), rel);
         dest = to.data ? concat(a, concat(a, fs->root, "/"), to) : Str{};
-        b32 creates = op==FS_MKDIR || op==FS_CREATE || dest.data;
-        Str made    = dest.data ? dest : full;
-        if (creates && utf16len(made)>FS_MAXPATH) {
+        b32        creates = op==FS_MKDIR || op==FS_CREATE || dest.data;
+        Str        made    = dest.data ? dest : full;
+        Slice<Str> parts   = dest.data ? r.q : r.p;
+        b32        temp    = parts.len>=2 && equalfold(parts[1], "!Temp");
+        if (creates && utf16len(made)>(temp ? FS_MAXTEMP : FS_MAXPATH)) {
             why = "path too long";
         }
     }

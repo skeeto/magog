@@ -302,11 +302,15 @@ static AddSum addsums(AddSum a, AddSum b)
     a.toolong    += b.toolong;
     a.removing   += b.removing;
     a.guessed    += b.guessed;
-    a.longest     = utf16len(b.longest)>utf16len(a.longest) ? b.longest : a.longest;
+    if (b.longest.data && (!a.longest.data || b.limit<a.limit ||
+                           (b.limit==a.limit && utf16len(b.longest)>utf16len(a.longest)))) {
+        a.longest = b.longest;
+        a.limit   = b.limit;
+    }
     return a;
 }
 
-static void printskipped(Out *o, AddSum s, iz budget)
+static void printskipped(Out *o, AddSum s)
 {
     if (s.galaxy) {
         print(o, "    skipped ");
@@ -336,7 +340,7 @@ static void printskipped(Out *o, AddSum s, iz budget)
         print(o, (i64)s.toolong);
         print(o, s.toolong==1 ? Str(" set") : Str(" sets"));
         print(o, ": a path would pass ");
-        print(o, (i64)budget);
+        print(o, (i64)s.limit);
         print(o, " characters, such as\n      ");
         print(o, s.longest);
         putbyte(o, '\n');
@@ -599,7 +603,7 @@ static i32 cmdfetch(App *app, Arena scratch, Opts *o)
         print(out, (i64)sum.removing);
         print(out, " still being removed: add again once that is done\n");
     }
-    printskipped(out, sum, pathbudget(s->fs->faults));
+    printskipped(out, sum);
     flush(out);
     i32 r = runqueue(s, scratch);
     closesession(s, scratch);
@@ -715,7 +719,7 @@ static i32 cmdplan(App *app, Arena scratch, Opts *o)
         print(out, s->fs->root);
         print(out, " is read-only to magog: nothing would change until magog allow\n");
     }
-    printskipped(out, sum, budget);
+    printskipped(out, sum);
     closesession(s, scratch);
     return sum.toolong ? 1 : 0;
 }
@@ -930,7 +934,7 @@ static i32 cmdadopt(App *app, Arena scratch, Opts *o)
         print(out, (i64)(sum.queued + sum.resumed));
         print(out, " already in the queue\n");
     }
-    printskipped(out, sum, pathbudget(s->fs->faults));
+    printskipped(out, sum);
     flush(out);
     i32 r = sum.adopted ? runqueue(s, scratch) : 1;
     closesession(s, scratch);

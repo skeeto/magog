@@ -402,6 +402,30 @@ static void test_adopt(Test *t)
     }
 }
 
+// Wing Commander II's 35th Anniversary Edition: its !Temp paths pass
+// 240 characters, its placed ones don't.
+static void test_longpath(Test *t)
+{
+    Arena  a = t->perm;
+    Str    g = "wing_commander_ii_vengeance_of_the_kilrathi_35th_anniversary_edition_base";
+    Member m = {};
+    m.rec.file  = "setup_wing_commandertm_ii_vengeance_of_the_kilrathi_35th_anniversary_edition_v1.0_(95103).exe";
+    m.rec.item  = 12;
+    Item   it = {};
+    it.folder = g;
+    it.slug   = g;
+    LongPath p = longestpath(&a, "G:/gog", &it, &m, PATH_BUDGET);
+    expect(t, "longpath fits", p.path.data ? p.path : Str("fits"), "fits");
+    p = longestpath(&a, "G:/gog", &it, &m, 180);
+    expect(t, "longpath budget", istr(&a, p.limit), "180");
+    Buf b(&a);
+    for (i32 i = 0; i < 400; i++) putbyte(&b, 'x');  // past safename's
+    it.folder = it.slug = finish(&b);
+    m.rec.file = concat(&a, takehead(it.slug, 200), ".exe");
+    p = longestpath(&a, "G:/gog", &it, &m, 1<<20);
+    expect(t, "longpath temp", istr(&a, p.limit), istr(&a, TEMP_BUDGET));
+}
+
 static void test_bytesleft(Test *t)
 {
     Arena  a = t->perm;
