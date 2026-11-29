@@ -216,7 +216,8 @@ static Picked pick(App *app, Arena *perm, View *v, Slice<Str> sels)
         Arena t  = *perm;
         if (sel=="updates" || sel=="missing" || sel=="all") {
             i32 view = sel=="updates" ? VIEW_UPDATES : sel=="missing" ? VIEW_MISSING : VIEW_ALL;
-            Slice<i32> games = viewgames(&t, v, view, "", SORT_TITLE, 0);
+            // In perm, not t: the pushes below allocate from perm
+            Slice<i32> games = viewgames(perm, v, view, "", SORT_TITLE, 0);
             for (iz g = 0; g < games.len; g++) {
                 for (i32 si = v->setbeg[games[g]]; si < v->setbeg[games[g]+1]; si++) {
                     u8  c  = v->setcat[si];
@@ -293,6 +294,7 @@ static AddSum addsums(AddSum a, AddSum b)
     a.files      += b.files;
     a.bytes      += b.bytes;
     a.checks     += b.checks;
+    a.outside    += b.outside;
     a.queued     += b.queued;
     a.galaxy     += b.galaxy;
     a.unresolved += b.unresolved;
@@ -322,6 +324,12 @@ static void printskipped(Out *o, AddSum s, iz budget)
         print(o, (i64)s.guessed);
         print(o, s.guessed==1 ? Str(" set") : Str(" sets"));
         print(o, " of a game whose folder may be a stray one (run: magog alias)\n");
+    }
+    if (s.outside) {
+        print(o, "    skipped ");
+        print(o, (i64)s.outside);
+        print(o, s.outside==1 ? Str(" set") : Str(" sets"));
+        print(o, " in game folders magog may not change (run: magog allow)\n");
     }
     if (s.toolong) {
         print(o, "    refused ");
@@ -353,9 +361,14 @@ static void reportitems(Session *s, Map<i32> **shown, Arena *a)
     Out *o = s->app->out;
     for (iz i = 0; i < s->q->items.len; i++) {
         Item *it  = s->q->items.data + i;
-        Buf   kb(a);
+        Arena u   = *a;  // a key is kept only when new: this runs often
+        Buf   kb(&u, 24);
         print(&kb, it->id);
-        i32  *was = upsert(shown, finish(&kb), a);
+        Str   key = finish(&kb);
+        i32  *was = upsert(shown, key, 0);
+        if (!was) {
+            was = upsert(shown, clone(a, key), a);
+        }
         if (*was == it->state+1) {
             continue;
         }
@@ -445,7 +458,7 @@ static i32 runqueue(Session *s, Arena scratch)
     Arena      mem = carve(&scratch, (iz)4<<20);
     Map<i32>  *shown = 0;
     for (iz i = 0; i < q->items.len; i++) {
-        Buf kb(&mem);
+        Buf kb(&mem, 24);
         print(&kb, q->items[i].id);
         *upsert(&shown, finish(&kb), &mem) = q->items[i].state + 1;  // old news
     }
@@ -460,7 +473,7 @@ static i32 runqueue(Session *s, Arena scratch)
         queuefeed(q);
         reportitems(s, &shown, &mem);
         if (!q->t.pending) {
-            i64 at = queuewake(q);
+            i64 at = queuewake(q, 0);  // not for a held sweep: next time
             if (!at) {
                 break;
             }
@@ -521,6 +534,17 @@ static i32 runqueue(Session *s, Arena scratch)
             print(o, q->paused ? Str(" paused") : Str(" waiting"));
         }
         putbyte(o, '\n');
+        i64 held = 0;
+        for (iz i = 0; i < q->leftover.len; i++) {
+            held += q->leftover[i].due && q->leftover[i].heldtill>os_time(os);
+        }
+        if (held) {
+            print(o, "    ");
+            print(o, held);
+            print(o, held==1 ? Str(" empty folder waits") : Str(" empty folders wait"));
+            print(o, " for Galaxy to close: the next run removes ");
+            print(o, held==1 ? Str("it\n") : Str("them\n"));
+        }
     }
     flush(o);
     return stopped || failed || waiting;
@@ -605,12 +629,19 @@ static i32 cmdplan(App *app, Arena scratch, Opts *o)
     i64    now    = os_time(app->os);
     AddSum sum    = {};
     i64    moved  = 0;
+    i64    maybe  = 0;  // checked parts, fetched only if they differ
     i32    items  = 0;
+    Arena  keep   = carve(&scratch, 1<<14);  // the longest path outlives t
     for (i32 pass = 0; pass < 2; pass++) {
         Slice<i32> sets = pass ? p.exact : p.sets;
         for (iz i = 0; i < sets.len; i++) {
-            Arena t  = scratch;
-            Item  it = planitem(&t, v, sets[i], pass, 0, now, &sum, s->q->next+items, budget);
+            Arena t       = scratch;
+            u8   *prior   = sum.longest.data;
+            Item  it      = planitem(&t, s->fs, v, sets[i], pass, 0, now, &sum, s->q->next+items, budget);
+            if (sum.longest.data != prior) {
+                Arena k = keep;  // only the latest is kept
+                sum.longest = clone(&k, sum.longest);
+            }
             if (!it.members.len) {
                 continue;
             }
@@ -646,6 +677,7 @@ static i32 cmdplan(App *app, Arena scratch, Opts *o)
                 sum.files += !m->check;
                 sum.bytes += m->check ? 0 : m->rec.bytes;
                 sum.checks += m->check;
+                maybe      += m->check ? m->rec.bytes : 0;
             }
         }
     }
@@ -653,9 +685,14 @@ static i32 cmdplan(App *app, Arena scratch, Opts *o)
     print(out, (i64)items);
     print(out, items==1 ? Str(" item, ") : Str(" items, "));
     print(out, (i64)sum.files);
-    print(out, " files, ");
+    print(out, sum.files==1 ? Str(" file, ") : Str(" files, "));
     printsize(out, sum.bytes);
     print(out, " added");
+    if (maybe) {
+        print(out, " (up to ");
+        printsize(out, maybe);
+        print(out, " more if checked parts differ)");
+    }
     if (moved) {
         print(out, ", ");
         printsize(out, moved);
@@ -668,6 +705,8 @@ static i32 cmdplan(App *app, Arena scratch, Opts *o)
         print(out, " free");
         if (sum.bytes > avail-SPACE_MARGIN) {
             print(out, " (not enough)");
+        } else if (sum.bytes+maybe > avail-SPACE_MARGIN) {
+            print(out, " (not enough if checked parts differ)");
         }
     }
     putbyte(out, '\n');
@@ -773,8 +812,8 @@ static i32 cmdqueue(App *app, Arena scratch, Opts *o)
             for (;;) {
                 queuefeed(q);
                 Item *it = itembyid(q, id.val);
-                if (!it || (!it->removing && !q->t.pending)) {
-                    break;  // gone, or blocked saying why
+                if (!it ? !q->sweep : (!it->removing && !q->t.pending)) {
+                    break;  // gone and its folders swept, or blocked saying why
                 }
                 enginepump(s->e, 100);
             }
@@ -1188,6 +1227,9 @@ static i32 cmdallow(App *app, Arena scratch, Opts *o)
     print(out, " of its ");
     print(out, (i64)dirs);
     print(out, " folders are games in your library.\n");
+    if (!o->args.len && lc->limited) {
+        print(out, "Every game folder may change, not only those allowed so far.\n");
+    }
     if (o->args.len) {
         print(out, "Only these game folders may change:");
         for (iz i = 0; i < o->args.len; i++) {
@@ -1208,12 +1250,17 @@ static i32 cmdallow(App *app, Arena scratch, Opts *o)
     }
     lc->rootid   = ac.rootid;
     lc->writable = 1;
-    if (o->args.len) {
-        lc->allow   = {};
-        lc->limited = 1;
-        for (iz i = 0; i < o->args.len; i++) {
-            lc->allow = push(&scratch, lc->allow, o->args[i]);
+    for (iz i = 0; i < o->args.len; i++) {
+        if (!safename(o->args[i])) {
+            complain(app, "not a game folder's name: ", o->args[i]);
+            closesession(s, scratch);
+            return 1;
         }
+    }
+    lc->allow   = {};
+    lc->limited = o->args.len > 0;
+    for (iz i = 0; i < o->args.len; i++) {
+        lc->allow = push(&scratch, lc->allow, o->args[i]);
     }
     b32 ok = saveconfig(app, scratch, s->cfg);
     print(out, ok ? Str("Allowed.\n") : Str("Could not save config.json.\n"));
@@ -1252,8 +1299,9 @@ static void printstrays(Out *out, Arena scratch, Library *lib, Scan *scan)
             Game *g = &lib->games[gu->game];
             print(out, "  holds files of ");
             print(out, g->title);
-            print(out, " (no new folder is made for it until you answer)\n"
-                       "        magog alias ");
+            print(out, scan->games[gu->game].folder ? Str("\n") :
+                       Str(" (no new folder is made for it until you answer)\n"));
+            print(out, "        magog alias ");
             print(out, folder);
             putbyte(out, ' ');
             print(out, g->slug);

@@ -42,6 +42,10 @@ enum : i32 {
     JOB_TRASH,     // fs, s[0] relative path, s[1] its game folder, n[0]
                    //   and n[1] its volume and index, n[2] 1 to delete
                    //   for good: status TRASH_*, or -1 refused (err)
+    JOB_SWEEP,     // fs, s[0] folders magog made, one per line: remove
+                   //   those empty, innermost first, unless Galaxy runs
+                   //   (err, n[0] 1); data: those still there, one per
+                   //   line; not ok if one was refused
 };
 
 enum : i32 {
@@ -263,6 +267,82 @@ static void jobtrash(Worker *w, Arena *a, JobSpec *j, JobOut *o)
     o->ok = o->status == TRASH_OK;
 }
 
+// JOB_SWEEP: fs, s[0] folders, one per line, all in game folder s[1],
+// s[2] what magog owns there; each line of s[0] is the identity magog
+// recorded when it made the folder (or nothing), a tab, then its path.
+// Remove the empty ones, innermost first: a folder's path is longer than
+// its parent's. safefs removes only paths magog made, and a folder there
+// now that isn't the one magog made is someone else's (Galaxy may have
+// made it anew, to download into): never removed, nor listed as left.
+// While Galaxy runs, held (n[0] set) if the folder's !Temp holds anything
+// magog doesn't own, as for any write there, or if a folder's identity
+// was never recorded. data: the listed folders still there.
+static void jobsweep(Worker *w, Arena *a, JobSpec *j, JobOut *o)
+{
+    Os *os  = w->e->app->os;
+    Fs  fs  = *j->fs;
+    fs.err  = 0;
+    Str why = galaxygate(os, a, fs.root, j->s[1], j->s[2], 0);
+    if (why.data) {
+        o->err  = why;
+        o->n[0] = 1;
+        return;
+    }
+    Arena t = carve(a, 1<<20);
+    Slice<Str>    ds  = {};
+    Slice<FileId> ids = {};
+    b32           unknown = 0;
+    for (Str rest = j->s[0]; rest.len;) {
+        Cut c = cut(rest, '\n');
+        rest  = c.tail;
+        Cut e = cut(c.head, '\t');
+        if (e.ok && e.tail.len) {
+            FileId id = parseid(e.head);
+            ds      = push(a, ds, e.tail);
+            ids     = push(a, ids, id);
+            unknown |= !id.ok;
+        }
+    }
+    Str exe = unknown ? galaxyrunning(os, t) : Str{};
+    if (exe.data) {
+        o->err  = concat(a, concat(a, "waiting for Galaxy to close (", exe), " is running)");
+        o->n[0] = 1;
+        return;
+    }
+    for (iz i = 1; i < ds.len; i++) {
+        for (iz k = i; k>0 && ds[k].len>ds[k-1].len; k--) {
+            Str    s = ds[k];  ds[k]  = ds[k-1];  ds[k-1]  = s;
+            FileId d = ids[k]; ids[k] = ids[k-1]; ids[k-1] = d;
+        }
+    }
+    Buf b(a);
+    b32 failed = 0;
+    for (iz i = 0; i < ds.len; i++) {
+        Arena u   = t;
+        Str   abs = concat(&u, concat(&u, fs.root, "/"), ds[i]);
+        FileId at = os_fileid(os, u, abs);
+        if (ids[i].ok && at.ok && !sameid(at, ids[i])) {
+            continue;  // made anew by someone else: theirs
+        }
+        Stat  st  = os_stat(os, u, abs);
+        if (st.exists && st.isdir && !os_list(os, &u, abs)) {
+            if (faultat(fs.faults, "sweep") == "exit") {
+                os_exit(os, 3);
+            }
+            // Empty, so only a refusal (read-only, not allowed) or the
+            // OS fails it: kept, to try again
+            failed |= !fsrmdir(&fs, u, ds[i]);
+        }
+        if (os_stat(os, u, abs).exists) {
+            print(&b, ds[i]);
+            putbyte(&b, '\n');
+        }
+    }
+    o->data = finish(&b);
+    o->ok   = !failed;
+    o->err  = failed ? Str{"a leftover folder could not be removed"} : Str{};
+}
+
 static void jobscan(Worker *w, Arena *a, JobSpec *j, JobOut *o)
 {
     Snapshot *lib = j->ref;
@@ -372,6 +452,7 @@ static JobOut runjob(Worker *w, Arena *a, JobSpec *j)
     case JOB_ADOPT:   jobadopt(w, a, j, &o);   break;
     case JOB_TRASHSTAT:jobtrashstat(w, a, j, &o);break;
     case JOB_TRASH:   jobtrash(w, a, j, &o);   break;
+    case JOB_SWEEP:   jobsweep(w, a, j, &o);   break;
     case JOB_LOGIN:
         o.err = tokenlogin(app, *a, j->s[0]);
         o.err = o.err.data ? o.err : Str{};

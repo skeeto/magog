@@ -875,18 +875,30 @@ static Plan fzplan(Finalizer *f, b32 rmdirs, Str *err)
     }
 
     if (rmdirs) {
-        // Only what this item's fetches made, innermost first
-        Slice<Str> made = {};
+        // Only what this item's fetches made, innermost first: a folder's
+        // path is longer than its parent's
+        Slice<Str>    made = {};
+        Slice<FileId> ids  = {};
         for (iz i = 0; i < it->members.len; i++) {
-            Slice<Str> d = it->members[i].rec.dirs;
-            for (iz k = 0; k < d.len; k++) {
+            Rec *r = &it->members[i].rec;
+            for (iz k = 0; k < r->dirs.len; k++) {
+                Str d   = r->dirs[k];
                 b32 dup = 0;
-                for (iz q = 0; q < made.len; q++) dup |= made[q] == d[k];
-                if (!dup && d[k]!=folder) made = push(a, made, d[k]);
+                for (iz q = 0; q < made.len; q++) dup |= made[q] == d;
+                if (!dup && d!=folder) {
+                    made = push(a, made, d);
+                    ids  = push(a, ids, k<r->dirids.len ? r->dirids[k] : FileId{});
+                }
             }
         }
-        for (iz i = made.len-1; i >= 0; i--) {
-            fzstep(&p, a, STEP_RMDIR, made[i], {}, {}, -1);
+        for (iz i = 1; i < made.len; i++) {
+            for (iz k = i; k>0 && made[k].len>made[k-1].len; k--) {
+                Str    s = made[k]; made[k] = made[k-1]; made[k-1] = s;
+                FileId d = ids[k];  ids[k]  = ids[k-1];  ids[k-1]  = d;
+            }
+        }
+        for (iz i = 0; i < made.len; i++) {
+            fzstep(&p, a, STEP_RMDIR, made[i], {}, ids[i], -1);
         }
     }
     p.ok = 1;
@@ -911,8 +923,9 @@ static i32 fzrun(Finalizer *f, Step *s, Str *err)
         return fsmkdir(fs, t, s->from) ? RUN_OK : RUN_FAILED;
     case STEP_RMDIR: {
         FileId d = fzid(f, s->from);
-        if (!d.ok || os_list(os, &t, rootpath(&t, fs, s->from))) {
-            return RUN_OK;  // gone, or still in use: left alone
+        if (!d.ok || (s->id.ok && !sameid(d, s->id)) ||
+                os_list(os, &t, rootpath(&t, fs, s->from))) {
+            return RUN_OK;  // gone, someone else's anew, or in use: left alone
         }
         fsrmdir(fs, t, s->from);  // not this plan's: left alone too
         return RUN_OK;
@@ -1166,7 +1179,28 @@ static void jobreconcile(Worker *w, Arena *a, JobSpec *j, JobOut *o)
             }
         }
 
-        if (hasstaged) {
+        // Finished by another program and placed whole: Galaxy resumes
+        // magog's partial in place and moves it into the game folder.
+        // Hashed against GOG's MD5 (JOB_CHECK) before it counts.
+        b32 placed = 0;
+        if (!hasstaged && !haspart && (r->part.ok || r->staged.ok)) {
+            Str    fin  = concat(&t, concat(&t, it.folder, "/"), r->file);
+            FileId atfn = os_fileid(os, t, rootpath(&t, &fs, fin));
+            placed = !atfn.isdir && !atfn.reparse && atfn.size==r->bytes &&
+                     (sameid(atfn, r->part) || sameid(atfn, r->staged));
+        }
+
+        if (placed) {
+            if (hasstate) {
+                Str at = sameid(atst, r->statefile) ? st : stemp;
+                fsremove(&fs, t, at, r->statefile);
+            }
+            r->part      = r->staged = r->statefile = {};
+            r->chunkmd5s = {};
+            m->state     = M_TODO;
+            m->check     = 1;
+            m->note      = "finished by another program: checking it";
+        } else if (hasstaged) {
             if (hasstate) {
                 Str at = sameid(atst, r->statefile) ? st : stemp;
                 fsremove(&fs, t, at, r->statefile);

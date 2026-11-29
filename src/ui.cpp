@@ -28,6 +28,7 @@ static b32        writable(Gui *);
 static void       notice(Gui *, Str, i32);
 static void       openaction(Gui *, Slice<i32>);
 static void       openallow(Gui *);
+static Str        allowsummary(Gui *, Arena *);
 static void       openconfirm(Gui *, Slice<i32>, b32);
 static Slice<i32> rowsets(Gui *, Arena *, Row *);
 static Slice<i32> rowgalaxy(Gui *, Arena *, Row *);
@@ -163,6 +164,14 @@ static ActionSum selectionsum(Gui *g, Slice<i32> games)
     return r;
 }
 
+// Whether the view's action takes the checked sets: always where there
+// is nothing else to take, and in Updates and Missing once any is.
+static b32 byselection(Gui *g, Slice<i32> games)
+{
+    return g->tab==VIEW_DOWNLOADED || g->tab==VIEW_ALL ||
+           (g->tab!=VIEW_OLD && selectionsum(g, games).sets>0);
+}
+
 
 // Drawing pieces
 
@@ -209,6 +218,24 @@ static b32 primarybutton(Gui *g, char *label, b32 enabled)
     b32 r = ImGui::Button(label);
     ImGui::PopStyleColor(4);
     ImGui::EndDisabled();
+    return r;
+}
+
+// A square button of one icon, its ink centered: a Codicon's advance
+// and baseline, which a text label is placed by, don't center it.
+static b32 iconbutton(char const *id, char const *glyph, f32 side)
+{
+    b32    r  = ImGui::Button(id, ImVec2(side, side));
+    ImVec2 lo = ImGui::GetItemRectMin();
+    ImVec2 hi = ImGui::GetItemRectMax();
+    u32    cp = 0;
+    ImTextCharFromUtf8(&cp, glyph, 0);
+    ImFontGlyph *gl = ImGui::GetFontBaked()->FindGlyph((ImWchar)cp);
+    if (gl) {
+        f32 x = __builtin_floorf((lo.x+hi.x)/2 - (gl->X0+gl->X1)/2 + 0.5f);
+        f32 y = __builtin_floorf((lo.y+hi.y)/2 - (gl->Y0+gl->Y1)/2 + 0.5f);
+        ImGui::GetWindowDrawList()->AddText(ImVec2(x, y), ImGui::GetColorU32(ImGuiCol_Text), glyph);
+    }
     return r;
 }
 
@@ -280,7 +307,7 @@ static void uicheckroot(Gui *g)
     Str data   = slashes(foldcase(&a, g->app->datadir));
     Str froot  = slashes(foldcase(&a, root));
     if (root.len > ROOT_BYTES) {
-        g->rooterr = "This folder's path is too long for magog: choose another.";
+        g->rooterr = "This folder's path is too long for Magog: choose another.";
     } else if (!os_stat(g->os, a, root).isdir) {
         Buf b(&g->perm, 64 + root.len);
         print(&b, root);
@@ -290,7 +317,7 @@ static void uicheckroot(Gui *g)
         g->rooterr = "This folder is a test fixture: open it with --fixture.";
     } else if (startswith(data, froot) && (data.len==froot.len ||
                data[froot.len]=='/' || froot[froot.len-1]=='/')) {
-        g->rooterr = "magog's data folder is inside this folder: choose another.";
+        g->rooterr = "Magog's data folder is inside this folder: choose another.";
     }
     g->freebytes = g->rooterr.len ? -1 : os_diskfree(g->os, a, root);
 }
@@ -368,10 +395,10 @@ static void uisignin(Gui *g)
     text("Sign in to GOG");
     ImGui::PopFont();
     ImGui::Spacing();
-    text("magog reads your GOG library to compare it with the installers "
+    text("Magog reads your GOG library to compare it with the installers "
          "you have downloaded. GOG's sign-in page opens in your browser. "
          "Once signed in, GOG shows a blank page: copy its address from "
-         "the address bar, and magog notices it on the clipboard.");
+         "the address bar, and Magog notices it on the clipboard.");
     ImGui::Spacing();
     if (primarybutton(g, (char *)ICON_SIGNIN "  Open GOG's sign-in page", !g->loggingin)) {
         g->signerr = {};
@@ -446,7 +473,7 @@ static void uisetup(Gui *g)
     ImGui::PopFont();
     ImGui::Spacing();
     text("Choose the folder that holds your GOG installers, one folder "
-         "per game. magog only reads it until you allow changes.");
+         "per game. Magog only reads it until you allow changes.");
     ImGui::Spacing();
     if (primarybutton(g, (char *)ICON_FOLDER "  Choose folder\xe2\x80\xa6", !g->picking)) {
         pickfolder(g);
@@ -661,14 +688,14 @@ static Str actionlabel(Gui *g, Slice<i32> games, b32 *enabled)
     Arena *a = &g->frame;
     Buf    b(a, 128);
     *enabled = 0;
-    if (g->tab == VIEW_UPDATES) {
+    if (g->tab==VIEW_UPDATES && !byselection(g, games)) {
         ActionSum s = actionsum(&g->view, games, VIEW_UPDATES);
         print(&b, ICON_DOWNLOAD "  Update all \xc2\xb7 ");
         print(&b, (i64)s.sets);
         print(&b, s.sets==1 ? Str(" set \xc2\xb7 ") : Str(" sets \xc2\xb7 "));
         printsize(&b, s.bytes);
         *enabled = s.sets > 0;
-    } else if (g->tab == VIEW_MISSING) {
+    } else if (g->tab==VIEW_MISSING && !byselection(g, games)) {
         ActionSum s = actionsum(&g->view, games, VIEW_MISSING);
         print(&b, ICON_DOWNLOAD "  Download all missing \xc2\xb7 ");
         print(&b, (i64)s.games);
@@ -711,7 +738,7 @@ static void uitoolbar(Gui *g, Slice<i32> games)
         }
         ImGui::EndDisabled();
         tooltip(!g->signedin ? Str("Sign in to sync")
-                : g->lock<0 ? Str("Another magog holds engine.lock: magog sync is running")
+                : g->lock<0 ? Str("Another Magog holds engine.lock: magog sync is running")
                 : Str("Fetch the library from GOG (F5)"));
     }
     ImGui::SameLine();
@@ -724,6 +751,15 @@ static void uitoolbar(Gui *g, Slice<i32> games)
         tooltip(g->tab==VIEW_OLD ? Str("Check with GOG, then confirm (Ctrl+D)")
                 : writable(g) ? Str("Confirm, then download (Ctrl+D)")
                 : Str("Read-only: shows what it would do (Ctrl+D)"));
+        if (g->tab!=VIEW_OLD && selectionsum(g, games).sets) {
+            ImGui::SameLine();
+            if (ImGui::Button("Clear")) {
+                for (iz i = 0; i < games.len; i++) {
+                    selectgame(g, games[i], 0);
+                }
+            }
+            tooltip("Uncheck everything in this view");
+        }
     }
     if (queuepausable(g->q)) {
         ImGui::SameLine();
@@ -754,14 +790,13 @@ static void uitoolbar(Gui *g, Slice<i32> games)
     b32 filtered = g->filter.patches || g->filter.os[OS_MAC] || g->filter.os[OS_LINUX] ||
                    !g->filter.os[OS_WINDOWS] || !g->filter.installers || !g->filter.dlc ||
                    !g->filter.extras || !g->filter.hidden || g->filter.showignored;
-    if (ImGui::Button(filtered ? ICON_FILTERON "##filter" : ICON_FILTER "##filter",
-                      ImVec2(bw, bw))) {
+    if (iconbutton("##filter", filtered ? ICON_FILTERON : ICON_FILTER, bw)) {
         ImGui::OpenPopup("filter");
     }
     tooltip("Filter");
     uifilter(g);
     ImGui::SameLine();
-    if (ImGui::Button(ICON_GEAR "##settings", ImVec2(bw, bw))) {
+    if (iconbutton("##settings", ICON_GEAR, bw)) {
         g->settings = 1;
     }
     tooltip("Settings");
@@ -901,7 +936,7 @@ static void uibanner(Gui *g)
     ImGui::SetCursorScreenPos(ImVec2(p.x+px(g, 8), p.y+px(g, 3)));
     ImGui::AlignTextToFramePadding();
     Arena a = g->frame;
-    Str   s = concat(&a, ICON_LOCK "  Read-only: magog won't change ",
+    Str   s = concat(&a, ICON_LOCK "  Read-only: Magog won't change ",
                      concat(&a, g->root, "."));
     text(s);
     ImGui::SameLine(w - px(g, 130));
@@ -1310,7 +1345,7 @@ static void oldrow(Gui *g, Row *r)
     if (o->suspect) {
         ImGui::SameLine();
         pill(g, "Suspect", TONE_BAD);
-        tooltip("A sparse file, not a whole installer: magog never offers to recycle it");
+        tooltip("A sparse file, not a whole installer: Magog never offers to recycle it");
     }
     ImGui::TableSetColumnIndex(COL_FETCH);
     vcenter(g, ImGui::GetTextLineHeight());
@@ -1327,7 +1362,7 @@ static void oldrow(Gui *g, Row *r)
 static void setalias(Gui *g, Str folder, i64 game)
 {
     if (g->lock<0 || g->config.err.len || !g->root.len) {
-        notice(g, "Another magog holds the data folder: try again later.", TONE_AMBER);
+        notice(g, "Another Magog holds the data folder: try again later.", TONE_AMBER);
         return;
     }
     if (game) {
@@ -1338,7 +1373,7 @@ static void setalias(Gui *g, Str folder, i64 game)
             if (d->isdir && equalfold(d->name, folder)) e = d;
         }
         if (!e || e->reparse || !safename(e->name)) {
-            notice(g, "That folder is a link or an unusual name: magog won't use it.", TONE_BAD);
+            notice(g, "That folder is a link or an unusual name: Magog won't use it.", TONE_BAD);
             return;
         }
         folder = e->name;
@@ -1498,7 +1533,7 @@ static void rowmenu(Gui *g, Row *r)
     Slice<i32> galaxy = rowgalaxy(g, a, r);
     if (galaxy.len) {
         ImGui::BeginDisabled(!g->q || g->lock<0 || g->adoptdlg);
-        if (ImGui::MenuItem(ICON_GALAXY "  Continue in magog\xe2\x80\xa6")) {
+        if (ImGui::MenuItem(ICON_GALAXY "  Continue in Magog\xe2\x80\xa6")) {
             openadopt(g, galaxy);
         }
         ImGui::EndDisabled();
@@ -1537,6 +1572,7 @@ static void uitable(Gui *g, Slice<i32> games)
 
     ImGuiTableFlags flags = ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable |
                             ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingFixedFit |
+                            ImGuiTableFlags_PadOuterX |
                             (g->tab!=VIEW_OLD ? ImGuiTableFlags_Sortable : 0);
     // The window doesn't scroll: the status bar, then the transfers
     // panel, then the table share the height, and the panel gives way
@@ -1622,18 +1658,24 @@ static void uitable(Gui *g, Slice<i32> games)
         if (name.len) {
             ImGui::PushID((char *)name.data, (char *)name.data+name.len);
         }
-        // The whole row, behind its cells: the context menu and a click
+        // The whole row, behind its cells: the context menu and a click.
+        // Its hover is the row's background, under the table's lines.
         ImGui::TableSetColumnIndex(COL_TITLE);
         ImVec2 at = ImGui::GetCursorPos();
         ImGui::PushStyleColor(ImGuiCol_Header, 0);
-        ImGui::PushStyleColor(ImGuiCol_HeaderHovered, g->pal->hover);
-        ImGui::PushStyleColor(ImGuiCol_HeaderActive, g->pal->press);
+        ImGui::PushStyleColor(ImGuiCol_HeaderHovered, 0);
+        ImGui::PushStyleColor(ImGuiCol_HeaderActive, 0);
         ImGui::SetNextItemAllowOverlap();
         f32 inner = h - 2*ImGui::GetStyle().CellPadding.y;
         if (ImGui::Selectable("##row", false, ImGuiSelectableFlags_SpanAllColumns, ImVec2(0, inner))) {
             g->cursor = (i32)i;
         }
         ImGui::PopStyleColor(3);
+        if (ImGui::IsItemActive()) {
+            ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, g->pal->press);
+        } else if (ImGui::IsItemHovered()) {
+            ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, g->pal->hover);
+        }
         rowmenu(g, r);
         ImGui::SetCursorPos(at);
         switch (r->kind) {
@@ -1751,7 +1793,7 @@ static void notice(Gui *g, Str s, i32 tone)
 static Slice<i32> actionsets(Gui *g, Arena *a, Slice<i32> games)
 {
     View      *v   = &g->view;
-    b32        sel = g->tab==VIEW_DOWNLOADED || g->tab==VIEW_ALL;
+    b32        sel = byselection(g, games);
     Slice<i32> r   = {};
     for (iz i = 0; i < games.len; i++) {
         i32 gi = games[i];
@@ -1778,7 +1820,7 @@ static ConfirmPlan *planconfirm(Gui *g, Arena *a, Slice<i32> sets, b32 anyfile)
     i32          added  = 0;  // new items: queueadd numbers only these
     Slice<Item>  planned = {};  // queueadd sees each before the next
     for (iz i = 0; i < sets.len; i++) {
-        Item it = planitem(a, v, sets[i], anyfile, 0, now, &p->sum, g->q->next+added, budget);
+        Item it = planitem(a, g->fs, v, sets[i], anyfile, 0, now, &p->sum, g->q->next+added, budget);
         FileSet *s = &lib->sets[sets[i]];
         i64      id = lib->games[s->game].id;
         Item    *have = finditem(g->q, id, s->key, 0);
@@ -2420,13 +2462,12 @@ static void uixfers(Gui *g)
     ImGui::PopStyleColor();
     ImGui::SameLine();
     ImGui::AlignTextToFramePadding();
-    ImGui::PushFont(g->fonts.mono, 0);
+    text("Transfers");
+    ImGui::SameLine();
     Buf hb(&a, 256);
-    print(&hb, "==> Transfers");
     if (q->paused) {
-        print(&hb, "  paused");
+        print(&hb, "paused \xc2\xb7 ");
     }
-    print(&hb, "  ");
     print(&hb, (i64)fetching);
     print(&hb, " active");
     if (count[G_NEEDS]) {
@@ -2451,8 +2492,7 @@ static void uixfers(Gui *g)
         printspan(&hb, left/g->rate);
         print(&hb, " left");
     }
-    text(finish(&hb));
-    ImGui::PopFont();
+    textcolor(finish(&hb), g->pal->dim);
     ImGui::SameLine(w - px(g, 230));
     if (queuepausable(q)) {
         if (ImGui::SmallButton(q->paused ? ICON_PLAY " Resume all" : ICON_PAUSE " Pause all")) {
@@ -2808,7 +2848,7 @@ static void uialias(Gui *g)
     Library *lib = v->lib;
     ImGui::PushTextWrapPos(0);
     text(concat(&a, concat(&a, "Which game is the folder ", g->aliasfolder), " for?"));
-    textcolor("magog then counts its files as the game's. If the game has no "
+    textcolor("Magog then counts its files as the game's. If the game has no "
               "folder of its own, downloads go there; otherwise it is only "
               "scanned.", g->pal->dim);
     ImGui::PopTextWrapPos();
@@ -2859,7 +2899,7 @@ static void uiadopt(Gui *g)
         endadopt(g);  // the folder or the library changed under it
     }
     b32 open = g->adoptdlg;
-    if (!beginmodal(g, (char *)"Continue in magog###adopt", &open, 680, 1)) {
+    if (!beginmodal(g, (char *)"Continue in Magog###adopt", &open, 680, 1)) {
         return;
     }
     if (!open) {
@@ -2873,7 +2913,7 @@ static void uiadopt(Gui *g)
     b32        done = looksdone(q);
     i32        can  = 0;
     ImGui::PushTextWrapPos(0);
-    text("Galaxy started these downloads. magog can continue them, keeping every chunk "
+    text("Galaxy started these downloads. Magog can continue them, keeping every chunk "
          "that matches GOG's checksums, while Galaxy stays closed. Until then nothing "
          "changes, and Galaxy can still finish them itself.");
     if (!done) {
@@ -2929,7 +2969,7 @@ static void uiadopt(Gui *g)
     Buf b(&a, 64);
     print(&b, "Continue ");
     print(&b, (i64)can);
-    print(&b, " in magog");
+    print(&b, " in Magog");
     if (primarybutton(g, z(g, finish(&b)), done && can>0 && writable(g))) {
         Slice<i32> sets = {};
         for (iz i = 0; i < q->looks.len; i++) {
@@ -2945,7 +2985,12 @@ static void uiadopt(Gui *g)
             print(&c, "Continuing ");
             print(&c, (i64)sum.adopted);
             print(&c, sum.adopted==1 ? Str(" download from Galaxy") : Str(" downloads from Galaxy"));
-            notice(g, finish(&c), sum.adopted ? TONE_OK : TONE_AMBER);
+            if (sum.outside) {
+                print(&c, "; ");
+                print(&c, (i64)sum.outside);
+                print(&c, " skipped: not on the allowlist (Settings)");
+            }
+            notice(g, finish(&c), sum.adopted&&!sum.outside ? TONE_OK : TONE_AMBER);
         }
         release(g->adoptlib);
         g->adoptlib = 0;
@@ -3018,9 +3063,9 @@ static void uitrash(Gui *g)
     Arena a = g->frame;
     ImGui::PushTextWrapPos(0);
     if (t->stage < TR_READY) {
-        text(t->del ? Str("Before deleting anything, magog checks these files' games with GOG "
+        text(t->del ? Str("Before deleting anything, Magog checks these files' games with GOG "
                           "again and scans the folder, so each verdict still holds.")
-                    : Str("Before recycling anything, magog checks these files' games with GOG "
+                    : Str("Before recycling anything, Magog checks these files' games with GOG "
                           "again and scans the folder, so each verdict still holds."));
         textcolor(t->stage==TR_SYNC ? Str("Checking with GOG\xe2\x80\xa6")
                                     : Str("Scanning the folder\xe2\x80\xa6"), g->pal->dim);
@@ -3085,7 +3130,7 @@ static void uitrash(Gui *g)
             printsize(&c, p->bin.used);
             print(&c, " of ");
             printsize(&c, p->bin.capacity);
-            print(&c, " used. magog recycles only what fits, so Windows never erases "
+            print(&c, " used. Magog recycles only what fits, so Windows never erases "
                       "older items to make room.");
         }
         textcolor(finish(&c), p->binwhy.data ? g->pal->tone[TONE_AMBER] : g->pal->dim);
@@ -3183,13 +3228,18 @@ static void uiallow(Gui *g)
     AllowCheck *ac = &g->allow;
     b32         on = writable(g);
     ImGui::PushTextWrapPos(0);
-    text(concat(&a, on ? Str("magog may change ") : Str("Allowing changes to "),
-                concat(&a, g->root, on ? Str(". It may:") : Str(" lets magog:"))));
+    text(concat(&a, on ? Str("Magog may change ") : Str("Allowing changes to "),
+                concat(&a, g->root, on ? Str(". It may:") : Str(" lets Magog:"))));
     text("  \xe2\x80\xa2 create game folders, and !Temp inside them for downloads");
     text("  \xe2\x80\xa2 place finished downloads in their game's folder");
     text("  \xe2\x80\xa2 move a file a download replaces into old/<date>/ in its game folder");
     text("It never replaces your files. It recycles or deletes old installers only "
          "when you ask, after a confirmation that lists them.");
+    Str only = on ? allowsummary(g, &a) : Str{};
+    if (only.len) {
+        ImGui::Spacing();
+        textcolor(only, g->pal->tone[TONE_AMBER]);
+    }
     if (!on) {
         ImGui::Spacing();
         Buf b(&a, 128);
@@ -3200,7 +3250,7 @@ static void uiallow(Gui *g)
         print(&b, " in your library.");
         textcolor(finish(&b), g->pal->dim);
         if (ac->why.len) {
-            textcolor(concat(&a, "magog can't change this folder, since ", concat(&a, ac->why, ".")),
+            textcolor(concat(&a, "Magog can't change this folder, since ", concat(&a, ac->why, ".")),
                       g->pal->tone[TONE_BAD]);
         } else if (ac->doubtful) {
             textcolor(ac->driveroot ? Str("That is a whole drive: is it the right folder?")
@@ -3209,7 +3259,7 @@ static void uiallow(Gui *g)
             checkbox("Yes, this is the folder with my GOG installers", &g->allowsure);
         }
         if (g->lock < 0) {
-            textcolor("Another magog is running: try again once it finishes.",
+            textcolor("Another Magog is running: try again once it finishes.",
                       g->pal->tone[TONE_AMBER]);
         }
     }
@@ -3234,6 +3284,23 @@ static void uiallow(Gui *g)
             text("Finish or remove the downloads first: they write here.");
             ImGui::EndTooltip();
         }
+        if (only.len) {
+            ImGui::SameLine();
+            ImGui::BeginDisabled(busy);
+            if (ImGui::Button("Allow every game folder")) {
+                lc->allow   = {};
+                lc->limited = 0;
+                if (!saveconfig(g->app, a, g->config)) {
+                    notice(g, "Could not save config.json.", TONE_BAD);
+                } else {
+                    notice(g, concat(&a, "Magog may now change any game folder in ", g->root), TONE_OK);
+                }
+                refreshfs(g);
+                g->allowdlg = 0;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndDisabled();
+        }
         if (stop) {
             lc->writable = 0;
             if (!saveconfig(g->app, a, g->config)) {
@@ -3252,7 +3319,7 @@ static void uiallow(Gui *g)
                 lc->writable = 0;
                 notice(g, "Could not save config.json.", TONE_BAD);
             } else {
-                notice(g, concat(&a, "magog may now change ", g->root), TONE_OK);
+                notice(g, concat(&a, "Magog may now change ", g->root), TONE_OK);
             }
             refreshfs(g);
             g->allowdlg = 0;
@@ -3326,7 +3393,7 @@ static void uiconfirm(Gui *g)
         textcolor(finish(&c), g->pal->dim);
     }
     if (!room) {
-        textcolor("Not enough free space: magog keeps 1 GB free beyond its downloads.",
+        textcolor("Not enough free space: Magog keeps 1 GB free beyond its downloads.",
                   g->pal->tone[TONE_BAD]);
     }
     if (p->sum.galaxy) {
@@ -3348,6 +3415,15 @@ static void uiconfirm(Gui *g)
         print(&c, (i64)p->sum.guessed);
         print(&c, p->sum.guessed==1 ? Str(" set is skipped: a folder that matches no game may be its game's. Confirm it in the Old files view.")
                                     : Str(" sets are skipped: folders that match no game may be their games'. Confirm them in the Old files view."));
+        textcolor(finish(&c), g->pal->tone[TONE_AMBER]);
+    }
+    if (p->sum.outside) {
+        Buf c(&a, 160);
+        print(&c, (i64)p->sum.outside);
+        print(&c, p->sum.outside==1 ? Str(" set is skipped: its game folder isn't on the allowlist. ")
+                                    : Str(" sets are skipped: their game folders aren't on the allowlist. "));
+        print(&c, allowsummary(g, &a));
+        print(&c, " Widen it with Allow changes, in Settings.");
         textcolor(finish(&c), g->pal->tone[TONE_AMBER]);
     }
     if (p->sum.blocked) {
@@ -3426,10 +3502,15 @@ static void uiconfirm(Gui *g)
                 print(&c, (i64)r.blocked);
                 print(&c, r.blocked==1 ? Str(" waits on you") : Str(" wait on you"));
             }
+            if (r.outside) {
+                print(&c, "; ");
+                print(&c, (i64)r.outside);
+                print(&c, " skipped: not on the allowlist (Settings)");
+            }
             if (r.toolong) {
                 print(&c, "; some were refused");
             }
-            notice(g, finish(&c), r.toolong||r.blocked ? TONE_AMBER : TONE_DIM);
+            notice(g, finish(&c), r.toolong||r.blocked||r.outside ? TONE_AMBER : TONE_DIM);
             g->xfersopen = 1;
             g->viewdirty = 1;
             scheddirty(&g->sched);  // the next frame pumps the queue
@@ -3443,12 +3524,12 @@ static void uiconfirm(Gui *g)
 // Closing while downloads run.
 static void uiquit(Gui *g)
 {
-    if (!beginmodal(g, (char *)"Quit magog?###quit", &g->quitdlg, 480)) {
+    if (!beginmodal(g, (char *)"Quit Magog?###quit", &g->quitdlg, 480)) {
         return;
     }
     ImGui::PushTextWrapPos(0);
     text("Downloads are running. Quitting pauses them, keeping what has "
-         "arrived; they continue the next time magog starts.");
+         "arrived; they continue the next time Magog starts.");
     ImGui::PopTextWrapPos();
     ImGui::Spacing();
     b32 dflt = ImGui::Button("Cancel");
@@ -3475,7 +3556,7 @@ static void uiwould(Gui *g, Slice<i32> games)
     View    *v   = &g->view;
     Library *lib = v->lib;
     Arena    a   = g->frame;
-    b32      sel = g->tab==VIEW_DOWNLOADED || g->tab==VIEW_ALL;
+    b32      sel = byselection(g, games);
     ActionSum s  = sel ? selectionsum(g, games) : actionsum(v, games, g->tab);
     ImGui::PushTextWrapPos(0);
     Buf b(&a, 256);
@@ -3547,6 +3628,38 @@ static void uiwould(Gui *g, Slice<i32> games)
 }
 
 // The library folder's aliases, each with Remove.
+// Which game folders an allowlist limits changes to, or null for all.
+static Str allowsummary(Gui *g, Arena *a)
+{
+    LibConfig *lc = 0;
+    for (iz i = 0; i < g->config.libs.len; i++) {
+        if (sameroot(g->config.libs[i].root, g->root)) {
+            lc = g->config.libs.data + i;
+        }
+    }
+    if (!lc || (!lc->limited && !lc->allow.len)) {
+        return {};
+    } else if (!lc->allow.len) {
+        return "No game folder may change: the allowlist is empty.";
+    }
+    Buf b(a, 256);
+    print(&b, "Only ");
+    print(&b, lc->allow.len==1 ? Str("this game folder") : Str("these game folders"));
+    print(&b, " may change: ");
+    for (iz i = 0; i < lc->allow.len; i++) {
+        if (i == 8) {
+            print(&b, ", and ");
+            print(&b, (i64)(lc->allow.len - i));
+            print(&b, " more");
+            break;
+        }
+        if (i) print(&b, ", ");
+        print(&b, lc->allow[i]);
+    }
+    print(&b, ".");
+    return finish(&b);
+}
+
 static void uisettingsaliases(Gui *g, Arena a)
 {
     Slice<Alias> as = {};
@@ -3589,6 +3702,7 @@ static void uisettings(Gui *g)
         return;
     }
     Arena a = g->frame;
+    ImGui::PushTextWrapPos(0);  // follows the window as it's resized
     ImGui::TextDisabled("Library folder");
     text(g->root.len ? g->root : Str("(none)"));
     ImGui::SameLine();
@@ -3617,8 +3731,10 @@ static void uisettings(Gui *g)
     ImGui::TextDisabled("Downloads");
     ImGui::BeginDisabled(g->lock < 0);
     i32 par = g->config.parallel ? g->config.parallel : 3;
-    ImGui::SetNextItemWidth(px(g, 200));
-    if (ImGui::SliderInt("Parallel downloads", &par, 1, XFER_MAX)) {
+    text("Parallel downloads");
+    f32 sw = ImGui::GetContentRegionAvail().x;
+    ImGui::SetNextItemWidth(sw<px(g, 240) ? sw : px(g, 240));
+    if (ImGui::SliderInt("##parallel", &par, 1, XFER_MAX)) {
         g->config.parallel = par;
         if (g->q) g->q->xferlimit = par;
     }
@@ -3628,9 +3744,19 @@ static void uisettings(Gui *g)
     ImGui::EndDisabled();
     textcolor("Every download is checked against GOG's checksums before it "
               "is placed.", g->pal->dim);
+    ImGui::Spacing();
+    ImGui::TextDisabled("Changes");
     text(writable(g) ? Str("Changes to the folder are allowed.")
-                     : Str("The folder is read-only to magog."));
-    ImGui::SameLine();
+                     : Str("The folder is read-only to Magog."));
+    Str only = allowsummary(g, &a);
+    if (writable(g) && only.len) {
+        textcolor(only, g->pal->tone[TONE_AMBER]);
+    }
+    if (MAGOG_DEVGUARD && writable(g)) {
+        textcolor("This is a development build: it refuses every change outside "
+                  "%TEMP% and its data folder, so downloads here fail.",
+                  g->pal->tone[TONE_AMBER]);
+    }
     ImGui::BeginDisabled(!g->root.len || g->rooterr.len);
     if (ImGui::SmallButton(writable(g) ? "Change\xe2\x80\xa6##allow" : "Allow changes\xe2\x80\xa6")) {
         g->settings = 0;
@@ -3642,13 +3768,12 @@ static void uisettings(Gui *g)
     ImGui::Spacing();
     ImGui::TextDisabled("About");
     Buf b(&a, 256);
-    print(&b, "magog " MAGOG_VERSION ", development guard ");
+    print(&b, "Magog " MAGOG_VERSION ", development guard ");
     print(&b, MAGOG_DEVGUARD ? Str("on") : Str("off"));
     text(finish(&b));
-    ImGui::PushTextWrapPos(0);
     textcolor("Dear ImGui (MIT), Wuffs (Apache 2.0), Roboto (Apache 2.0), "
               "JetBrains Mono (OFL 1.1), Codicons (CC BY 4.0, Microsoft). "
-              "magog itself is in the public domain.", g->pal->dim);
+              "Magog itself is in the public domain.", g->pal->dim);
     ImGui::PopTextWrapPos();
     ImGui::Spacing();
     b32 dflt = ImGui::Button("Close");

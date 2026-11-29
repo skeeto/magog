@@ -141,3 +141,42 @@ Probed on one extra (`deus_ex_avatar.zip`, 23,728 bytes) served by
 - On finishing a set (Tropico 4, 2026-11-28), Galaxy renamed each part
   into the game folder (same file ID, so a rename, not a copy), deleted
   the `.state` files and `!Temp/<slug>`, and left the empty `!Temp`.
+
+## Galaxy and magog (experiments, 2026-11-28, Galaxy 2.1.13.83)
+
+Run on F:/gog with Into the Breach, Fantasy General and Fates of Ort,
+each a single-file installer under a new name. Galaxy's own downloads of
+offline installers are "ExtrasDownload" jobs.
+
+- **Pausing.** A pause drops the chunks in flight: none were left in
+  progress, and only done chunks held data. The UI's percentage counts
+  data in flight, so it jumps and overstates what is kept (13% shown, 2
+  of 21 chunks done).
+- **Who holds a paused partial.** Only GalaxyClient.exe, and only the
+  `.state`; nothing holds the `.download`. A lock check can't see Galaxy,
+  so the process check (GalaxyClient, GalaxyClientService,
+  GalaxyCommunication) is the right gate.
+- **Quitting.** Galaxy logs "Pause state changed to unpaused" as it
+  quits, so a paused job resumes by itself at the next start. Once,
+  GalaxyClient.exe stayed alive, idle and windowless, for minutes after
+  its log ended; it had to be ended in Task Manager.
+- **After "Continue in magog".** Galaxy's job stays queued. At the next
+  start it begins again from zero (a new `.download`), ignoring the file
+  magog placed, and on finishing replaces that file with its own copy
+  (same bytes). So after taking over a partial, the job must be
+  cancelled in Galaxy.
+- **Cancelling.** No options are offered. Galaxy renames the `.download`
+  to `<file>.download` plus 8 random letters, deletes it, and deletes
+  `!Temp/<slug>` recursively. Files in the game folder are untouched,
+  including one magog placed.
+- **Finishing.** Galaxy moves the file into the game folder replacing a
+  file of the same name (the file ID changes), then deletes `!Temp/<slug>`
+  recursively. A same-name reissue downloaded in Galaxy therefore destroys
+  the old installer, and anything else in `!Temp/<slug>` goes with it.
+- **A partial magog started.** Starting the same file in Galaxy reused
+  magog's `.download` and `.state` in place (same file IDs): it began at
+  50% with magog's 15 of 30 chunks, finished the rest, and placed it,
+  keeping the file ID. So "Let Galaxy finish it" works for magog's
+  partials too.
+- **Opening a game's page** ran a CloudSavesBackup job, which made
+  `<folder>/!Cloud Sync Backup/...` and deleted it again when empty.

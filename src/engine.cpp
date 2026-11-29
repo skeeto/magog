@@ -285,6 +285,17 @@ static void postdone(Worker *w, Arena a, JobSpec *job, JobOut *o)
     h.errlen  = err.data ? err.len : -1;
     h.datalen = o->data.data ? o->data.len : -1;
 
+    // Past the outcome's own strings, which a job may have left in a
+    // without advancing it, so the copy below never overlaps them
+    byte *ends[2] = {(byte *)err.data + err.len, (byte *)o->data.data + o->data.len};
+    byte *top     = a.region ? a.region->base + a.region->committed : a.end;
+    for (i32 i = 0; i < 2; i++) {
+        uz e = (uz)ends[i];
+        if (e>(uz)a.beg && e<=(uz)top) {
+            a.beg = ends[i];  // the job may have grown the region since
+            a.end = top;
+        }
+    }
     Buf b(&a, (iz)sizeof(h) + err.len + o->data.len);
     print(&b, Str{(u8 *)&h, (iz)sizeof(h)});
     print(&b, err);

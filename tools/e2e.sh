@@ -615,6 +615,13 @@ galaxystart() { # galaxystart NAME: its PID in GPID
     cp "$RUN/dummy.exe" "$RUN/$1"
     "$RUN/$1" &
     GPID=$!
+    # Started in the background: wait until it is listed, as magog sees
+    # processes, or a check may run before it exists
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        tasklist /fo csv /nh 2>/dev/null | grep -qi "\"$1\"" && return 0
+        sleep 0.25
+    done
+    return 1
 }
 
 realgalaxy() {

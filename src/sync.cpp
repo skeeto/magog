@@ -174,7 +174,7 @@ static void syncfeed(SyncTask *s)
             JobSpec spec = {};
             spec.kind = JOB_API;
             spec.s[0] = listingurl(&tmp, s->nextpage);
-            spec.n[0] = s->maxage;
+            spec.n[0] = s->maxage<LISTAGE ? s->maxage : (i64)LISTAGE;
             spec.n[3] = s->nextpage;
             if (!enqueue(e, &s->t, POOL_NET, spec)) break;
             s->nextpage++;
@@ -688,7 +688,7 @@ static SyncTask *startsync(Engine *e, Arena *perm, Out *err, Filter *filter, b32
     JobSpec page = {};
     page.kind = JOB_API;
     page.s[0] = listingurl(&tmp, 1);
-    page.n[0] = s->maxage;
+    page.n[0] = s->maxage<LISTAGE ? s->maxage : (i64)LISTAGE;
     page.n[1] = 1;
     page.n[3] = 1;
     enqueue(e, &s->t, POOL_NET, page);

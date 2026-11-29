@@ -36,6 +36,9 @@ enum : i32 {
     OUT_DISCARDED,       // the member's files are gone
     OUT_GALAXY,          // Galaxy is running where this would write:
                          //   err names it, and nothing was changed
+    OUT_PRESENT,         // another program finished the partial and put
+                         //   it in the game folder: reconcile, nothing
+                         //   was changed
 };
 
 enum : i64 {
@@ -62,6 +65,8 @@ struct Rec {
                            //   a kept member's file in its folder
     i64        mtime;      // a kept member's, when it was checked
     Slice<Str> dirs;       // directories its fetch created, outermost first
+    Slice<FileId> dirids;  // and each one's identity, if known: removed
+                           //   only while still that very directory
     Str        validator;  // no XML: the CDN's, at the first response
     Str        host;       //   from this CDN host
     Str        candmd5;    // a 32-hex ETag, the CDN's MD5 of the file
@@ -142,6 +147,15 @@ static Str renderrec(Arena *a, Rec *r)
             putstr(&w, r->dirs[i]);
         }
         putend(&w);
+        putkey(&w, "dirids");
+        putarray(&w);
+        for (iz i = 0; i < r->dirs.len; i++) {
+            alignas(16) byte mem[64];
+            Arena a  = {mem, mem+countof(mem)};
+            FileId d = i<r->dirids.len ? r->dirids[i] : FileId{};
+            putstr(&w, d.ok ? idstr(&a, d) : Str{""});
+        }
+        putend(&w);
     }
     if (r->validator.len) putstrkey(&w, "validator", r->validator);
     if (r->host.len)      putstrkey(&w, "host", r->host);
@@ -187,8 +201,10 @@ static Rec readrec(Arena *perm, Json *j)
     r.staged    = parseid(jsonstr(jsonget(j, "staged")));
     r.mtime     = jsonint(jsonget(j, "mtime"), 0);
     Json *dirs  = jsonget(j, "dirs");
+    Json *dids  = jsonget(j, "dirids");
     for (iz i = 0; i < jsonlen(dirs); i++) {
-        r.dirs = push(perm, r.dirs, jsonstr(jsonat(dirs, i)));
+        r.dirs   = push(perm, r.dirs, jsonstr(jsonat(dirs, i)));
+        r.dirids = push(perm, r.dirids, parseid(jsonstr(jsonat(dids, i))));
     }
     r.validator = jsonstr(jsonget(j, "validator"));
     r.host      = jsonstr(jsonget(j, "host"));
@@ -409,7 +425,9 @@ struct Xfer {
     Str      ptemp;
     Str      stemp;
     Arena    perm;        // the record's strings
-    Arena    tmp;         // reset for each use
+    Arena    tmp;         // copied for each use, never advanced itself
+    Arena    http;        // the request in flight: its sink uses tmp
+    b32      ownmd5s;     // rec.chunkmd5s is this job's, to write in place
     Arena    cdnmem;      // reset for each resolve
     Arena    cdnscratch;
     Cdn      cdn;
@@ -456,9 +474,9 @@ static Str xjoin(Xfer *x, Str name)
     return concat(&x->perm, concat(&x->perm, x->dir, "/"), name);
 }
 
-static Str xabs(Xfer *x, Str rel)
+static Str xabs(Arena *a, Xfer *x, Str rel)
 {
-    return concat(&x->tmp, concat(&x->tmp, x->fs.root, "/"), rel);
+    return concat(a, concat(a, x->fs.root, "/"), rel);
 }
 
 static void xslot(Xfer *x, i64 extra)
@@ -480,8 +498,9 @@ static b32 xflush(Xfer *x)
     if (!x->hasxml && !xsave(x)) {  // recorded MD5s before the .state
         return 0;
     }
-    Str st = stateencode(&x->tmp, x->state, x->n);
-    b32 ok = os_fwrite(os, x->sfd, st, 0) && os_fflush(os, x->sfd);
+    Arena t  = x->tmp;
+    Str   st = stateencode(&t, x->state, x->n);
+    b32   ok = os_fwrite(os, x->sfd, st, 0) && os_fflush(os, x->sfd);
     x->flushed = os_ticks(os);
     return ok;
 }
@@ -617,20 +636,23 @@ static b32 xmkdirs(Xfer *x)
     parts[2] = x->dir;
     b32 made = 0;
     for (i32 i = 0; i < 3; i++) {
-        Stat s = os_stat(os, x->tmp, xabs(x, parts[i]));
+        Arena t   = x->tmp;
+        Str   abs = xabs(&t, x, parts[i]);
+        Stat  s   = os_stat(os, t, abs);
         if (s.exists) {
             continue;
         }
-        if (!fsmkdir(&x->fs, x->tmp, parts[i])) {
+        if (!fsmkdir(&x->fs, t, parts[i])) {
             // Another download into the same folder may have made it
             // since. Recorded by both, it goes once empty, after
             // whichever finishes last.
-            if (!os_stat(os, x->tmp, xabs(x, parts[i])).isdir) {
+            if (!os_stat(os, t, abs).isdir) {
                 return 0;
             }
             x->fs.why = {};
         }
-        x->rec.dirs = push(&x->perm, x->rec.dirs, parts[i]);
+        x->rec.dirs   = push(&x->perm, x->rec.dirs, parts[i]);
+        x->rec.dirids = push(&x->perm, x->rec.dirids, os_fileid(os, t, abs));
         made = 1;
     }
     return !made || xsave(x);
@@ -648,7 +670,8 @@ static b32 xchunkok(Xfer *x, i32 k)
     if (got != len) {
         return 0;
     }
-    Str h = md5hex(&x->tmp, md5(Str{x->buf, (iz)len}));
+    Arena t = x->tmp;
+    Str   h = md5hex(&t, md5(Str{x->buf, (iz)len}));
     return equalfold(h, x->want[k]);
 }
 
@@ -659,13 +682,14 @@ static void xreadstate(Xfer *x)
     for (i32 k = 0; k < x->n; k++) {
         x->state[k] = CHUNK_TODO;
     }
-    iz  max = 5 + 6*(iz)x->n + 1;
-    u8 *b   = alloc<u8>(&x->tmp, max);
-    iz  got = os_fread(x->app->os, x->sfd, b, max, 0);
+    Arena t   = x->tmp;
+    iz    max = 5 + 6*(iz)x->n + 1;
+    u8   *b   = alloc<u8>(&t, max);
+    iz    got = os_fread(x->app->os, x->sfd, b, max, 0);
     if (got < 0) {
         return;
     }
-    ChunkStates c = statedecode(&x->tmp, Str{b, got});
+    ChunkStates c = statedecode(&t, Str{b, got});
     if (!c.ok || c.n!=x->n) {
         return;
     }
@@ -678,10 +702,13 @@ static void xreadstate(Xfer *x)
 // temporary one (renamed by step 3 or 4). Returns the path, or null.
 static Str xfind(Xfer *x, FileId id, Str final, Str temp)
 {
-    Os *os = x->app->os;
-    if (sameid(os_fileid(os, x->tmp, xabs(x, final)), id)) {
+    Os   *os = x->app->os;
+    Arena t  = x->tmp;
+    Str   fp = xabs(&t, x, final);
+    Str   tp = xabs(&t, x, temp);
+    if (sameid(os_fileid(os, t, fp), id)) {
         return final;
-    } else if (sameid(os_fileid(os, x->tmp, xabs(x, temp)), id)) {
+    } else if (sameid(os_fileid(os, t, tp), id)) {
         return temp;
     }
     return {};
@@ -693,7 +720,9 @@ static iz xstageopen(Xfer *x, Str from, Str to, FileId id, b32 *blocked)
 {
     Os *os = x->app->os;
     if (from != to && !fsstage(&x->fs, x->tmp, from, to, id)) {
-        *blocked = os_fileid(os, x->tmp, xabs(x, to)).ok;
+        Arena t   = x->tmp;
+        Str   abs = xabs(&t, x, to);
+        *blocked = os_fileid(os, t, abs).ok;
         return -1;
     }
     return fsupdate(&x->fs, x->tmp, to, id);
@@ -704,6 +733,7 @@ enum : i32 {
     OPEN_FAILED,
     OPEN_BLOCKED,
     OPEN_SPACE,
+    OPEN_PRESENT,
 };
 
 // Create the partial and its .state, every file recorded before the
@@ -768,8 +798,9 @@ static i32 xcreate(Xfer *x, Str *err)
     for (i32 k = 0; k < x->n; k++) {
         x->state[k] = CHUNK_TODO;
     }
-    Str st = stateencode(&x->tmp, x->state, x->n);
-    b32 ok = os_fwrite(os, sfd, st, 0) && os_fflush(os, sfd);
+    Arena t  = x->tmp;
+    Str   st = stateencode(&t, x->state, x->n);
+    b32   ok = os_fwrite(os, sfd, st, 0) && os_fflush(os, sfd);
     x->rec.statefile = os_ffileid(os, sfd);
     os_fclose(os, sfd);
     if (!ok || !xsave(x)) {
@@ -801,10 +832,23 @@ static b32 xforget(Xfer *x)
     if (!at.data || fsremove(&x->fs, x->tmp, at, x->rec.part)) {
         x->rec.part      = {};
         x->rec.chunkmd5s = {};
+        if (!x->hasxml && x->want) {
+            xwantrecorded(x);  // nothing recorded now: none expected
+        }
     } else {
         ok = 0;
     }
     return ok;
+}
+
+// Is the partial, gone from !Temp, now <folder>/<file>? Galaxy finishes
+// magog's partials in place and moves them there whole.
+static b32 xplaced(Xfer *x)
+{
+    Arena  t  = x->tmp;
+    Str    p  = concat(&t, concat(&t, x->folder, "/"), x->rec.file);
+    FileId id = os_fileid(x->app->os, t, xabs(&t, x, p));
+    return !id.isdir && !id.reparse && sameid(id, x->rec.part);
 }
 
 // Reopen the partial magog made earlier, or create one.
@@ -821,11 +865,16 @@ static i32 xopen(Xfer *x, Str *err)
     }
 
     Str at = xfind(x, x->rec.part, x->download, x->ptemp);
-    if (!at.data && x->rec.adopted) {
+    if (!at.data && xplaced(x)) {
+        *err = concat(&x->perm, x->rec.file, " was finished by another program: checking it");
+        return OPEN_PRESENT;
+    } else if (!at.data && x->rec.adopted) {
         *err = concat(&x->perm, x->rec.file, ".download, Galaxy's partial, is no longer in !Temp");
         return OPEN_BLOCKED;  // never made anew: it was Galaxy's
     } else if (!at.data) {
-        if (os_fileid(os, x->tmp, xabs(x, x->download)).ok) {
+        Arena t   = x->tmp;
+        Str   abs = xabs(&t, x, x->download);
+        if (os_fileid(os, t, abs).ok) {
             *err = concat(&x->perm, x->rec.file, ".download in !Temp was changed by another program");
             return OPEN_BLOCKED;
         }
@@ -858,7 +907,10 @@ static i32 xopen(Xfer *x, Str *err)
     }
 
     at = x->rec.statefile.ok ? xfind(x, x->rec.statefile, x->statepath, x->stemp) : Str{};
-    FileId gst = os_fileid(os, x->tmp, xabs(x, x->statepath));
+    Arena  ts  = x->tmp;
+    Str    sp  = xabs(&ts, x, x->statepath);
+    Str    stp = xabs(&ts, x, x->stemp);
+    FileId gst = os_fileid(os, ts, sp);
     if (at.data) {
         x->sfd = xstageopen(x, at, x->statepath, x->rec.statefile, &blocked);
         if (x->sfd != -1) {
@@ -874,15 +926,15 @@ static i32 xopen(Xfer *x, Str *err)
         if (x->sfd != -1) {
             xreadstate(x);
         }
-    } else if (gst.ok ||
-               os_fileid(os, x->tmp, xabs(x, x->stemp)).ok) {
+    } else if (gst.ok || os_fileid(os, ts, stp).ok) {
         blocked = 1;
     } else {
         // Lost before it was recorded: make it again
         iz sfd = fscreate(&x->fs, x->tmp, x->stemp);
         if (sfd != -1) {
             for (i32 k = 0; k < x->n; k++) x->state[k] = CHUNK_TODO;
-            Str st = stateencode(&x->tmp, x->state, x->n);
+            Arena t  = x->tmp;
+            Str   st = stateencode(&t, x->state, x->n);
             b32 ok = os_fwrite(os, sfd, st, 0) && os_fflush(os, sfd);
             x->rec.statefile = os_ffileid(os, sfd);
             os_fclose(os, sfd);
@@ -935,14 +987,16 @@ static void xrecord(Xfer *x, i32 k, Str hex)
 {
     iz  need = 32 * (iz)x->n;
     Str s    = x->rec.chunkmd5s;
-    if (s.len != need) {
+    if (s.len!=need || !x->ownmd5s) {
+        // Copied once, then written in place: never one copy per chunk
         u8 *d = alloc<u8>(&x->perm, need);
         for (iz i = 0; i < need; i++) {
             d[i] = i<s.len ? s[i] : '0';
         }
         s = {d, need};
-    } else {
-        s = clone(&x->perm, s);
+        x->ownmd5s       = 1;
+        x->rec.chunkmd5s = s;
+        xwantrecorded(x);  // from what the copy holds, never the old string
     }
     copybytes(s.data + 32*(iz)k, hex.data, 32);
     x->rec.chunkmd5s = s;
@@ -957,8 +1011,9 @@ static b32 xchunk(Xfer *x, i32 k)
     if (x->state[k] == CHUNK_DONE) {
         return 1;  // a 200 resent it
     }
-    i64 len = chunklen(x->total, k);
-    Str hex = md5hex(&x->tmp, md5(Str{x->buf, (iz)len}));
+    i64   len = chunklen(x->total, k);
+    Arena t   = x->tmp;
+    Str   hex = md5hex(&t, md5(Str{x->buf, (iz)len}));
     if (x->want[k].len && !equalfold(hex, x->want[k])) {
         x->mismatch = 1;
         if (++x->fails[k] >= MAX_CHUNKFAIL) {
@@ -1137,7 +1192,8 @@ static i32 xget(Xfer *x, i64 beg, i64 end, b32 ranged, Str *err)
         h.status = fs;
         xhead(x, h);
     } else {
-        Buf hb(&x->tmp);
+        Arena h = x->http;  // apart from tmp, which the sink uses meanwhile
+        Buf   hb(&h, 256);
         if (ranged) {
             print(&hb, "Range: bytes=");
             print(&hb, x->beg);
@@ -1157,7 +1213,7 @@ static i32 xget(Xfer *x, i64 beg, i64 end, b32 ranged, Str *err)
         req.raw     = 1;
         HttpSink sink = {xhead, xbody, x};
         __atomic_fetch_add(&app->requests, 1, __ATOMIC_RELAXED);
-        HttpResult r = os_http(app->os, x->tmp, req, &sink, &x->w->cancel);
+        HttpResult r = os_http(app->os, h, req, &sink, &x->w->cancel);
         if (r.err == HTTP_ECANCEL) {
             return GET_STOP;
         } else if (r.err==HTTP_OK && (x->status==200 || x->status==206)) {
@@ -1216,6 +1272,7 @@ static Xfer *xbegin(Worker *w, Arena *a, JobSpec *j, JobOut *o)
     x->sfd    = -1;
     x->buf    = alloc<u8>(a, CHUNK_SIZE);
     x->tmp        = carve(a, (iz)2<<20);
+    x->http       = carve(a, (iz)2<<20);
     x->cdnmem     = carve(a, (iz)8<<20);
     x->cdnscratch = carve(a, (iz)10<<20);
     x->perm   = *a;
@@ -1320,6 +1377,7 @@ static void jobfetch(Worker *w, Arena *a, JobSpec *j, JobOut *o)
     case OPEN_OK:      break;
     case OPEN_BLOCKED: return xend(x, o, OUT_BLOCKED, err);
     case OPEN_SPACE:   return xend(x, o, OUT_SPACE, err);
+    case OPEN_PRESENT: return xend(x, o, OUT_PRESENT, err);
     default:           return xend(x, o, OUT_FAILED, err);
     }
     x->opened = 1;
@@ -1451,9 +1509,15 @@ static void jobreadback(Worker *w, Arena *a, JobSpec *j, JobOut *o)
         xwantrecorded(x);
     }
 
-    iz fd = os_fopen(os, x->tmp, xabs(x, x->download), FOPEN_UNBUFFERED);
+    Arena tf  = x->tmp;
+    Str   dlp = xabs(&tf, x, x->download);
+    iz    fd  = os_fopen(os, tf, dlp, FOPEN_UNBUFFERED);
     if (fd==-1 || !sameid(os_ffileid(os, fd), x->rec.part)) {
         os_fclose(os, fd);
+        if (xplaced(x)) {
+            return xend(x, o, OUT_PRESENT, concat(&x->perm, x->rec.file,
+                        " was finished by another program: checking it"));
+        }
         return xend(x, o, OUT_BLOCKED, concat(&x->perm, x->rec.file,
                     ".download in !Temp was changed by another program"));
     }
@@ -1486,7 +1550,8 @@ static void jobreadback(Worker *w, Arena *a, JobSpec *j, JobOut *o)
             p    = cuthead(p, take);
             off += take;
             if (off == cend) {
-                Str h = md5hex(&x->tmp, md5final(&part));
+                Arena th = x->tmp;
+                Str   h  = md5hex(&th, md5final(&part));
                 if (!x->want[k].len || !equalfold(h, x->want[k])) {
                     bad[k] = 1;
                     nbad++;
@@ -1523,8 +1588,9 @@ static void jobreadback(Worker *w, Arena *a, JobSpec *j, JobOut *o)
         for (i32 i = 0; i < x->n; i++) {
             x->state[i] = bad[i] ? (u8)CHUNK_TODO : x->state[i];
         }
-        Str st = stateencode(&x->tmp, x->state, x->n);
-        b32 ok = os_fwrite(os, x->sfd, st, 0) && os_fflush(os, x->sfd);
+        Arena ts = x->tmp;
+        Str   st = stateencode(&ts, x->state, x->n);
+        b32   ok = os_fwrite(os, x->sfd, st, 0) && os_fflush(os, x->sfd);
         os_fclose(os, x->sfd);
         x->sfd = -1;
         x->rec.rounds++;
@@ -1540,7 +1606,9 @@ static void jobreadback(Worker *w, Arena *a, JobSpec *j, JobOut *o)
     x->rec.gotmd5 = got;
     Str staged = xjoin(x, x->rec.file);
     if (!fsstage(&x->fs, x->tmp, x->download, staged, x->rec.part)) {
-        b32 blocked = os_fileid(os, x->tmp, xabs(x, staged)).ok;
+        Arena tb  = x->tmp;
+        Str   abs = xabs(&tb, x, staged);
+        b32   blocked = os_fileid(os, tb, abs).ok;
         return xend(x, o, blocked ? OUT_BLOCKED : OUT_FAILED,
                     blocked ? concat(&x->perm, x->rec.file, " in !Temp belongs to another program")
                             : Str{"could not stage the download"});
@@ -1573,7 +1641,9 @@ static void jobdiscard(Worker *w, Arena *a, JobSpec *j, JobOut *o)
     b32 ok = xforget(x);
     if (x->rec.staged.ok) {
         Str staged = xjoin(x, x->rec.file);
-        if (!sameid(os_fileid(os, x->tmp, xabs(x, staged)), x->rec.staged) ||
+        Arena tb  = x->tmp;
+        Str   abs = xabs(&tb, x, staged);
+        if (!sameid(os_fileid(os, tb, abs), x->rec.staged) ||
                 fsdrop(&x->fs, x->tmp, staged, x->rec.staged)) {
             x->rec.staged = {};
         } else {
@@ -1588,7 +1658,9 @@ static void jobdiscard(Worker *w, Arena *a, JobSpec *j, JobOut *o)
     if (!j->n[0]) {
         for (iz i = x->rec.dirs.len-1; i >= 0; i--) {
             Str d = x->rec.dirs[i];
-            if (os_list(os, &x->tmp, xabs(x, d))) {
+            Arena td  = x->tmp;
+            Str   abs = xabs(&td, x, d);
+            if (os_list(os, &td, abs)) {
                 break;  // not empty: neither is anything outside it
             }
             fsrmdir(&x->fs, x->tmp, d);

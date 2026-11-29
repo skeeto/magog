@@ -159,6 +159,12 @@ static iz utf16len(Str s)
     return n;
 }
 
+// Whether the allowlist, if any, lets this game folder change.
+static b32 folderallowed(Fs *fs, Arena scratch, Str folder)
+{
+    return !fs->limited || upsert(&fs->only, foldcase(&scratch, folder), 0);
+}
+
 // An old/ subfolder: YYYY-MM-DD, perhaps with -N after it.
 static b32 olddate(Str s)
 {

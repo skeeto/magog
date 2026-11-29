@@ -232,6 +232,16 @@ static void test_view(Test *t)
     expect(t, "view.missing", gamelist(&a, &v, miss), "alpha beta kappa");
     expect(t, "view.missing.sum", sumstr(&a, actionsum(&v, miss, VIEW_MISSING)),
            "3 games 3 sets 3 files 67 bytes 0 galaxy 0 unresolved");
+    // The CLI's selectors take what the views' actions count
+    {
+        Arena      u    = a;
+        Slice<Str> sels = {};
+        sels = push(&u, sels, Str("updates"));
+        sels = push(&u, sels, Str("missing"));
+        Picked p = pick(app, &u, &v, sels);
+        expect(t, "view.pick.sets", istr(&u, p.sets.len), "6");
+        expect(t, "view.pick.ok", istr(&u, p.ok), "1");
+    }
     Slice<i32> down = viewgames(&a, &v, VIEW_DOWNLOADED, "", SORT_TITLE, 0);
     expect(t, "view.downloaded", gamelist(&a, &v, down), "eta zeta");
 

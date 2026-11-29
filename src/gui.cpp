@@ -1191,7 +1191,7 @@ static void settitle(Gui *g)
 {
     Arena a = g->frame;
     Buf   b(&a, 256);
-    print(&b, "magog");
+    print(&b, "Magog");
     if (!MAGOG_DEVGUARD) {
         print(&b, " \xe2\x80\x94 development guard off");
     }
@@ -1290,7 +1290,7 @@ static void gui_frame(Gui *g)
     if (syncing(g) || transferring(g)) {
         schedat(s, g->lasttick + period, DUE_STREAM);
     }
-    if (i64 at = g->q && !g->quit ? queuewake(g->q) : 0) {
+    if (i64 at = g->q && !g->quit ? queuewake(g->q, 1) : 0) {
         i64 ms = at - os_time(g->os);
         schedat(s, s->now + (ms>0 ? ms : 0)*1000, DUE_APP);  // held: may start
     }
@@ -1458,7 +1458,7 @@ static i32 gui_main(App *app, Arena a, Slice<Str> args)
     setscale(g, g->forcescale>0 ? g->forcescale : 1);
 
     g->sched = newsched(os_ticks(g->os), 16667);
-    Str title = MAGOG_DEVGUARD ? Str("magog") : Str("magog \xe2\x80\x94 development guard off");
+    Str title = MAGOG_DEVGUARD ? Str("Magog") : Str("Magog \xe2\x80\x94 development guard off");
     if (!os_guiopen(g->os, g, title, g->cls)) {
         print(app->err, "magog: could not open a window\n");
         return 1;

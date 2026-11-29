@@ -60,6 +60,18 @@ struct AdoptLook {
     Item it;
 };
 
+// A folder an item made, left when it finished or went: removed once
+// empty and nothing else in its game folder is at work.
+struct Leftover {
+    Str folder;    // the game folder, root-relative
+    Str dir;       // root-relative, inside folder
+    b32 due;       // to sweep: an item in folder left since the last one
+    b32 sweeping;  // in the running sweep
+    i64 heldtill;  // no sweep before (ms), after Galaxy held one
+    FileId id;     // the directory magog made, if known: one at the
+                   //   same path now is someone else's
+};
+
 struct QueueTask {
     Task          t;
     App          *app;
@@ -83,6 +95,9 @@ struct QueueTask {
     i32           changes;    // bumped by every outcome, for redraws
     i32           removed;    // items removed with their files, ever
     Slice<AdoptLook> looks;   // the latest queueadoptlook's
+    Slice<Leftover>  leftover;  // saved in queue.json
+    u64           sweep;      // the running JOB_SWEEP
+    Str           sweepfolder;// its game folder: no job starts there
 };
 
 // What adding sets to the queue did, or would do.
@@ -102,6 +117,11 @@ struct AddSum {
     i32 adopted;     // of the new items, those taking over Galaxy's
     i32 notgalaxy;   // sets to adopt with nothing of Galaxy's
     i32 guessed;     // sets of games whose folder is only a guess
+    i32 outside;     // sets in game folders not on the allowlist
+};
+
+enum : i64 {
+    SWEEP_WAIT = 60000,  // ms after a sweep Galaxy held
 };
 
 enum : iz {
@@ -143,7 +163,7 @@ static i32 poolof(i32 kind)
     case JOB_ADOPT:
     case JOB_VERIFY:   return POOL_BULK;
     }
-    return POOL_DISK;  // discard, finalize, reconcile
+    return POOL_DISK;  // discard, finalize, reconcile, sweep
 }
 
 static Arena qscratch(QueueTask *q)
@@ -164,11 +184,14 @@ static Rec copyrec(Arena *a, Rec r)
     r.candmd5   = clone(a, r.candmd5);
     r.chunkmd5s = clone(a, r.chunkmd5s);
     r.gotmd5    = clone(a, r.gotmd5);
-    Slice<Str> dirs = {};
+    Slice<Str>    dirs = {};
+    Slice<FileId> ids  = {};
     for (iz i = 0; i < r.dirs.len; i++) {
         dirs = push(a, dirs, clone(a, r.dirs[i]));
+        ids  = push(a, ids, i<r.dirids.len ? r.dirids[i] : FileId{});
     }
-    r.dirs = dirs;
+    r.dirs   = dirs;
+    r.dirids = ids;
     return r;
 }
 
@@ -223,6 +246,15 @@ static void compact(QueueTask *q)
         looks.data[looks.len++] = l;
     }
     q->looks = looks;
+    Slice<Leftover> lo = {alloc<Leftover>(&a, q->leftover.len), 0, q->leftover.len};
+    for (iz i = 0; i < q->leftover.len; i++) {
+        Leftover l = q->leftover[i];
+        l.folder = clone(&a, l.folder);
+        l.dir    = clone(&a, l.dir);
+        lo.data[lo.len++] = l;
+    }
+    q->leftover    = lo;
+    q->sweepfolder = clone(&a, q->sweepfolder);
     q->err = clone(&a, q->err);
     unreserve(q->app, q->memr);
     q->memr     = r;
@@ -259,6 +291,18 @@ static Str renderqueue(Arena *a, QueueTask *q)
         }
     }
     putend(&w);
+    if (q->leftover.len) {
+        putkey(&w, "leftover");
+        putarray(&w);
+        for (iz i = 0; i < q->leftover.len; i++) {
+            putobject(&w);
+            putstrkey(&w, "folder", q->leftover[i].folder);
+            putstrkey(&w, "dir", q->leftover[i].dir);
+            putid(&w, "id", q->leftover[i].id);
+            putend(&w);
+        }
+        putend(&w);
+    }
     putend(&w);
     putbyte(&b, '\n');
     return finish(&b);
@@ -313,6 +357,58 @@ static b32 queuedinto(App *app, Arena scratch, Str folder)
 // Load queue.json, each member's sidecar winning over what it lists.
 // Every unfinished item is reconciled before anything else runs. Null,
 // or why it could not be loaded.
+// Whether path is folder or inside it.
+static b32 indir(Str path, Str folder)
+{
+    return folder.len && startswith(path, folder) &&
+           (path.len==folder.len || path[folder.len]=='/');
+}
+
+static void addleftover(QueueTask *q, Str folder, Str dir, FileId id)
+{
+    for (iz i = 0; i < q->leftover.len; i++) {
+        Leftover *l = q->leftover.data + i;
+        if (equalfold(l->dir, dir)) {
+            l->due = 1;
+            l->id  = id.ok ? id : l->id;  // made again since
+            return;
+        }
+    }
+    Leftover l = {};
+    l.folder   = clone(&q->mem, folder);
+    l.dir      = clone(&q->mem, dir);
+    l.due      = 1;
+    l.id       = id;
+    q->leftover = push(&q->mem, q->leftover, l);
+}
+
+// An item finished or went: the folders its fetches made become
+// leftovers, and its game folder is due a sweep.
+static void leave(QueueTask *q, Item *it)
+{
+    for (iz k = 0; k < it->members.len; k++) {
+        Rec *r = &it->members[k].rec;
+        if (r->adopted) {
+            continue;  // Galaxy's
+        }
+        for (iz d = 0; d < r->dirs.len; d++) {
+            // A finished item's game folder holds what it placed
+            b32 game = r->dirs[d].len == it->folder.len;
+            if (indir(r->dirs[d], it->folder) && !(game && it->state==I_DONE)) {
+                FileId id = d<r->dirids.len ? r->dirids[d] : FileId{};
+                addleftover(q, it->folder, r->dirs[d], id);
+            }
+        }
+        r->dirs   = {};
+        r->dirids = {};
+    }
+    for (iz i = 0; i < q->leftover.len; i++) {
+        Leftover *l = q->leftover.data + i;
+        l->due |= equalfold(l->folder, it->folder);
+    }
+    q->dirty = 1;
+}
+
 static Str queueload(QueueTask *q)
 {
     App  *app     = q->app;
@@ -335,11 +431,21 @@ static Str queueload(QueueTask *q)
             Str st = jsonstr(jsonget(jsonat(items, i), "state"));
             any |= st != itemstates[I_DONE];
         }
-        if (any && root.len && !equalfold(root, q->fs->root)) {
+        b32 foreign = root.len && !equalfold(root, q->fs->root);
+        if (any && foreign) {
             return concat(&q->mem, "the queue belongs to ", clone(&q->mem, root));
         }
         q->next   = jsonint(jsonget(d.root, "next"), 1);
         q->paused = jsonbool(jsonget(d.root, "paused"), 0);
+        Json *lo  = jsonget(d.root, "leftover");
+        for (iz i = 0; !foreign && i < jsonlen(lo); i++) {  // never another library's
+            Str f  = jsonstr(jsonget(jsonat(lo, i), "folder"));
+            Str dr = jsonstr(jsonget(jsonat(lo, i), "dir"));
+            if (safename(f) && indir(dr, f)) {
+                FileId id = parseid(jsonstr(jsonget(jsonat(lo, i), "id")));
+                addleftover(q, f, dr, id);
+            }
+        }
         for (iz i = 0; i < jsonlen(items); i++) {
             b32  ok = 0;
             Item it = readitem(&scratch, jsonat(items, i), &ok);
@@ -376,6 +482,12 @@ static Str queueload(QueueTask *q)
     for (iz i = 0; i < q->items.len; i++) {
         Item *it = q->items.data + i;
         if (it->state == I_DONE) {
+            // What a finished item's fetches made became leftovers when it
+            // finished. Older queue.json files may still list them here,
+            // perhaps long since removed and made again by Galaxy: ignored
+            for (iz k = 0; k < it->members.len; k++) {
+                it->members[k].rec.dirs = {};
+            }
             continue;
         }
         it->reconcile = 1;
@@ -386,6 +498,9 @@ static Str queueload(QueueTask *q)
                 fscreated(q->fs, r->dirs[d]);
             }
         }
+    }
+    for (iz i = 0; i < q->leftover.len; i++) {
+        fscreated(q->fs, q->leftover[i].dir);
     }
     q->used = q->mem.beg - q->memr->base;
     return {};
@@ -406,7 +521,7 @@ static u8 filecat(View *v, i32 fi)
 // The item a set would be: its parts to fetch, and those present to
 // check first. Null members if there is nothing to fetch, or it can't be
 // fetched (sum says why). With anyfile, files outside the filter count.
-static Item planitem(Arena *perm, View *v, i32 si, b32 anyfile, b32 adopt,
+static Item planitem(Arena *perm, Fs *fs, View *v, i32 si, b32 anyfile, b32 adopt,
                      i64 now, AddSum *sum, i64 id, iz budget)
 {
     Item     r   = {};
@@ -471,6 +586,9 @@ static Item planitem(Arena *perm, View *v, i32 si, b32 anyfile, b32 adopt,
         fetch |= !m.check;
     }
     if (!fetch) {
+        r.members = {};
+    } else if (!folderallowed(fs, *perm, r.folder)) {
+        sum->outside++;  // every step would be refused
         r.members = {};
     }
 
@@ -569,7 +687,7 @@ static AddSum addsets(QueueTask *q, View *v, Slice<i32> sets, b32 anyfile, b32 a
         FileSet *s       = &v->lib->sets[sets[i]];
         Game    *g       = &v->lib->games[s->game];
         i32      refused = r.toolong;
-        Item     it      = planitem(&scratch, v, sets[i], anyfile, adopt, now, &r,
+        Item     it      = planitem(&scratch, q->fs, v, sets[i], anyfile, adopt, now, &r,
                                     q->next, pathbudget(q->fs->faults));
         if (r.toolong != refused) {
             r.longest = clone(&q->mem, r.longest);  // scratch is reset each turn
@@ -753,6 +871,9 @@ static void fetchdone(QueueTask *q, Item *it, Member *m, JobDone *d)
     case OUT_GALAXY:
         galaxyhold(q, it, err);
         break;
+    case OUT_PRESENT:
+        it->reconcile = 1;  // finds it placed, and checks it
+        break;
     case OUT_SPACE:
         block(q, it, err.len ? err : Str{"not enough free space"});
         break;
@@ -780,6 +901,9 @@ static void readbackdone(QueueTask *q, Item *it, Member *m, JobDone *d)
     case OUT_BADCHUNKS: m->state = M_TODO;   break;
     case OUT_BLOCKED:   block(q, it, d->out.err); break;
     case OUT_GALAXY:    galaxyhold(q, it, d->out.err); break;
+    case OUT_PRESENT:
+        it->reconcile = 1;
+        break;
     default:            memberfail(q, m, d->out.err);
     }
 }
@@ -827,6 +951,7 @@ static void checkdone(QueueTask *q, Item *it, JobDone *d)
         Member *m = it->members.data + k;
         if (m->check) {
             m->check = 0;
+            m->note  = {};  // "checking it" is over
             m->state = got->members[k].state;
             m->rec   = copyrec(&q->mem, got->members[k].rec);
         }
@@ -863,6 +988,8 @@ static void adoptdone(QueueTask *q, Item *it, JobDone *d)
     it->state = I_QUEUED;
 }
 
+static void sweepdone(QueueTask *, JobDone *);
+
 static void finalizedone(QueueTask *q, Item *it, JobDone *d)
 {
     Arena scratch = qscratch(q);
@@ -883,6 +1010,7 @@ static void finalizedone(QueueTask *q, Item *it, JobDone *d)
         for (iz k = 0; got && k < it->members.len; k++) {
             it->members[k].state = got->members[k].state;
         }
+        leave(q, it);
         JsonDoc doc = jsonparse(&scratch, d->out.data);
         Json   *vs  = jsonget(doc.root, "verified");
         for (iz i = 0; i < jsonlen(vs); i++) {
@@ -934,6 +1062,9 @@ static void reconciledone(QueueTask *q, Item *it, JobDone *d)
     for (iz k = 0; got && k < it->members.len; k++) {
         Member *m = it->members.data + k;
         m->state  = got->members[k].state;
+        m->check  = got->members[k].check;
+        m->note   = m->check ? clone(&q->mem, got->members[k].note) : m->note;
+        m->kept   = m->rec.part.ok ? m->kept : 0;
         m->rec    = copyrec(&q->mem, got->members[k].rec);
     }
     it->planned |= got && got->planned;
@@ -982,6 +1113,9 @@ static void queuedone(Task *t, JobDone *d)
 {
     QueueTask *q = (QueueTask *)t;
     q->changes++;
+    if (d->id == q->sweep) {
+        return sweepdone(q, d);
+    }
     for (iz i = 0; i < q->verifies.len; i++) {
         Verify *v = q->verifies.data + i;
         if (v->job == d->id) {
@@ -1078,6 +1212,9 @@ static Str ownedin(QueueTask *q, Arena *a, Str folder, Member *starting)
 // Start a job for an item, or one member of it. 0 if the pool is full.
 static u64 qstart(QueueTask *q, Item *it, Member *m, i32 kind, i64 n0)
 {
+    if (q->sweep && equalfold(q->sweepfolder, it->folder)) {
+        return 0;  // after the sweep: it may remove an empty !Temp
+    }
     Arena   scratch = qscratch(q);
     JobSpec s       = {};
     s.kind = kind;
@@ -1124,6 +1261,132 @@ static b32 memberjobs(Item *it)
     return 0;
 }
 
+// Sweep one game folder's due leftovers, once no job is at work there:
+// a fetch might be between making !Temp/<slug> and filling it.
+static void sweepstart(QueueTask *q, i64 now)
+{
+    if (q->sweep || q->quitting) {
+        return;
+    }
+    for (iz i = 0; i < q->leftover.len; i++) {
+        Leftover *l = q->leftover.data + i;
+        if (!l->due || now<l->heldtill) {
+            continue;
+        }
+        b32 busy = 0;
+        for (iz n = 0; !busy && n < q->items.len; n++) {
+            Item *it = q->items.data + n;
+            busy = !it->gone && equalfold(it->folder, l->folder) &&
+                   (it->job || memberjobs(it));
+        }
+        if (busy) {
+            continue;
+        }
+        // The three strings share one job's bytes: the list gets the rest
+        Arena scratch = qscratch(q);
+        Str   owned   = ownedin(q, &scratch, l->folder, 0);
+        iz    room    = JOB_BYTES - owned.len - l->folder.len - 1;
+        room = room<JOB_BYTES/2 ? room : JOB_BYTES/2;
+        Buf   b(&scratch);
+        for (iz k = 0; k < q->leftover.len; k++) {
+            Leftover *o = q->leftover.data + k;
+            if (o->due && now>=o->heldtill && equalfold(o->folder, l->folder) &&
+                    b.len+o->dir.len+34 < room) {
+                alignas(16) byte mem[64];
+                Arena ia = {mem, mem+countof(mem)};
+                print(&b, o->id.ok ? idstr(&ia, o->id) : Str{});
+                putbyte(&b, '\t');
+                print(&b, o->dir);
+                putbyte(&b, '\n');
+            }
+        }
+        if (!b.len) {
+            continue;  // none fits: never an empty sweep, again and again
+        }
+        JobSpec s = {};
+        s.kind = JOB_SWEEP;
+        s.fs   = q->fs;
+        s.s[0] = finish(&b);
+        s.s[1] = l->folder;
+        s.s[2] = owned;
+        u64 id = enqueue(q->e, &q->t, poolof(JOB_SWEEP), s);
+        if (!id) {
+            return;
+        }
+        Str listed = s.s[0];
+        for (iz k = 0; k < q->leftover.len; k++) {
+            Leftover *o = q->leftover.data + k;
+            Str       c = listed;
+            b32       in = 0;
+            while (c.len && !in) {
+                Cut e = cut(c, '\n');
+                in |= cut(e.head, '\t').tail == o->dir;  // id, tab, dir
+                c   = e.tail;
+            }
+            o->sweeping = in;
+            o->due      = o->due && !in;
+        }
+        q->sweep       = id;
+        q->sweepfolder = clone(&q->mem, l->folder);
+        return;
+    }
+}
+
+// What a sweep left: folders still there stay leftovers, not due until
+// another item leaves their game folder, while one may yet empty them;
+// with none, they are someone else's now. Held by Galaxy, that folder's
+// wait a while, and other folders are swept meanwhile; stopped
+// (quitting), they stay due; refused (read-only, not
+// allowed), they wait for the next item to leave that folder, so other
+// folders are swept meanwhile.
+static void sweepdone(QueueTask *q, JobDone *d)
+{
+    i64 now  = os_time(q->app->os);
+    q->sweep = 0;
+    b32   ok      = d->out.ok && !d->out.stopped;
+    b32   held    = !ok && (d->out.stopped || d->out.n[0]);
+    Str   left    = d->out.data;
+    iz    n       = 0;
+    b32   active  = 0;
+    for (iz i = 0; i < q->items.len; i++) {
+        Item *it = q->items.data + i;
+        active |= !it->gone && it->state!=I_DONE && equalfold(it->folder, q->sweepfolder);
+    }
+    b32 more = 0;  // due ones that didn't fit in this sweep
+    for (iz i = 0; i < q->leftover.len; i++) {
+        Leftover *o = q->leftover.data + i;
+        more |= !o->sweeping && o->due && now>=o->heldtill &&
+                equalfold(o->folder, q->sweepfolder);
+    }
+    for (iz i = 0; i < q->leftover.len; i++) {
+        Leftover l = q->leftover[i];
+        if (l.sweeping) {
+            b32 there = !ok;
+            for (Str c = left; c.len && !there;) {
+                Cut e = cut(c, '\n');
+                there |= e.head == l.dir;
+                c      = e.tail;
+            }
+            l.due      = (l.due && ok) || held || more;
+            l.sweeping = 0;
+            l.heldtill = 0;
+            if (!there || (ok && !active && !more)) {
+                continue;  // removed, already gone, or never to be emptied
+            }
+        }
+        q->leftover.data[n++] = l;
+    }
+    q->leftover.len = n;
+    for (iz i = 0; held && !d->out.stopped && i < n; i++) {
+        Leftover *l = q->leftover.data + i;
+        if (equalfold(l->folder, q->sweepfolder)) {
+            l->heldtill = now + SWEEP_WAIT;  // all of it
+        }
+    }
+    q->sweepfolder  = {};
+    q->dirty        = 1;
+}
+
 // Removing: wait for its jobs, discard its files, then drop it.
 static void feedremove(QueueTask *q, Item *it)
 {
@@ -1139,16 +1402,14 @@ static void feedremove(QueueTask *q, Item *it)
         q->changes++;
         return;
     }
-    // While another item writes into the folder, the folders this one
-    // made stay (a discard keeps them), and aren't waited on
-    b32 sh   = shared(q, it);
+    // The folders it made stay (a discard keeps them) for a sweep, once
+    // nothing else is at work in its game folder
     b32 left = 0;
     for (iz k = 0; k < it->members.len; k++) {
         Member *m = it->members.data + k;
         Rec    *r = &m->rec;
         b32 own = m->state!=M_KEEP && m->state!=M_PLACED &&
-                  (r->part.ok || r->statefile.ok || r->staged.ok ||
-                   (r->dirs.len && !sh));
+                  (r->part.ok || r->statefile.ok || r->staged.ok);
         if (own && r->adopted) {
             // Galaxy's: left for it to finish, with a valid .state
             r->part = r->statefile = r->staged = {};
@@ -1156,12 +1417,13 @@ static void feedremove(QueueTask *q, Item *it)
         } else if (own) {
             left = 1;
             m->discard = 1;
-            if (!qstart(q, it, m, JOB_DISCARD, sh)) {
+            if (!qstart(q, it, m, JOB_DISCARD, 1)) {
                 return;
             }
         }
     }
     if (!left) {
+        leave(q, it);
         it->gone = 1;
         q->dirty = 1;
         q->removed++;
@@ -1267,7 +1529,9 @@ static void queuefeed(QueueTask *q)
             it->why   = {};
         }
         if (it->reconcile) {
-            qstart(q, it, 0, JOB_RECONCILE, 0);
+            if (!memberjobs(it)) {
+                qstart(q, it, 0, JOB_RECONCILE, 0);  // after its parts stop
+            }
             continue;
         } else if (q->paused || it->paused) {
             settle(q, it);
@@ -1307,10 +1571,12 @@ static void queuefeed(QueueTask *q)
         }
         settle(q, it);
         if (it->state == I_STAGED) {
-            qstart(q, it, 0, JOB_FINALIZE, !shared(q, it));
+            qstart(q, it, 0, JOB_FINALIZE, 0);  // its folders: leave()
             settle(q, it);
         }
     }
+
+    sweepstart(q, now);
 
     b32 awake = q->t.pending > 0;
     if (awake != q->awake) {
@@ -1320,7 +1586,7 @@ static void queuefeed(QueueTask *q)
 }
 
 // When something held may start again (ms), or 0 if nothing waits.
-static i64 queuewake(QueueTask *q)
+static i64 queuewake(QueueTask *q, b32 sweeps)
 {
     i64 r = 0;
     for (iz i = 0; i < q->items.len; i++) {
@@ -1341,7 +1607,15 @@ static i64 queuewake(QueueTask *q)
             r = q->netuntil;
         }
     }
-    return q->paused ? 0 : r;
+    r = q->paused ? 0 : r;
+    for (iz i = 0; sweeps && !q->sweep && i < q->leftover.len; i++) {
+        Leftover *l = q->leftover.data + i;
+        if (l->due && l->heldtill>os_time(q->app->os)) {
+            // A sweep Galaxy held, which runs even while paused
+            r = !r || l->heldtill<r ? l->heldtill : r;
+        }
+    }
+    return r;
 }
 
 // Copy running jobs' progress from the workers' slots.
@@ -1504,7 +1778,7 @@ static i32 queueadoptlook(QueueTask *q, View *v, Slice<i32> sets)
     for (iz i = 0; i < sets.len; i++) {
         Arena  scratch = qscratch(q);
         AddSum sum     = {};
-        Item   it      = planitem(&scratch, v, sets[i], 1, 1, now, &sum, q->next,
+        Item   it      = planitem(&scratch, q->fs, v, sets[i], 1, 1, now, &sum, q->next,
                                   pathbudget(q->fs->faults));
         if (!it.members.len) {
             continue;

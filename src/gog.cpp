@@ -544,7 +544,8 @@ static b32 tokenflush(App *app, Arena scratch)
 enum : i64 {
     MINUTE = 60*1000,
     HOUR   = 60*MINUTE,
-    MAXAGE = 24*HOUR,  // before a listing is fetched again
+    MAXAGE  = 24*HOUR,    // before a game's details are fetched again
+    LISTAGE = 5*MINUTE,   // the listing: a game just claimed shows next sync
 };
 
 // An authorized GET to embed.gog.com or api.gog.com, from any thread.
@@ -581,14 +582,20 @@ static HttpResp gogget(App *app, Arena *perm, Str url, iz maxbytes, Cancel *c)
         req.method   = "GET";
         req.url      = url;
         req.headers  = finish(&h);
+        // The response goes past the token and headers, which the retry
+        // below still compares and renews with
+        perm->beg = tmp.beg;
+        perm->end = tmp.end>perm->end ? tmp.end : perm->end;
         __atomic_fetch_add(&app->requests, 1, __ATOMIC_RELAXED);
         r = fetch(app->os, perm, req, maxbytes, c);
         if (r.err.data || r.status!=401 || attempt || app->norenew) {
             return r;
         }
-        // Retry with a new token, even one renewed but not saved
-        tokenrenew(app, tmp, t.access, c);
-        Token n = tokennow(app, &tmp);
+        // Retry with a new token, even one renewed but not saved, in
+        // scratch past the response, which may yet be returned
+        Arena past = *perm;
+        tokenrenew(app, past, t.access, c);
+        Token n = tokennow(app, &past);
         if (!n.access.len || n.access==t.access) {
             return r;
         }

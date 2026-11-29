@@ -15,7 +15,8 @@ static void usage(Out *o)
         "  selftest DIR      check the platform in DIR, in the temporary folder\n"
         "  probe MANUALURL   how GOG's CDN answers ranged requests for a file\n"
         "  allow [GAME...]   let magog change the library folder (--yes),\n"
-        "                    only those game folders if given; --off undoes\n"
+        "                    only those game folders if given, else all of\n"
+        "                    them; --off undoes\n"
         "  plan [SEL...]     what fetching would do (default: updates missing)\n"
         "  fetch SEL...      queue and download: updates, missing, a game's\n"
         "                    slug, a file name, or a manualUrl\n"
@@ -652,7 +653,8 @@ static Probe proberange(App *app, Arena *a, Str cdn, Str range, Str ifrange, b32
     req.headers = finish(&h);
     req.raw     = 1;
     HttpSink   sink = {probehead, probebody, &p};
-    HttpResult r    = os_http(app->os, *a, req, &sink, 0);
+    Arena      hs   = carve(a, (iz)1<<20);  // apart from what probehead keeps
+    HttpResult r    = os_http(app->os, hs, req, &sink, 0);
     __atomic_fetch_add(&app->requests, 1, __ATOMIC_RELAXED);
     if (r.err && r.err!=HTTP_EABORT) {
         p.head.status = -1;

@@ -100,7 +100,7 @@ static QWorld *qworld(Arena *a)
 {
     QWorld *w = alloc<QWorld>(a);
     w->a  = a;
-    w->os = newos(a, (iz)160<<20);
+    w->os = newos(a, (iz)256<<20);
     w->os->regionmax = (iz)48<<20;
     w->os->piece     = (iz)1<<20;
     vmkdir(w->os, "/lib");
@@ -127,7 +127,7 @@ static i32 qrun(QWorld *w, i32 steps)
     for (; i < steps; i++) {
         queuefeed(w->q);
         if (!w->q->t.pending) {
-            i64 at = queuewake(w->q);
+            i64 at = queuewake(w->q, 1);
             if (!at) {
                 break;
             }
@@ -501,16 +501,98 @@ static void test_queue(Test *t)
         qstop(w);
     }
 
-    // A crash at each step of placing: the next process finishes the
-    // saved plan instead of fetching again
+    // Galaxy finished magog's partial and moved it into the game folder,
+    // as it did on F:/gog: after a crash (reconcile) or a pause (the next
+    // read-back, or the next fetch of a partial), the file there is
+    // checked against GOG's checksums and kept, or, if it doesn't match,
+    // fetched anew with the other archived
+    for (i32 n = 0; n < 6; n++) {
+        i32 mode   = n % 3;  // 0 crash, 1 paused downloaded, 2 paused partial
+        b32 paused = mode != 0;
+        b32 bad    = n >= 3;
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        Str body  = xbytes(&a, 31<<20, 4);
+        qfile(w, Q_BETA, "1", "beta", "setup_beta.exe", body);
+        qrestart(w, paused ? Str{} : Str{"exit@chunk:1"});
+        qview(w);
+        queueadd(w->q, &w->view, qsets(w, Q_BETA), 0);
+        if (paused) {
+            for (i32 i = 0; i < 40 && !w->q->items[0].members[0].rec.part.ok; i++) {
+                queuefeed(w->q);
+                enginepump(w->e, 0);
+            }
+            queuepause(w->q, 1);
+            qrun(w, 100);
+            expect(t, "queue galaxy paused", qstates(w), "1:paused(downloaded)");
+            if (mode == 2) {
+                // As if paused before its last chunk: it reopens the part
+                Member *m = w->q->items[0].members.data;
+                m->state  = M_TODO;
+            }
+        } else {
+            void *jb[5] = {};
+            w->os->exitjmp = jb;
+            volatile b32 crashed = 0;
+            if (!__builtin_setjmp(jb)) {
+                qrun(w, 200);
+            } else {
+                crashed = 1;
+            }
+            w->os->exitjmp = 0;
+            expect(t, "queue galaxy crash", crashed ? Str("crashed") : Str("ran"), "crashed");
+        }
+
+        // Galaxy: the rest written in place, renamed in !Temp, then into
+        // the game folder, and !Temp/beta deleted with the .state
+        Str    dl   = "/lib/beta/!Temp/beta/setup_beta.exe.download";
+        Str    fin  = "/lib/beta/setup_beta.exe";
+        FileId part = os_fileid(w->os, a, dl);
+        expect(t, "queue galaxy part", part.ok ? Str("ok") : Str("none"), "ok");
+        Str data = clone(&a, body);
+        data.data[CHUNK_SIZE+5] ^= (u8)bad;
+        iz fd = os_fopen(w->os, a, dl, FOPEN_UPDATE);
+        os_fwrite(w->os, fd, data, 0);
+        os_fclose(w->os, fd);
+        os_move(w->os, a, dl, "/lib/beta/!Temp/beta/setup_beta.exe", part);
+        os_move(w->os, a, "/lib/beta/!Temp/beta/setup_beta.exe", fin, part);
+        os_remove(w->os, a, "/lib/beta/!Temp/beta/setup_beta.exe.state", {});
+        os_rmdir(w->os, a, "/lib/beta/!Temp/beta");
+        i64 before = w->q->items[0].members[0].rec.fetched;
+
+        if (paused) {
+            queuepause(w->q, 0);
+        } else {
+            qrestart(w, {});
+        }
+        qrun(w, 300);
+        Rec r = w->q->items[0].members[0].rec;
+        expect(t, "queue galaxy file", qsame(w->os, &a, fin, body), "same");
+        expect(t, "queue galaxy temp", os_stat(w->os, a, "/lib/beta/!Temp").exists ? Str("left") : Str("gone"), "gone");
+        if (!bad) {
+            expect(t, "queue galaxy kept", qstates(w), "1:done(keep)");
+            expect(t, "queue galaxy no fetch", istr(&a, r.fetched - before), "0");
+            expect(t, "queue galaxy same id", sameid(os_fileid(w->os, a, fin), part) ? Str("same") : Str("other"), "same");
+        } else {
+            expect(t, "queue galaxy refetched", qstates(w), "1:done(placed)");
+            expect(t, "queue galaxy fetched", istr(&a, r.fetched - before), "4");
+            Dirent *old  = os_list(w->os, &a, "/lib/beta/old");
+            Str     kept = old ? concat(&a, concat(&a, "/lib/beta/old/", old->name), "/setup_beta.exe") : Str{};
+            expect(t, "queue galaxy archived", old ? qsame(w->os, &a, kept, data) : Str("none"), "same");
+        }
+        qstop(w);
+    }
+
+    // A crash at each step of placing (one file: one step), or of the
+    // sweep after it (!Temp/beta, then !Temp): the next process finishes
+    // the saved plan instead of fetching again, then sweeps
     for (i32 n = 1; n <= 3; n++) {
         Arena   a = t->perm;
         QWorld *w = qworld(&a);
         Str body  = xbytes(&a, 1<<20, 6);
         qfile(w, Q_BETA, "1", "beta", "setup_beta.exe", body);
         Buf fb(&a);
-        print(&fb, "exit@step:");
-        print(&fb, (i64)n);
+        print(&fb, n==1 ? Str("exit@step:1") : n==2 ? Str("exit@sweep:1") : Str("exit@sweep:2"));
         qrestart(w, finish(&fb));
         qview(w);
         queueadd(w->q, &w->view, qsets(w, Q_BETA), 0);
@@ -524,6 +606,15 @@ static void test_queue(Test *t)
         }
         w->os->exitjmp = 0;
         expect(t, "queue step crash", crashed ? Str("crashed") : Str("ran"), "crashed");
+        if (n >= 2) {
+            // The sweep's leftovers come back from queue.json alone
+            Str qj = os_read(w->os, &a, queuepath(w->app, &a), 1<<20);
+            b32 has = 0;
+            for (iz i = 0; !has && i+10 <= qj.len; i++) {
+                has = Str{qj.data+i, 10} == "\"leftover\"";
+            }
+            expect(t, "queue sweep crash saved", istr(&a, has), "1");
+        }
         qrestart(w, {});
         qrun(w, 300);
         expect(t, "queue step crash done", qstates(w), "1:done(placed)");
@@ -703,7 +794,7 @@ static void test_queue(Test *t)
     }
 
     // Removing one of two items in one folder ends, while the other is
-    // paused: the folders it made stay for that one
+    // paused: the folders it made are swept, then made again for that one
     {
         Arena   a = t->perm;
         QWorld *w = qworld(&a);
@@ -723,7 +814,216 @@ static void test_queue(Test *t)
         i32 steps = qrun(w, 400);
         expect(t, "queue shared removed", qstates(w), "2:paused(todo)");
         expect(t, "queue shared settles", steps<400 ? Str("yes") : Str("no"), "yes");
-        expect(t, "queue shared folder", os_stat(w->os, a, "/lib/alpha").exists ? Str("kept") : Str("gone"), "kept");
+        // Nothing at work in alpha meanwhile: swept, and made again later
+        expect(t, "queue shared folder", os_stat(w->os, a, "/lib/alpha").exists ? Str("kept") : Str("gone"), "gone");
+        // ...and that one removes them when it finishes, across a restart
+        qstop(w);
+        os_fclose(w->os, w->app->actlog);  // that process exits
+        qrestart(w, {});
+        queueitempause(w->q, 2, 0);
+        qrun(w, 600);
+        expect(t, "queue shared heir", qstates(w), "2:done(placed)");
+        expect(t, "queue shared heir temp", os_stat(w->os, a, "/lib/alpha/!Temp").exists ? Str("left") : Str("gone"), "gone");
+        qstop(w);
+    }
+
+    // Two items fetching into one folder at once: the first to finish
+    // leaves its folders, swept once the other is done
+    {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        Str small = xbytes(&a, 1<<20, 4);
+        Str big   = xbytes(&a, 31<<20, 5);
+        qfile(w, Q_ALPHA,  "2", "alpha", "setup_alpha.exe", small);
+        qfile(w, Q_ALPHA1, "2", "alpha", "alpha_bonus.exe", big);
+        qrestart(w, {});
+        qview(w);
+        queueadd(w->q, &w->view, qsets(w, Q_ALPHA), 0);
+        queueadd(w->q, &w->view, qsets(w, Q_ALPHA1), 0);
+        i32 handed = 0;
+        for (i32 i = 0; i < 600 && w->q->items[1].state!=I_DONE; i++) {
+            queuefeed(w->q);
+            enginepump(w->e, 0);
+            handed |= w->q->items[0].state==I_DONE && w->q->items[1].state!=I_DONE &&
+                      w->q->leftover.len;
+        }
+        qrun(w, 200);  // the sweep once both are done
+        expect(t, "queue together swept", istr(&a, w->q->leftover.len), "0");
+        expect(t, "queue together", qstates(w), "1:done(placed) 2:done(placed)");
+        expect(t, "queue together handed", istr(&a, handed), "1");
+        expect(t, "queue together small", qsame(w->os, &a, "/lib/alpha/setup_alpha.exe", small), "same");
+        expect(t, "queue together big", qsame(w->os, &a, "/lib/alpha/alpha_bonus.exe", big), "same");
+        expect(t, "queue together temp", os_stat(w->os, a, "/lib/alpha/!Temp").exists ? Str("left") : Str("gone"), "gone");
+        qstop(w);
+    }
+
+    // A sweep safefs refuses (alpha not allowed) is parked, not retried
+    // on a timer, and doesn't keep beta's from running
+    {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        qrestart(w, {});
+        Str dirs[] = {"alpha", "alpha/!Temp", "alpha/!Temp/alpha",
+                      "beta", "beta/!Temp", "beta/!Temp/beta"};
+        for (i32 i = 0; i < 6; i++) {
+            vmkdir(w->os, concat(&a, "/lib/", dirs[i]));
+        }
+        for (i32 i = 0; i < 6; i++) {
+            if (i%3 == 0) continue;  // game folders: not leftovers here
+            addleftover(w->q, i<3 ? Str("alpha") : Str("beta"), dirs[i],
+                        os_fileid(w->os, a, concat(&a, "/lib/", dirs[i])));
+            fscreated(w->fs, dirs[i]);
+        }
+        w->fs->limited = 1;
+        *upsert(&w->fs->only, Str("beta"), &a) = 1;
+        qrun(w, 100);
+        Buf b(&a);
+        for (iz i = 0; i < w->q->leftover.len; i++) {
+            print(&b, w->q->leftover[i].dir);
+            print(&b, w->q->leftover[i].due ? Str(" due ") : Str(" parked "));
+        }
+        expect(t, "queue sweep refused", finish(&b), "alpha/!Temp parked alpha/!Temp/alpha parked ");
+        expect(t, "queue sweep refused kept", os_stat(w->os, a, "/lib/alpha/!Temp/alpha").exists ? Str("kept") : Str("gone"), "kept");
+        expect(t, "queue sweep other", os_stat(w->os, a, "/lib/beta/!Temp").exists ? Str("left") : Str("gone"), "gone");
+        expect(t, "queue sweep no timer", istr(&a, w->q->leftover[0].heldtill), "0");
+        qstop(w);
+    }
+
+    // While Galaxy runs, magog's own empty folders are swept all the same
+    {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        Str body  = xbytes(&a, 1<<20, 6);
+        qfile(w, Q_BETA, "1", "beta", "setup_beta.exe", body);
+        qrestart(w, {});
+        qview(w);
+        w->os->running = "GalaxyClient.exe";
+        queueadd(w->q, &w->view, qsets(w, Q_BETA), 0);
+        qsettle(w);
+        expect(t, "queue sweep galaxy", qstates(w), "1:done(placed)");
+        expect(t, "queue sweep galaxy swept", istr(&a, w->q->leftover.len), "0");
+        expect(t, "queue sweep galaxy temp", os_stat(w->os, a, "/lib/beta/!Temp").exists ? Str("left") : Str("gone"), "gone");
+        qstop(w);
+    }
+
+    // ... but not in a game folder whose !Temp holds something of
+    // Galaxy's: that one waits for Galaxy to close
+    {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        qrestart(w, {});
+        Str dirs[] = {"alpha", "alpha/!Temp", "alpha/!Temp/alpha",
+                      "beta", "beta/!Temp", "beta/!Temp/beta"};
+        for (i32 i = 0; i < 6; i++) {
+            vmkdir(w->os, concat(&a, "/lib/", dirs[i]));
+        }
+        vput(w->os, "/lib/beta/!Temp/beta/setup_beta.exe.download", "x");
+        for (i32 j = 0; j < 6; j++) {
+            i32 i = (j+3) % 6;  // beta's first: alpha's never wait on it
+            if (i%3 == 0) continue;
+            addleftover(w->q, i<3 ? Str("alpha") : Str("beta"), dirs[i],
+                        os_fileid(w->os, a, concat(&a, "/lib/", dirs[i])));
+            fscreated(w->fs, dirs[i]);
+        }
+        w->os->running = "GalaxyClient.exe";
+        qsettle(w);
+        Buf b(&a);
+        for (iz i = 0; i < w->q->leftover.len; i++) {
+            print(&b, w->q->leftover[i].dir);
+            print(&b, w->q->leftover[i].due ? Str(" due ") : Str(" parked "));
+        }
+        expect(t, "queue sweep galaxy held", finish(&b), "beta/!Temp due beta/!Temp/beta due ");
+        expect(t, "queue sweep galaxy alpha", os_stat(w->os, a, "/lib/alpha/!Temp").exists ? Str("left") : Str("gone"), "gone");
+        expect(t, "queue sweep galaxy beta", os_stat(w->os, a, "/lib/beta/!Temp/beta").exists ? Str("kept") : Str("gone"), "kept");
+        expect(t, "queue sweep galaxy timer", w->q->leftover[0].heldtill>0 ? Str("set") : Str("none"), "set");
+        w->os->running = {};
+        os_remove(w->os, a, "/lib/beta/!Temp/beta/setup_beta.exe.download", {});
+        qrun(w, 100);
+        expect(t, "queue sweep galaxy closed", istr(&a, w->q->leftover.len), "0");
+        qstop(w);
+    }
+
+    // ... nor ever a folder at a path magog made that isn't the one it
+    // made: Galaxy may have made it anew, to download into. It is theirs,
+    // and the !Temp holding it stays. The identities survive a restart.
+    // Without a recorded identity, a sweep waits for Galaxy to close.
+    for (i32 n = 0; n < 2; n++) {
+        b32     known = n == 0;
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        qrestart(w, {});
+        Str dirs[] = {"alpha/!Temp", "alpha/!Temp/alpha"};
+        vmkdir(w->os, "/lib/alpha");
+        for (i32 i = 0; i < 2; i++) {
+            Str d = concat(&a, "/lib/", dirs[i]);
+            vmkdir(w->os, d);
+            addleftover(w->q, "alpha", dirs[i], known ? os_fileid(w->os, a, d) : FileId{});
+            fscreated(w->fs, dirs[i]);
+        }
+        queuesave(w->q);
+        qrestart(w, {});
+        b32 saved = w->q->leftover.len==2 && w->q->leftover[1].id.ok==known;
+        expect(t, "queue sweep id saved", saved ? Str("same") : Str("lost"), "same");
+        os_rmdir(w->os, a, "/lib/alpha/!Temp/alpha");
+        vmkdir(w->os, "/lib/alpha/!Temp/alpha");  // Galaxy's now
+        w->os->running = "GalaxyClient.exe";
+        qsettle(w);
+        Str left = os_stat(w->os, a, "/lib/alpha/!Temp/alpha").exists ? Str("kept") : Str("gone");
+        expect(t, "queue sweep remade kept", left, "kept");
+        if (known) {
+            // !Temp holds theirs now: given up, not swept again
+            expect(t, "queue sweep remade theirs", istr(&a, w->q->leftover.len), "0");
+        } else {
+            expect(t, "queue sweep unknown held", w->q->leftover.len==2 && w->q->leftover[0].heldtill>0 ? Str("held") : Str("not held"), "held");
+        }
+        w->os->running = {};
+        qrun(w, 100);
+        // Galaxy closed: still theirs if known; by path, as before, if not
+        left = os_stat(w->os, a, "/lib/alpha/!Temp/alpha").exists ? Str("kept") : Str("gone");
+        expect(t, "queue sweep remade closed", left, known ? Str("kept") : Str("gone"));
+        qstop(w);
+    }
+
+    // A set in a game folder the allowlist leaves out is never queued
+    {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        qfile(w, Q_ALPHA, "2", "alpha", "setup_alpha.exe", xbytes(&a, 1<<20, 4));
+        qrestart(w, {});
+        qview(w);
+        w->fs->limited = 1;
+        *upsert(&w->fs->only, Str("beta"), &a) = 1;
+        AddSum s = queueadd(w->q, &w->view, qsets(w, Q_ALPHA), 0);
+        expect(t, "queue outside", istr(&a, s.outside), "1");
+        expect(t, "queue outside items", istr(&a, w->q->items.len), "0");
+        *upsert(&w->fs->only, Str("alpha"), &a) = 1;
+        s = queueadd(w->q, &w->view, qsets(w, Q_ALPHA), 0);
+        expect(t, "queue outside allowed", istr(&a, s.items), "1");
+        qstop(w);
+    }
+
+    // The only other item in the folder is removed while one finalizes
+    {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        qfile(w, Q_ALPHA,  "2", "alpha", "setup_alpha.exe", xbytes(&a, 1<<20, 4));
+        qfile(w, Q_ALPHA1, "2", "alpha", "alpha_bonus.exe", xbytes(&a, 1<<20, 5));
+        qrestart(w, {});
+        qview(w);
+        queueadd(w->q, &w->view, qsets(w, Q_ALPHA), 0);
+        queueadd(w->q, &w->view, qsets(w, Q_ALPHA1), 0);
+        queueitempause(w->q, 2, 1);
+        i32 fin = 0;
+        for (i32 i = 0; i < 600 && !fin; i++) {
+            queuefeed(w->q);
+            fin = w->q->items[0].job && w->q->items[0].jobkind==JOB_FINALIZE;
+            if (!fin) enginepump(w->e, 0);
+        }
+        expect(t, "queue lone finalize", istr(&a, fin), "1");
+        expect(t, "queue lone remove", queueremove(w->q, 2).data ? Str("refused") : Str("ok"), "ok");
+        qrun(w, 300);
+        expect(t, "queue lone done", qstates(w), "1:done(placed)");
+        expect(t, "queue lone temp", os_stat(w->os, a, "/lib/alpha/!Temp").exists ? Str("left") : Str("gone"), "gone");
         qstop(w);
     }
 

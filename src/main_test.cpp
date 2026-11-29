@@ -37,6 +37,8 @@ struct VFile {
     Str    path;     // absolute, forward slashes, as spelled when made
     VNode *node;     // null for a directory
     u64    dirid;    // an explicit directory's identity
+    i64    dirtime;  // an explicit directory's: os_time an entry last
+                     //   came or went, as NTFS keeps it
     b32    isdir;    // an explicit, perhaps empty, directory
     b32    reparse;  // a link: os_haslink sees it, primitives refuse it
 };
@@ -149,6 +151,19 @@ enum : i32 {
     __builtin_trap();
 }
 
+static Str vparent(Str path);
+
+// An entry came or went in path's directory.
+static void vtouch(Os *os, Str path)
+{
+    Str d = vparent(path);
+    for (VFile *f = os->files; f; f = f->next) {
+        if (f->isdir && equalfold(f->path, d)) {
+            f->dirtime = os->now;
+        }
+    }
+}
+
 static VFile *vfind(Os *os, Str path, b32 create)
 {
     for (VFile *f = os->files; f; f = f->next) {
@@ -163,6 +178,7 @@ static VFile *vfind(Os *os, Str path, b32 create)
     f->path   = clone(&os->mem, path);
     f->next   = os->files;
     os->files = f;
+    vtouch(os, path);
     return f;
 }
 
@@ -215,7 +231,8 @@ static void vmkdir(Os *os, Str path)
 {
     VFile *f = vfind(os, path, 1);
     if (!f->isdir) {
-        f->dirid = ++os->nextid;
+        f->dirid   = ++os->nextid;
+        f->dirtime = os->now;
     }
     f->isdir = 1;
     f->node  = 0;
@@ -462,6 +479,7 @@ static FileId os_fileid(Os *os, Arena, Str path)
     } else if (f && f->isdir) {
         r.volume  = 1;
         r.index   = f->dirid;
+        r.mtime   = f->dirtime;
         r.links   = 1;
         r.isdir   = 1;
         r.reparse = f->reparse;
@@ -637,7 +655,9 @@ static b32 os_move(Os *os, Arena, Str from, Str to, FileId want)
             (t && t!=f) || (!t && visdir(os, to)) || !visdir(os, vparent(to))) {
         return 0;
     }
+    vtouch(os, from);
     f->path = clone(&os->mem, to);
+    vtouch(os, to);
     return 1;
 }
 
@@ -659,6 +679,7 @@ static void vunlink(Os *os, VFile *f)
     for (VFile **p = &os->files; *p; p = &(*p)->next) {
         if (*p == f) {
             *p = f->next;
+            vtouch(os, f->path);
             return;
         }
     }
@@ -932,6 +953,8 @@ static Str vreqs(Os *os)
 static HttpResult os_http(Os *os, Arena scratch, HttpReq req, HttpSink *sink, Cancel *c)
 {
     __atomic_fetch_add(&os->requests, 1, __ATOMIC_RELAXED);
+    Arena rbuf = scratch;  // pieces land here, as a platform's read buffer
+    scratch.beg += scratch.end-scratch.beg>(iz)2<<20 ? (iz)1<<20 : 0;
     os->lastreq = clone(&os->mem, req.headers);
     vlogreq(os, &req);
     HttpResult res = {};
@@ -1035,8 +1058,9 @@ static HttpResult os_http(Os *os, Arena scratch, HttpReq req, HttpSink *sink, Ca
             res.msg = "connection reset";
             return res;
         }
-        // A copy, as a platform's buffer would be
-        Arena t = scratch;
+        // A copy, as a platform's buffer would be: at the start of the
+        // scratch it was given, where a sink sharing that arena writes
+        Arena t = rbuf;
         iz    n = body.len-off<piece ? body.len-off : piece;
         n = cutat>off && cutat<off+n ? cutat-off : n;
         Str   p = clone(&t, takehead(cuthead(body, off), n));
@@ -1208,7 +1232,7 @@ static Str istr(Arena *a, i64 v)
 
 int main()
 {
-    iz    cap = (iz)1<<28;
+    iz    cap = (iz)1<<29;
     byte *mem = (byte *)malloc((uz)cap);
     Test  t   = {};
     t.perm = {mem, mem+cap};

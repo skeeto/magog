@@ -610,14 +610,17 @@ static void test_sync(Test *t)
     expect(t, "sync resolved bytes", istr(&a, rec.bytes), "888");
     expect(t, "sync regions", istr(&a, app->regions), "0");
 
-    // An hour later: all from the cache but one refreshed record
+    // An hour later: details from the cache, the listing fetched again
+    // (GOG cleared Alpha's flag when its details were fetched)
     os->now += HOUR;
+    os->routes = 0;
+    syncroutes(app, &a, 0, 0);
     got = runsync(app, &a, &status);
     expect(t, "sync cached", got,
            "library: 2 games\n"
-           "details: 0 requests so far\n"
+           "details: 1 requests so far\n"
            "3/3\n"
-           "done, 2 requests, 0 failed\n");
+           "done, 3 requests, 0 failed\n");
 
     // Two days later Beta is flagged, and its checksum XML fails: its
     // record stands and its mark stays

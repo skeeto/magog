@@ -287,6 +287,21 @@ static void test_transfer(Test *t)
         xdone(w);
     }
 
+    // Chunks ending part way through what the platform read, with and
+    // without an XML: what the sink writes meanwhile never lands on the
+    // bytes still to come, and its scratch doesn't grow per chunk
+    for (i32 noxml = 0; noxml < 2; noxml++) {
+        Arena   a = t->perm;
+        XWorld *w = xworld(&a, 3*CHUNK_SIZE + 1000, noxml);
+        w->os->piece = (CHUNK_SIZE-16) / 6;  // chunk k ends 16k bytes into a piece
+        Str name = noxml ? Str("xfer odd noxml") : Str("xfer odd");
+        expect(t, name, xfetch(w), "downloaded");
+        Str got = os_read(w->os, &a, "/lib/alpha/!Temp/alpha/setup.exe.download", 4*CHUNK_SIZE);
+        expect(t, concat(&a, name, " data"), got==w->body ? Str("same") : Str("differs"), "same");
+        expect(t, concat(&a, name, " fetched"), istr(&a, w->rec.fetched), "4");
+        xdone(w);
+    }
+
     // A connection reset in the middle of chunk 1: chunk 0 is kept
     {
         Arena   a = t->perm;
