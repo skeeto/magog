@@ -2247,6 +2247,11 @@ static b32 os_eventinit(Event *e)
     return e->h[0] != 0;
 }
 
+static void os_eventfree(Event *e)
+{
+    CloseHandle((uz)e->h[0]);
+}
+
 static void os_signal(Event *e)
 {
     SetEvent((uz)e->h[0]);

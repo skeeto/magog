@@ -1105,9 +1105,10 @@ static VRoute *vroute(Os *os, Str method, Str url, i32 status, Str body)
 }
 
 // No threads; locks do nothing; an event is a flag that a wait takes.
-static b32 os_thread(Os *os, void (*)(void *), void *)
+// The read-ahead, refused its thread, reads each piece when asked.
+static b32 os_thread(Os *os, void (*fn)(void *), void *)
 {
-    if (os->failthread) {
+    if (os->failthread || fn==readerthread) {
         return 0;
     }
     fprintf(stderr, "magog_test: a test started a thread\n");
@@ -1124,6 +1125,8 @@ static b32 os_eventinit(Event *e)
     e->h[0] = 0;
     return 1;
 }
+
+static void os_eventfree(Event *) {}
 
 static void os_signal(Event *e)
 {

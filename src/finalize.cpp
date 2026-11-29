@@ -258,25 +258,24 @@ static Hashed hashfile(Worker *w, Arena *a, Str path, Checksum *xml, b32 stopfir
     r.nchunks = (i32)chunkcount(total);
     __atomic_store_n(&w->slot.total, total, __ATOMIC_RELAXED);
 
-    u8 *buf = alloc<u8>(a, READ_PIECE + 4096);
-    buf += (4096 - (uz)buf%4096) % 4096;
-    Md5 whole = md5init();
-    Md5 part  = md5init();
-    i32 k     = 0;
+    Md5        whole = md5init();
+    Md5        part  = md5init();
+    i32        k     = 0;
+    ReadAhead *ra    = readahead(os, a, fd, total);
     for (i64 off = 0; off < total;) {
         if (jobstopped(w)) {
+            readdone(ra);
             os_fclose(os, fd);
             r.err = "stopped";
             return r;
         }
-        iz got = os_fread(os, fd, buf, READ_PIECE, off);
-        if (got <= 0) {
+        Str p = readnext(ra);
+        if (!p.data) {
+            readdone(ra);
             os_fclose(os, fd);
             r.err = "could not read it";
             return r;
         }
-        got = total-off<got ? (iz)(total-off) : got;
-        Str p = {buf, got};
         md5update(&whole, p);
         while (p.len) {
             i64 cend = k*CHUNK_SIZE + chunklen(total, k);
@@ -292,6 +291,7 @@ static Hashed hashfile(Worker *w, Arena *a, Str path, Checksum *xml, b32 stopfir
                 part = md5init();
                 k++;
                 if (bad && stopfirst && match) {
+                    readdone(ra);
                     os_fclose(os, fd);
                     r.ok = 1;
                     return r;
@@ -300,6 +300,7 @@ static Hashed hashfile(Worker *w, Arena *a, Str path, Checksum *xml, b32 stopfir
         }
         __atomic_store_n(&w->slot.done, off, __ATOMIC_RELAXED);
     }
+    readdone(ra);
     os_fclose(os, fd);
     r.md5 = md5hex(a, md5final(&whole));
     r.ok  = 1;

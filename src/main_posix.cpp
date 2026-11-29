@@ -2173,6 +2173,12 @@ static b32 os_eventinit(Event *e)
     return 1;
 }
 
+static void os_eventfree(Event *e)
+{
+    close((i32)e->h[0]);
+    close((i32)e->h[1]);
+}
+
 // A full pipe (EAGAIN) is already signaled. Preserves errno.
 static void os_signal(Event *e)
 {

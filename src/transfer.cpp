@@ -1484,6 +1484,109 @@ enum : iz {
     READ_PIECE = (iz)4 << 20,
 };
 
+// Read-ahead: a file read in READ_PIECE pieces by a thread of its own,
+// one piece ahead of the hashing, so the disk isn't idle while a piece
+// is hashed. Without a thread (or the events it needs), each piece is
+// read when asked for.
+struct ReadAhead {
+    Os   *os;
+    iz    fd;
+    i64   total;
+    i64   next;     // the piece readnext returns next
+    u8   *buf[2];
+    iz    got[2];
+    Event ev[5];    // full 0 and 1, empty 0 and 1, the thread exited
+    i32   nev;      // of those, made
+    b32   threaded;
+    b32   stop;     // atomic
+};
+
+enum : i32 {
+    RA_FULL   = 0,
+    RA_EMPTY  = 2,
+    RA_EXITED = 4,
+};
+
+static void readerthread(void *arg)
+{
+    ReadAhead *r = (ReadAhead *)arg;
+    for (i64 i = 0; i*READ_PIECE < r->total; i++) {
+        i32 s = (i32)(i & 1);
+        if (i >= 2) {
+            os_wait(r->ev + RA_EMPTY + s, -1);  // readnext is done with it
+        }
+        if (__atomic_load_n(&r->stop, __ATOMIC_ACQUIRE)) {
+            break;
+        }
+        r->got[s] = os_fread(r->os, r->fd, r->buf[s], READ_PIECE, i*READ_PIECE);
+        os_signal(r->ev + RA_FULL + s);
+        if (r->got[s] <= 0) {
+            break;
+        }
+    }
+    os_signal(r->ev + RA_EXITED);
+}
+
+static u8 *alignedpiece(Arena *a)
+{
+    u8 *buf = allocbytes(a, READ_PIECE + 4096);
+    return buf + (4096 - (uz)buf%4096) % 4096;
+}
+
+// Start reading total bytes of fd, opened FOPEN_UNBUFFERED. Each one
+// must end with readdone.
+static ReadAhead *readahead(Os *os, Arena *a, iz fd, i64 total)
+{
+    ReadAhead *r = alloc<ReadAhead>(a);
+    r->os     = os;
+    r->fd     = fd;
+    r->total  = total;
+    r->buf[0] = alignedpiece(a);
+    for (; r->nev<countof(r->ev) && os_eventinit(r->ev+r->nev); r->nev++) {}
+    if (r->nev == countof(r->ev)) {
+        r->buf[1]   = alignedpiece(a);
+        r->threaded = os_thread(os, readerthread, r);
+    }
+    return r;
+}
+
+// The next piece, the last one cut to total: null data if it couldn't
+// be read, or came up short before the end.
+static Str readnext(ReadAhead *r)
+{
+    i64 i = r->next++;
+    i32 s = r->threaded ? (i32)(i & 1) : 0;
+    if (r->threaded) {
+        if (i) {
+            os_signal(r->ev + RA_EMPTY + !s);  // done with the last piece
+        }
+        os_wait(r->ev + RA_FULL + s, -1);
+    } else {
+        r->got[0] = os_fread(r->os, r->fd, r->buf[0], READ_PIECE, i*READ_PIECE);
+    }
+    i64 off  = i*READ_PIECE;
+    i64 want = r->total-off<READ_PIECE ? r->total-off : (i64)READ_PIECE;
+    Str p    = {};
+    if (r->got[s] >= want) {
+        p = {r->buf[s], (iz)want};
+    }
+    return p;
+}
+
+// Stop the thread, wait for it, and free the events.
+static void readdone(ReadAhead *r)
+{
+    if (r->threaded) {
+        __atomic_store_n(&r->stop, 1, __ATOMIC_RELEASE);
+        os_signal(r->ev + RA_EMPTY);
+        os_signal(r->ev + RA_EMPTY + 1);
+        os_wait(r->ev + RA_EXITED, -1);
+    }
+    for (i32 i = 0; i < r->nev; i++) {
+        os_eventfree(r->ev + i);
+    }
+}
+
 static void jobreadback(Worker *w, Arena *a, JobSpec *j, JobOut *o)
 {
     Xfer *x = xbegin(w, a, j, o);
@@ -1520,27 +1623,25 @@ static void jobreadback(Worker *w, Arena *a, JobSpec *j, JobOut *o)
         return xend(x, o, OUT_BLOCKED, concat(&x->perm, x->rec.file,
                     ".download in !Temp was changed by another program"));
     }
-    u8 *buf = alloc<u8>(&x->perm, READ_PIECE + 4096);
-    buf += (4096 - (uz)buf%4096) % 4096;
-
-    Md5  whole = md5init();
-    Md5  part  = md5init();
-    i32  k     = 0;
-    i32  nbad  = 0;
-    u8  *bad   = alloc<u8>(&x->perm, x->n);
-    i64  off   = 0;
+    Md5        whole = md5init();
+    Md5        part  = md5init();
+    i32        k     = 0;
+    i32        nbad  = 0;
+    u8        *bad   = alloc<u8>(&x->perm, x->n);
+    i64        off   = 0;
+    ReadAhead *ra    = readahead(os, &x->perm, fd, x->total);
     while (off < x->total) {
         if (jobstopped(w)) {
+            readdone(ra);
             os_fclose(os, fd);
             return xend(x, o, OUT_FAILED, "stopped");
         }
-        iz got = os_fread(os, fd, buf, READ_PIECE, off);
-        if (got <= 0) {
+        Str p = readnext(ra);
+        if (!p.data) {
+            readdone(ra);
             os_fclose(os, fd);
             return xend(x, o, OUT_FAILED, "could not read the partial back");
         }
-        got = x->total-off<got ? (iz)(x->total-off) : got;
-        Str p = {buf, got};
         md5update(&whole, p);
         while (p.len) {
             i64 cend = k*CHUNK_SIZE + chunklen(x->total, k);
@@ -1562,6 +1663,7 @@ static void jobreadback(Worker *w, Arena *a, JobSpec *j, JobOut *o)
         x->donebytes = off;
         xslot(x, 0);
     }
+    readdone(ra);
     os_fclose(os, fd);
     Str got = md5hex(&x->perm, md5final(&whole));
 

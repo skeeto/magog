@@ -323,6 +323,7 @@ static void       os_lockinit(Lock *);
 static void       os_lock(Lock *);
 static void       os_unlock(Lock *);
 static b32        os_eventinit(Event *);
+static void       os_eventfree(Event *);
 static void       os_signal(Event *);
 // Wait up to ms (forever if negative). 1 if signaled.
 static b32        os_wait(Event *, i32 ms);
