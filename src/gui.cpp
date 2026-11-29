@@ -513,11 +513,39 @@ static void setscale(Gui *g, f32 scale)
 }
 
 
-// gui.ini: the window's place, the view and the theme, as lines of
-// "key value". ImGui itself never reads or writes a file.
+// gui.ini: the window's place, the view, the theme and the filter, as
+// lines of "key value". ImGui itself never reads or writes a file.
+
+// The filter's switches by name, as gui.ini lists those that are on.
+struct FilterWord {
+    Str  name;
+    iz   offset;  // of its b32 in ViewFilter
+};
+
+static FilterWord const filterwords[] = {
+    {"windows",    __builtin_offsetof(ViewFilter, os) + OS_WINDOWS*sizeof(b32)},
+    {"mac",        __builtin_offsetof(ViewFilter, os) + OS_MAC*sizeof(b32)},
+    {"linux",      __builtin_offsetof(ViewFilter, os) + OS_LINUX*sizeof(b32)},
+    {"installers", __builtin_offsetof(ViewFilter, installers)},
+    {"dlc",        __builtin_offsetof(ViewFilter, dlc)},
+    {"patches",    __builtin_offsetof(ViewFilter, patches)},
+    {"extras",     __builtin_offsetof(ViewFilter, extras)},
+    {"mp3",        __builtin_offsetof(ViewFilter, mp3)},
+    {"flac",       __builtin_offsetof(ViewFilter, flac)},
+    {"hidden",     __builtin_offsetof(ViewFilter, hidden)},
+    {"ignored",    __builtin_offsetof(ViewFilter, showignored)},
+};
+
+static b32 *filterword(ViewFilter *f, i32 i)
+{
+    return (b32 *)((u8 *)f + filterwords[i].offset);
+}
 
 static void loadini(Gui *g, Arena scratch)
 {
+    // A saved filter replaces the default whole: "filter on WORD..." then
+    // a "filter lang NAME" per language, none meaning all of them
+    b32 filtered = 0;
     Str src = os_read(g->os, &scratch, g->inipath, 1<<16);
     Cut c = {};
     c.tail = src;
@@ -549,6 +577,22 @@ static void loadini(Gui *g, Arena scratch)
             }
         } else if (key == "theme") {
             g->theme = parsetheme(val);
+        } else if (key == "filter") {
+            if (!filtered) {
+                g->filter = {};
+                filtered  = 1;
+            }
+            Cut f = cut(val, ' ');
+            if (f.head == "on") {
+                for (Cut w = cut(f.tail, ' '); w.head.len || w.ok; w = cut(w.tail, ' ')) {
+                    for (i32 i = 0; i < countof(filterwords); i++) {
+                        if (w.head == filterwords[i].name) *filterword(&g->filter, i) = 1;
+                    }
+                    if (!w.ok) break;
+                }
+            } else if (f.head=="lang" && f.tail.len) {
+                g->filter.langs = push(&g->perm, g->filter.langs, clone(&g->perm, f.tail));
+            }
         }
     }
 }
@@ -570,7 +614,19 @@ static void saveini(Gui *g, Arena scratch)
     print(&b, viewkeys[g->tab]);
     print(&b, "\ntheme ");
     print(&b, themenames[g->theme]);
+    print(&b, "\nfilter on");
+    for (i32 i = 0; i < countof(filterwords); i++) {
+        if (*filterword(&g->filter, i)) {
+            putbyte(&b, ' ');
+            print(&b, filterwords[i].name);
+        }
+    }
     putbyte(&b, '\n');
+    for (iz i = 0; i < g->filter.langs.len; i++) {
+        print(&b, "filter lang ");
+        print(&b, g->filter.langs[i]);
+        putbyte(&b, '\n');
+    }
     savefile(g->app, scratch, g->inipath, finish(&b));
 }
 
