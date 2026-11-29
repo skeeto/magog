@@ -22,7 +22,8 @@ static Str escaped(Arena *a, Str s)
 // supports, with no way to reach outside its directory: not empty, "."
 // or "..", none of <>:"/\|?* or control characters, no trailing dot or
 // space, not a Windows device name (with or without an extension),
-// valid UTF-8, at most 255 UTF-16 units, and nothing like an 8.3 alias.
+// valid UTF-8, at most 255 UTF-16 units and 255 bytes, and nothing like
+// an 8.3 alias.
 static b32 safename(Str name)
 {
     if (!name.len || name=="." || name=="..") {
@@ -60,8 +61,8 @@ static b32 safename(Str name)
         }
         units += r>0xffff ? 2 : 1;
     }
-    if (units > 255) {
-        return 0;
+    if (units>255 || name.len>255) {
+        return 0;  // NTFS counts UTF-16 units, ext4 and APFS bytes
     }
 
     // Device names: the part before the first dot, ignoring trailing
@@ -493,7 +494,8 @@ static b32 hasancestor(App *app, Arena scratch, Str path, FileId id)
         }
         Str    dir = takehead(path, end);
         b32    top = dir.len==2 && dir[1]==':';
-        FileId now = os_fileid(app->os, scratch, top ? concat(&scratch, dir, "/") : dir);
+        Str    at  = top ? concat(&scratch, dir, "/") : dir;
+        FileId now = os_fileid(app->os, scratch, at);
         if (sameid(now, id)) {
             return 1;
         }
@@ -525,8 +527,6 @@ static Fs *libfs(App *app, Arena *perm, LibConfig *c)
     }
 
     Str  r        = fs->root;
-    b32  absolute = (r.len>=3 && letter(r[0]) && r[1]==':' && r[2]=='/') ||
-                    (r.len>=1 && r[0]=='/');
     b32  plain    = 1;
     for (Cut p = {{}, r, 1}; p.ok;) {
         p = cut(p.tail, '/');
@@ -535,12 +535,13 @@ static Fs *libfs(App *app, Arena *perm, LibConfig *c)
     }
     FileId data   = os_fileid(app->os, *perm, app->datadir);
     FileId here   = os_fileid(app->os, *perm, r);
+    Str    mark   = concat(perm, r, "/.magog-fixture");
     Str    why    = {};
-    if (!absolute) {
+    if (!absolute(r)) {
         why = "it is not an absolute path";
     } else if (!plain) {
         why = "it has a ., .., 8.3 or backslashed name in it";
-    } else if (os_stat(app->os, *perm, concat(perm, r, "/.magog-fixture")).exists) {
+    } else if (os_stat(app->os, *perm, mark).exists) {
         why = "it is a test fixture";
     } else if (equalfold(app->datadir, r) || belowdir(app->datadir, r) ||
                belowdir(r, app->datadir) ||
@@ -732,13 +733,13 @@ static Str trashwhy(i32 r)
     switch (r) {
     case TRASH_OK:      return {};
     case TRASH_NOTFILE: return "not the file that was confirmed";
-    case TRASH_TOOLONG: return "path too long for the Recycle Bin";
-    case TRASH_TOOBIG:  return "too big for the Recycle Bin";
-    case TRASH_NUKE:    return "the Recycle Bin on this drive deletes at once";
-    case TRASH_NOBIN:   return "the Recycle Bin's size is unknown";
+    case TRASH_TOOLONG: return "path too long for the " MAGOG_BIN;
+    case TRASH_TOOBIG:  return "too big for the " MAGOG_BIN;
+    case TRASH_NUKE:    return "the " MAGOG_BIN " on this drive deletes at once";
+    case TRASH_NOBIN:   return "the " MAGOG_BIN "'s size is unknown";
     case TRASH_NUKED:   return "DELETED FOR GOOD, NOT RECYCLED";
     }
-    return "the Recycle Bin refused it";
+    return "the " MAGOG_BIN " refused it";
 }
 
 // Recycle a file the user confirmed, which must be the file want names:

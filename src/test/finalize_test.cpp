@@ -333,10 +333,10 @@ static void test_finalize(Test *t)
         print(&fb, "exit@step:");
         print(&fb, (i64)n);
         frestart(w, finish(&fb));
-        void *jb[5] = {};
-        w->os->exitjmp = jb;
+        Jmp jb;
+        w->os->exitjmp = &jb;
         volatile b32 crashed = 0;
-        if (!__builtin_setjmp(jb)) {
+        if (!testsetjmp(jb)) {
             fjob(w, JOB_FINALIZE, 1);
         } else {
             crashed = 1;
@@ -378,7 +378,8 @@ static void test_finalize(Test *t)
         FWorld *w = fworld(&a);
         Str body  = xbytes(&a, 2*CHUNK_SIZE + 1000, 1);
         Str md5s  = md5hex(&a, md5(body));
-        savexml(w->app, a, md5s, xxml(&a, "setup.exe", body));
+        Str xml   = xxml(&a, "setup.exe", body);
+        savexml(w->app, a, md5s, xml);
         Str flip  = clone(&a, body);
         flip.data[CHUNK_SIZE + 9] ^= 1;
         vmkdir(w->os, "/lib/alpha");

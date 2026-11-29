@@ -10,9 +10,10 @@ static void usage(Out *o)
         "  sync              fetch the library, details, and file names\n"
         "  scan DIR          compare DIR with the library (read-only)\n"
         "  status DIR        the counts the window's views show for DIR\n"
-        "                    (default: -o windows -l English)\n"
+        "                    (default: -o " MAGOG_HOSTNAME " -l English)\n"
         "  version           print the version and build\n"
         "  selftest DIR      check the platform in DIR, in the temporary folder\n"
+        "                    (--net: HTTPS too, with a public GOG page)\n"
         "  probe MANUALURL   how GOG's CDN answers ranged requests for a file\n"
         "  allow [GAME...]   let magog change the library folder (--yes),\n"
         "                    only those game folders if given, else all of\n"
@@ -25,7 +26,7 @@ static void usage(Out *o)
         "                    checksums; --yes continues them in magog\n"
         "  verify SEL...     check files against GOG's checksums (all: every one)\n"
         "  recycle PATH...   move old installers (as scan lists them) to the\n"
-        "                    Recycle Bin, after checking with GOG; --yes does it\n"
+        "                    " MAGOG_BIN ", after checking with GOG; --yes does it\n"
         "  delete PATH...    delete old installers for good; --yes does it\n"
         "  ignore KEY        leave a game or file out of updates (--undo)\n"
         "  alias [FOLDER GAME]  list folders matching no game, or confirm\n"
@@ -48,7 +49,7 @@ static void usage(Out *o)
         "                    doubtful folder\n"
         "  --only-copy       recycle or delete an old installer that is the only\n"
         "                    one present for its OS and language\n"
-        "  --datadir DIR     keep data in DIR, not in LOCALAPPDATA/magog\n"
+        "  --datadir DIR     keep data in DIR, not in " MAGOG_DATAHOME "\n"
         "  --tokendir DIR    keep the sign-in in DIR, not in the data folder\n"
     );
 }
@@ -67,6 +68,7 @@ struct Opts {
     b32        verbose;
     b32        names;  // --names
     b32        onlycopy; // --only-copy
+    b32        net;    // --net (selftest)
     b32        ok;
 };
 
@@ -88,6 +90,8 @@ static Opts parseopts(Arena *a, Out *err, Slice<Str> args)
             o.names = 1;
         } else if (arg == "--only-copy") {
             o.onlycopy = 1;
+        } else if (arg == "--net") {
+            o.net = 1;
         } else if (arg == "--force") {
             o.sure = 1;
         } else if (arg == "--off") {
@@ -136,18 +140,27 @@ static i32 cmdlogin(App *app, Arena scratch, Slice<Str> args)
     }
 
     if (!code.len) {
+        // Without a clipboard to watch (a command line on Wayland), the
+        // address comes back as the argument
+        u32 seq = os_clipseq(app->os);
         print(app->out,
             "Opening GOG's sign-in page in your browser. Once signed in, GOG\n"
-            "shows a blank page: copy its address from the address bar and\n"
-            "magog will notice it on the clipboard.\n");
+            "shows a blank page: copy its address from the address bar and\n");
+        print(app->out, seq ? Str("magog will notice it on the clipboard.\n")
+                            : Str("run: magog login 'ADDRESS'\n"));
         flush(app->out);
-        if (!os_openurl(app->os, scratch, AUTH_URL)) {
-            print(app->out, "Could not open a browser. Visit:\n  ");
+        b32 opened = os_openurl(app->os, scratch, AUTH_URL);
+        if (!opened || !seq) {
+            // Without a clipboard there may be no desktop, nor a browser
+            print(app->out, opened ? Str("The sign-in page:\n  ")
+                                   : Str("Could not open a browser. Visit:\n  "));
             print(app->out, AUTH_URL);
             putbyte(app->out, '\n');
             flush(app->out);
         }
-        u32 seq = os_clipseq(app->os);
+        if (!seq) {
+            return 1;
+        }
         for (i32 waited = 0; !code.len; waited += 250) {
             if (waited > 10*60*1000) {
                 print(app->err, "magog: gave up waiting for the sign-in address\n");
@@ -252,7 +265,7 @@ static i32 cmdsync(App *app, Arena scratch, Opts *o)
 }
 
 // Print what a scan found, as every version of magog has.
-// The window's filter from the options: windows and English unless
+// The window's filter from the options: this system's and English unless
 // they say otherwise, or every OS with alloses.
 static ViewFilter clifilter(Arena *a, Opts *o, b32 alloses)
 {
@@ -783,11 +796,10 @@ static i32 app_main(Os *os, Arena a, Slice<Str> args)
     Str t = app.tokendir.len ? app.tokendir : d;
     app.tokendir = t;
     if (!d.len) {
-        print(app.err, "magog: no place for its data (LOCALAPPDATA unset)\n");
+        print(app.err, "magog: no place for its data (" MAGOG_DATAHOME " is unknown here)\n");
         flush(app.err);
         return 1;
-    } else if (!(d.len>=3 && letter(d[0]) && d[1]==':' && d[2]=='/') ||
-               !(t.len>=3 && letter(t[0]) && t[1]==':' && t[2]=='/')) {
+    } else if (!absolute(d) || !absolute(t)) {
         print(app.err, "magog: --datadir and --tokendir must be absolute paths\n");
         flush(app.err);
         return 1;

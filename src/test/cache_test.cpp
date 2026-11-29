@@ -213,14 +213,17 @@ static void test_realcache(Test *t, Str dir)
 
     CacheCount api = {}, rec = {}, xc = {};
     for (iz i = 0; i < apiname.len; i++) {
-        cachecompare(a, os, &api, apibody[i], concat(&a, "/data/cache/", apiname[i]), apiname[i]);
+        Str p = concat(&a, "/data/cache/", apiname[i]);
+        cachecompare(a, os, &api, apibody[i], p, apiname[i]);
     }
     for (iz i = 0; i < recname.len; i++) {
-        cachecompare(a, os, &rec, recbody[i], concat(&a, "/data/cache/files/", recname[i]), recname[i]);
+        Str p = concat(&a, "/data/cache/files/", recname[i]);
+        cachecompare(a, os, &rec, recbody[i], p, recname[i]);
     }
     for (iz i = 0; i < xmls.len; i++) {
         Checksum c = parsexml(&a, xmls[i]);
-        cachecompare(a, os, &xc, xmls[i], xmlpath(app, &a, c.md5), c.md5);
+        Str      p = xmlpath(app, &a, c.md5);
+        cachecompare(a, os, &xc, xmls[i], p, c.md5);
     }
     i32 extra = 0;
     for (VFile *f = os->files; f; f = f->next) {

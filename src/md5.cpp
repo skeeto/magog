@@ -23,7 +23,10 @@ static Md5 md5init()
 }
 
 // Optimized even in Debug builds, which must still keep up with a disk
+// (GCC only: clang has no such attribute)
+#if __GNUC__ && !__clang__
 __attribute((optimize("O2")))
+#endif
 static void md5block(u32 *h, u8 *p)
 {
     static u32 const k[64] = {

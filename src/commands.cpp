@@ -1007,8 +1007,8 @@ static i32 cmdtrash(App *app, Arena scratch, Opts *o, b32 del)
 
     TrashPlan *p = &t->plan;
     i32        r = p->nrefused ? 1 : 0;
-    if (!del) {
-        print(out, "==> Recycle Bin on this drive: ");
+    if (!del && (p->binwhy.data || !p->bin.nolimit)) {
+        print(out, "==> " MAGOG_BIN " on this drive: ");
         if (p->binwhy.data) {
             print(out, p->binwhy);
         } else {
@@ -1035,7 +1035,7 @@ static i32 cmdtrash(App *app, Arena scratch, Opts *o, b32 del)
     if (p->nrecycle) {
         print(out, "    recycling puts ");
         printsize(out, p->binbytes);
-        print(out, " in the Recycle Bin and frees ");
+        print(out, " in the " MAGOG_BIN " and frees ");
         printsize(out, p->binfreed);
         print(out, " on disk\n");
     }

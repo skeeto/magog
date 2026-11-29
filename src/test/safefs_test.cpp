@@ -55,17 +55,22 @@ static void test_safename(Test *t)
         expect(t, name, istr(&a, safename(cases[i].name)), istr(&a, cases[i].want));
     }
 
-    // Length in UTF-16 units: 255 is the limit, astral characters count 2
+    // Length: 255 UTF-16 units (astral characters count 2) and 255 bytes
     Buf b(&a);
     for (i32 i = 0; i < 255; i++) putbyte(&b, 'x');
     Str x255 = finish(&b);
     expect(t, "safename 255", istr(&a, safename(x255)), "1");
     expect(t, "safename 256", istr(&a, safename(concat(&a, x255, "x"))), "0");
-    Str astral = concat(&a, takehead(x255, 253), "\xf0\x9f\x8e\xae");
-    expect(t, "safename 253+2", istr(&a, safename(astral)), "1");
+    Str astral = concat(&a, takehead(x255, 251), "\xf0\x9f\x8e\xae");
+    expect(t, "safename 251+2", istr(&a, safename(astral)), "1");
+    astral = concat(&a, takehead(x255, 252), "\xf0\x9f\x8e\xae");
+    expect(t, "safename 256 bytes", istr(&a, safename(astral)), "0");
     astral = concat(&a, takehead(x255, 254), "\xf0\x9f\x8e\xae");
     expect(t, "safename 254+2", istr(&a, safename(astral)), "0");
-    expect(t, "safename 2-byte", istr(&a, safename(concat(&a, takehead(x255, 254), "\xc3\xa9"))), "1");
+    Str two = concat(&a, takehead(x255, 253), "\xc3\xa9");
+    expect(t, "safename 2-byte", istr(&a, safename(two)), "1");
+    two = concat(&a, takehead(x255, 254), "\xc3\xa9");
+    expect(t, "safename 2-byte over", istr(&a, safename(two)), "0");
 }
 
 // Resolving a manualUrl through fake routes. Returns the result as

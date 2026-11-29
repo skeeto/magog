@@ -21,7 +21,7 @@ if(NOT SRC)
   message(FATAL_ERROR "lint: pass -DSRC=<source folder>")
 endif()
 
-set(exempt main_win32.cpp main_test.cpp selftest.cpp)
+set(exempt main_win32.cpp main_posix.cpp main_test.cpp selftest.cpp)
 
 set(rules
   "os_mkdir|safefs.cpp"

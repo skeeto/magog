@@ -77,7 +77,7 @@ enum : u8 {
     OLD_ARCHIVED,    // in old/<date>/, where magog moved a reissued set
 };
 
-static Str oldnames[] = {"Superseded", "Only copy", "Old?", "Archived"};
+[[maybe_unused]] static Str oldnames[] = {"Superseded", "Only copy", "Old?", "Archived"};
 
 struct ViewFilter {
     b32        os[OS_OTHER+1];  // by OS_*; extras (OS_NONE) always pass
@@ -167,12 +167,12 @@ static b32 gameignored(Marks *mk, Arena scratch, Game *g)
     return marked(&mk->ignored, finish(&b));
 }
 
-// Windows, English, installers, DLC and extras in every audio format:
-// patches, macOS and Linux off.
+// This system's own installers (MAGOG_HOSTOS), English, DLC and extras
+// in every audio format: patches and the other systems off.
 static ViewFilter defaultfilter(Arena *a)
 {
     ViewFilter f = {};
-    f.os[OS_WINDOWS] = 1;
+    f.os[MAGOG_HOSTOS] = 1;
     f.langs      = push(a, f.langs, Str("English"));
     f.installers = 1;
     f.dlc        = 1;

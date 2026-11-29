@@ -440,7 +440,8 @@ static Scan scanfolder(Os *os, Arena *perm, Arena scratch, Library *lib, Filter 
                 } else if (q || p) {
                     fs->status   = FILE_PARTIAL;
                     fs->download = q != 0;
-                    fs->partid   = os_fileid(os, tmp, join(&tmp, tempdir, q ? q->name : p->name));
+                    Str at       = join(&tmp, tempdir, q ? q->name : p->name);
+                    fs->partid   = os_fileid(os, tmp, at);
                     if (q) {
                         Str sp    = qs ? join(&tmp, tempdir, qs->name) : Str{};
                         Str state = qs ? os_read(os, &tmp, sp, 1<<20) : Str{};
@@ -496,7 +497,8 @@ static Scan scanfolder(Os *os, Arena *perm, Arena scratch, Library *lib, Filter 
         if (e->reparse || !safename(e->name)) {
             continue;
         }
-        Guess gu = guessfolder(os, scratch, lib, join(&scratch, root, e->name), e->name);
+        Str   at = join(&scratch, root, e->name);
+        Guess gu = guessfolder(os, scratch, lib, at, e->name);
         if (gu.game >= 0) {
             gu.folder = e->name;
             r.guesses = push(perm, r.guesses, gu);
@@ -574,8 +576,10 @@ static Slice<Suggestion> suggestgames(Arena *perm, Library *lib, Scan *scan, Str
         if (scan->games[gi].folder) continue;
         Game *g     = &lib->games[gi];
         Arena tmp   = *perm;  // after the last of perm's allocations
-        i32   slug  = likeness(tmp, name, squash(&tmp, g->slug));
-        i32   title = likeness(tmp, name, squash(&tmp, g->title));
+        Str   bys   = squash(&tmp, g->slug);
+        Str   byt   = squash(&tmp, g->title);
+        i32   slug  = likeness(tmp, name, bys);
+        i32   title = likeness(tmp, name, byt);
         i32   score = slug>title ? slug : title;
         if (score < 50) continue;
         // Into the short list, sorted

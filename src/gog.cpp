@@ -368,7 +368,8 @@ static b32 tokenwrite(App *app, Arena scratch, Str data)
 // no longer work, so this one must not be lost. Call under renewlock.
 static b32 tokensave(App *app, Arena scratch, Token t)
 {
-    b32 ok = tokenwrite(app, scratch, rendertoken(&scratch, t));
+    Str data = rendertoken(&scratch, t);
+    b32 ok   = tokenwrite(app, scratch, data);
     app->unsaved = !ok;
     return ok;
 }

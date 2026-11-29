@@ -294,9 +294,7 @@ static i64 chunklen(i64 total, i64 k)
 // stops it within FLUSH_US. The job then ends OUT_GALAXY having changed
 // nothing more, and the coordinator holds the item for GALAXY_POLL.
 
-static Str galaxyexes[] = {
-    "GalaxyClient.exe", "GalaxyClientService.exe", "GalaxyCommunication.exe",
-};
+static Str galaxyexes[] = {MAGOG_GALAXY};
 
 enum : i64 {
     GALAXY_POLL = 10000,  // ms between looks while held
@@ -847,7 +845,8 @@ static b32 xplaced(Xfer *x)
 {
     Arena  t  = x->tmp;
     Str    p  = concat(&t, concat(&t, x->folder, "/"), x->rec.file);
-    FileId id = os_fileid(x->app->os, t, xabs(&t, x, p));
+    Str    at = xabs(&t, x, p);
+    FileId id = os_fileid(x->app->os, t, at);
     return !id.isdir && !id.reparse && sameid(id, x->rec.part);
 }
 

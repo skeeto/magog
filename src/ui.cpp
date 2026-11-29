@@ -671,7 +671,7 @@ static void pumptrash(Gui *g)
             }
         }
         if (t->nnuked) {
-            print(&b, " \xc2\xb7 the Recycle Bin deleted some at once");
+            print(&b, " \xc2\xb7 the " MAGOG_BIN " deleted some at once");
         }
         notice(g, finish(&b), t->nfailed||t->nnuked ? TONE_AMBER : TONE_OK);
         g->oldsel = 0;
@@ -748,9 +748,9 @@ static void uitoolbar(Gui *g, Slice<i32> games)
         if (primarybutton(g, z(g, label), enabled)) {
             openaction(g, games);
         }
-        tooltip(g->tab==VIEW_OLD ? Str("Check with GOG, then confirm (Ctrl+D)")
-                : writable(g) ? Str("Confirm, then download (Ctrl+D)")
-                : Str("Read-only: shows what it would do (Ctrl+D)"));
+        tooltip(g->tab==VIEW_OLD ? Str("Check with GOG, then confirm (" MAGOG_CTRL "D)")
+                : writable(g) ? Str("Confirm, then download (" MAGOG_CTRL "D)")
+                : Str("Read-only: shows what it would do (" MAGOG_CTRL "D)"));
         if (g->tab!=VIEW_OLD && selectionsum(g, games).sets) {
             ImGui::SameLine();
             if (ImGui::Button("Clear")) {
@@ -805,10 +805,12 @@ static void uitoolbar(Gui *g, Slice<i32> games)
         tooltip("Clear the search (Esc)");
     }
     ImGui::SameLine(right - 2*bw - ImGui::GetStyle().ItemSpacing.x);
-    b32 filtered = g->filter.patches || g->filter.os[OS_MAC] || g->filter.os[OS_LINUX] ||
-                   !g->filter.os[OS_WINDOWS] || !g->filter.installers || !g->filter.dlc ||
+    b32 filtered = g->filter.patches || !g->filter.installers || !g->filter.dlc ||
                    !g->filter.extras || !g->filter.mp3 || !g->filter.flac ||
                    !g->filter.hidden || g->filter.showignored;
+    for (i32 os = OS_WINDOWS; os <= OS_LINUX; os++) {
+        filtered |= g->filter.os[os] != (os==MAGOG_HOSTOS);  // not the default
+    }
     // A press that closes the open popover (as any press outside it
     // does) mustn't open it again on release: the button toggles it
     b32 pressed = iconbutton("##filter", filtered ? ICON_FILTERON : ICON_FILTER, bw);
@@ -1509,7 +1511,8 @@ static void straymenu(Gui *g, Row *r)
     ImGui::EndDisabled();
     ImGui::Separator();
     if (ImGui::MenuItem(ICON_FOLDER "  Show folder")) {
-        os_guireveal(g->os, *a, join(a, g->root, folder));
+        Str at = join(a, g->root, folder);
+        os_guireveal(g->os, *a, at);
     }
     ImGui::EndPopup();
 }
@@ -2779,7 +2782,7 @@ static void uistatus(Gui *g)
         Buf b(&a, 96);
         print(&b, ICON_FOLDER "  ");
         for (iz i = 0; i < g->root.len; i++) {
-            putbyte(&b, g->root[i]=='/' ? '\\' : g->root[i]);
+            putbyte(&b, g->root[i]=='/' ? MAGOG_SEP : g->root[i]);
         }
         if (g->freebytes >= 0 && !g->rooterr.len) {
             print(&b, " \xc2\xb7 ");
@@ -3145,8 +3148,8 @@ static void uisure(Gui *g, TrashTask *t)
     print(&b, (i64)p->ndelete);
     print(&b, p->ndelete==1 ? Str(" file for good?") : Str(" files for good?"));
     textcolor(finish(&b), g->pal->tone[TONE_BAD]);
-    text(p->ndelete==1 ? Str("It doesn't go into the Recycle Bin, and this can't be undone.")
-                       : Str("They don't go into the Recycle Bin, and this can't be undone."));
+    text(p->ndelete==1 ? Str("It doesn't go into the " MAGOG_BIN ", and this can't be undone.")
+                       : Str("They don't go into the " MAGOG_BIN ", and this can't be undone."));
     ImGui::PopTextWrapPos();
     trashlist(g, p, 1);
     Buf c(&a, 64);
@@ -3250,13 +3253,13 @@ static void uitrash(Gui *g)
         textcolor(concat(&a, "Read-only: allow changes to ", concat(&a, g->root, " first.")),
                   g->pal->tone[TONE_AMBER]);
     }
-    if (!t->del) {
+    if (!t->del && (p->binwhy.data || !p->bin.nolimit)) {
         Buf c(&a, 128);
         if (p->binwhy.data) {
             print(&c, p->binwhy);
             print(&c, ".");
         } else {
-            print(&c, "Recycle Bin on this drive: ");
+            print(&c, MAGOG_BIN " on this drive: ");
             printsize(&c, p->bin.used);
             print(&c, " of ");
             printsize(&c, p->bin.capacity);
@@ -3287,7 +3290,7 @@ static void uitrash(Gui *g)
         Buf c(&a, 128);
         print(&c, "Puts ");
         printsize(&c, p->binbytes);
-        print(&c, " in the Recycle Bin and frees ");
+        print(&c, " in the " MAGOG_BIN " and frees ");
         printsize(&c, p->binfreed);
         print(&c, " on disk");
         print(&c, p->binfreed<p->binbytes ? Str(" (hard links elsewhere keep the rest).") : Str("."));
@@ -3296,8 +3299,8 @@ static void uitrash(Gui *g)
     if (!t->del && p->ndelete) {
         Buf c(&a, 128);
         print(&c, (i64)p->ndelete);
-        print(&c, p->ndelete==1 ? Str(" file can't go into the Recycle Bin; it can be deleted for good instead.")
-                                : Str(" files can't go into the Recycle Bin; they can be deleted for good instead."));
+        print(&c, p->ndelete==1 ? Str(" file can't go into the " MAGOG_BIN "; it can be deleted for good instead.")
+                                : Str(" files can't go into the " MAGOG_BIN "; they can be deleted for good instead."));
         textcolor(finish(&c), g->pal->tone[TONE_AMBER]);
     }
     if (t->del && p->ndelete) {

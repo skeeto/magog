@@ -9,6 +9,7 @@ struct Selftest {
     App   *app;
     Os    *os;
     Str    work;    // the fresh folder
+    Arena  names;   // stpath results, apart from the scratch arenas
     i32    run;
     i32    failed;
 };
@@ -23,21 +24,23 @@ static void check(Selftest *s, Str name, b32 ok)
     flush(s->app->out);
 }
 
-static Str stpath(Selftest *s, Arena *a, Str rel)
+// A path in the work folder, from its own arena, so that it never overlaps
+// the scratch arena passed by value beside it.
+static Str stpath(Selftest *s, Str rel)
 {
-    return concat(a, concat(a, s->work, "/"), rel);
+    return concat(&s->names, concat(&s->names, s->work, "/"), rel);
 }
 
 static Str stread(Selftest *s, Arena *a, Str rel)
 {
-    Str r = os_read(s->os, a, stpath(s, a, rel), 1<<20);
+    Str r = os_read(s->os, a, stpath(s, rel), 1<<20);
     return r.data ? r : Str{"(missing)"};
 }
 
 // Create a file with these contents. Its identity, or none on failure.
 static FileId stcreate(Selftest *s, Arena a, Str rel, Str data)
 {
-    iz f = os_fopen(s->os, a, stpath(s, &a, rel), FOPEN_CREATE);
+    iz f = os_fopen(s->os, a, stpath(s, rel), FOPEN_CREATE);
     if (f == -1) {
         return {};
     }
@@ -70,10 +73,10 @@ static void stfiles(Selftest *s, Arena a)
     Os    *os   = s->os;
     FileId none = {};
 
-    check(s, "mkdir", os_mkdir(os, a, stpath(s, &a, "d")));
-    check(s, "mkdir refuses an existing folder", !os_mkdir(os, a, stpath(s, &a, "d")));
-    check(s, "mkdir refuses it in another case", !os_mkdir(os, a, stpath(s, &a, "D")));
-    check(s, "mkdir one level only", !os_mkdir(os, a, stpath(s, &a, "x/y")));
+    check(s, "mkdir", os_mkdir(os, a, stpath(s, "d")));
+    check(s, "mkdir refuses an existing folder", !os_mkdir(os, a, stpath(s, "d")));
+    check(s, "mkdir refuses it in another case", !os_mkdir(os, a, stpath(s, "D")));
+    check(s, "mkdir one level only", !os_mkdir(os, a, stpath(s, "x/y")));
 
     FileId ida = stcreate(s, a, "a", "alpha");
     check(s, "create", ida.ok && stread(s, &a, "a")=="alpha");
@@ -81,60 +84,60 @@ static void stfiles(Selftest *s, Arena a)
     check(s, "create refuses it in another case", !stcreate(s, a, "A", "x").ok);
     check(s, "create left it alone", stread(s, &a, "a") == "alpha");
 
-    iz f = os_fopen(os, a, stpath(s, &a, "a"), FOPEN_UPDATE);
+    iz f = os_fopen(os, a, stpath(s, "a"), FOPEN_UPDATE);
     check(s, "update", f != -1);
     if (f != -1) {
         u8 buf[16] = {};
         check(s, "update writes at an offset", os_fwrite(os, f, "!", 5));
         check(s, "update reads at an offset", os_fread(os, f, buf, 16, 2)==4 &&
               Str{buf, 4}==Str("pha!"));
-        iz g = os_fopen(os, a, stpath(s, &a, "a"), FOPEN_UPDATE);
+        iz g = os_fopen(os, a, stpath(s, "a"), FOPEN_UPDATE);
         check(s, "update denies a second writer", g == -1);
         os_fclose(os, g);
-        check(s, "update shares with readers", os_read(os, &a, stpath(s, &a, "a"), 99).len == 6);
+        check(s, "update shares with readers", os_read(os, &a, stpath(s, "a"), 99).len == 6);
         check(s, "set size", os_fsetsize(os, f, 3) && os_ffileid(os, f).size==3);
         os_fwrite(os, f, "pha", 2);
         os_fclose(os, f);
     }
-    check(s, "update kept the identity", sameid(os_fileid(os, a, stpath(s, &a, "a")), ida));
+    check(s, "update kept the identity", sameid(os_fileid(os, a, stpath(s, "a")), ida));
     check(s, "update result", stread(s, &a, "a") == "alpha");
-    check(s, "update refuses a folder", os_fopen(os, a, stpath(s, &a, "d"), FOPEN_UPDATE) == -1);
+    check(s, "update refuses a folder", os_fopen(os, a, stpath(s, "d"), FOPEN_UPDATE) == -1);
 
     FileId idb = stcreate(s, a, "b", "beta");
-    Str    pa  = stpath(s, &a, "a");
-    check(s, "move refuses to replace", !os_move(os, a, pa, stpath(s, &a, "b"), none));
-    check(s, "move refuses to replace in another case", !os_move(os, a, pa, stpath(s, &a, "B"), none));
+    Str    pa  = stpath(s, "a");
+    check(s, "move refuses to replace", !os_move(os, a, pa, stpath(s, "b"), none));
+    check(s, "move refuses to replace in another case", !os_move(os, a, pa, stpath(s, "B"), none));
     check(s, "move left both alone", stread(s, &a, "a")=="alpha" && stread(s, &a, "b")=="beta");
-    check(s, "move refuses another file", !os_move(os, a, pa, stpath(s, &a, "c"), idb));
-    check(s, "move", os_move(os, a, pa, stpath(s, &a, "c"), ida));
-    check(s, "move kept the identity", sameid(os_fileid(os, a, stpath(s, &a, "c")), ida));
-    check(s, "move changes only case", os_move(os, a, stpath(s, &a, "c"), stpath(s, &a, "C"), ida));
+    check(s, "move refuses another file", !os_move(os, a, pa, stpath(s, "c"), idb));
+    check(s, "move", os_move(os, a, pa, stpath(s, "c"), ida));
+    check(s, "move kept the identity", sameid(os_fileid(os, a, stpath(s, "c")), ida));
+    check(s, "move changes only case", os_move(os, a, stpath(s, "c"), stpath(s, "C"), ida));
     b32 cased = 0;
     for (Dirent *e = os_list(os, &a, s->work); e; e = e->next) {
         cased |= e->name == "C";
     }
     check(s, "move made the new case", cased);
-    check(s, "move into a folder", os_move(os, a, stpath(s, &a, "C"), stpath(s, &a, "d/a"), ida));
-    check(s, "move refuses a folder", !os_move(os, a, stpath(s, &a, "d"), stpath(s, &a, "e"), none));
-    check(s, "move back", os_move(os, a, stpath(s, &a, "d/a"), pa, ida));
+    check(s, "move into a folder", os_move(os, a, stpath(s, "C"), stpath(s, "d/a"), ida));
+    check(s, "move refuses a folder", !os_move(os, a, stpath(s, "d"), stpath(s, "e"), none));
+    check(s, "move back", os_move(os, a, stpath(s, "d/a"), pa, ida));
 
-    check(s, "hard link", os_hardlink(os, a, pa, stpath(s, &a, "d/a")));
+    check(s, "hard link", os_hardlink(os, a, pa, stpath(s, "d/a")));
     FileId l1 = os_fileid(os, a, pa);
-    FileId l2 = os_fileid(os, a, stpath(s, &a, "d/a"));
+    FileId l2 = os_fileid(os, a, stpath(s, "d/a"));
     check(s, "hard link shares the file", sameid(l1, l2) && l1.links==2 && l2.links==2);
-    check(s, "hard link refuses to replace", !os_hardlink(os, a, stpath(s, &a, "b"), stpath(s, &a, "d/a")));
-    check(s, "remove refuses another file", !os_remove(os, a, stpath(s, &a, "d/a"), idb));
-    check(s, "remove", os_remove(os, a, stpath(s, &a, "d/a"), ida));
+    check(s, "hard link refuses to replace", !os_hardlink(os, a, stpath(s, "b"), stpath(s, "d/a")));
+    check(s, "remove refuses another file", !os_remove(os, a, stpath(s, "d/a"), idb));
+    check(s, "remove", os_remove(os, a, stpath(s, "d/a"), ida));
     check(s, "remove left the other link", os_fileid(os, a, pa).links == 1);
-    check(s, "remove refuses a folder", !os_remove(os, a, stpath(s, &a, "d"), none));
+    check(s, "remove refuses a folder", !os_remove(os, a, stpath(s, "d"), none));
     check(s, "rmdir refuses a file", !os_rmdir(os, a, pa));
 
     // Links: a junction is seen, and nothing goes through it
-    Str j = stpath(s, &a, "j");
-    check(s, "junction", os_mkjunction(os, a, j, stpath(s, &a, "d")));
-    check(s, "junction is a link", os_haslink(os, a, concat(&a, j, "/x"), s->work.len) &&
+    Str j = stpath(s, "j");
+    check(s, "junction", os_mkjunction(os, a, j, stpath(s, "d")));
+    check(s, "junction is a link", os_haslink(os, a, concat(&s->names, j, "/x"), s->work.len) &&
           os_fileid(os, a, j).reparse);
-    check(s, "plain folder is no link", !os_haslink(os, a, stpath(s, &a, "d/x"), s->work.len));
+    check(s, "plain folder is no link", !os_haslink(os, a, stpath(s, "d/x"), s->work.len));
     // With the guard on, it refuses these first: only a build without it
     // shows the primitives refusing on their own
 #if MAGOG_DEVGUARD
@@ -145,10 +148,10 @@ static void stfiles(Selftest *s, Arena a)
     check(s, concat(&a, "rmdir refuses a junction", by), !os_rmdir(os, a, j));
     check(s, concat(&a, "remove refuses a junction", by), !os_remove(os, a, j, none));
     check(s, concat(&a, "move refuses a junction", by),
-          !os_move(os, a, j, stpath(s, &a, "j2"), none) && os_fileid(os, a, j).reparse);
+          !os_move(os, a, j, stpath(s, "j2"), none) && os_fileid(os, a, j).reparse);
 #if MAGOG_DEVGUARD
-    check(s, "guard refuses a path through a junction", !os_mkdir(os, a, concat(&a, j, "/x")) &&
-          !os_stat(os, a, stpath(s, &a, "d/x")).exists);
+    check(s, "guard refuses a path through a junction", !os_mkdir(os, a, concat(&s->names, j, "/x")) &&
+          !os_stat(os, a, stpath(s, "d/x")).exists);
 #endif
     check(s, "junction removed", os_rmjunction(os, a, j) && !os_stat(os, a, j).exists);
 
@@ -178,7 +181,7 @@ static void stfiles(Selftest *s, Arena a)
     check(s, "long path removed", ok);
 
     // Sparse files
-    iz sp = os_fopen(os, a, stpath(s, &a, "sparse"), FOPEN_CREATE);
+    iz sp = os_fopen(os, a, stpath(s, "sparse"), FOPEN_CREATE);
     ok = sp!=-1 && os_fsparse(os, sp) && os_fsetsize(os, sp, (i64)1<<30);
     FileId sid = sp!=-1 ? os_ffileid(os, sp) : FileId{};
     os_fclose(os, sp);
@@ -187,7 +190,7 @@ static void stfiles(Selftest *s, Arena a)
         listed |= e->name=="sparse" && e->sparse && e->size==(i64)1<<30;
     }
     check(s, "sparse file", ok && sid.sparse && listed);
-    check(s, "sparse file removed", os_remove(os, a, stpath(s, &a, "sparse"), sid));
+    check(s, "sparse file removed", os_remove(os, a, stpath(s, "sparse"), sid));
 
     // Unbuffered reads: aligned buffer, offset and length
     {
@@ -197,36 +200,36 @@ static void stfiles(Selftest *s, Arena a)
         FileId uid = stcreate(s, t, "u", pat);
         u8 *buf = allocbytes(&t, 3*4096);
         buf += -(uz)buf & 4095;
-        iz  u   = os_fopen(os, t, stpath(s, &t, "u"), FOPEN_UNBUFFERED);
+        iz  u   = os_fopen(os, t, stpath(s, "u"), FOPEN_UNBUFFERED);
         iz  got = u!=-1 ? os_fread(os, u, buf, 8192, 4096) : -1;
         check(s, "unbuffered read", got==4096 && Str{buf, 4096}==cuthead(pat, 4096));
         os_fclose(os, u);
-        os_remove(os, t, stpath(s, &t, "u"), uid);
+        os_remove(os, t, stpath(s, "u"), uid);
     }
 
     // Logs and locks
-    iz log = os_logopen(os, a, stpath(s, &a, "log"));
+    iz log = os_logopen(os, a, stpath(s, "log"));
     ok = log!=-1 && os_logwrite(os, log, "one\n") && os_logwrite(os, log, "two\n") &&
          os_logsync(os, log);
     os_fclose(os, log);
-    log = os_logopen(os, a, stpath(s, &a, "log"));
+    log = os_logopen(os, a, stpath(s, "log"));
     ok &= log!=-1 && os_logwrite(os, log, "three\n");
     os_fclose(os, log);
     check(s, "log appends", ok && stread(s, &a, "log")=="one\ntwo\nthree\n");
-    os_remove(os, a, stpath(s, &a, "log"), none);
+    os_remove(os, a, stpath(s, "log"), none);
 
-    iz l = os_lockfile(os, a, stpath(s, &a, "lock"));
+    iz l = os_lockfile(os, a, stpath(s, "lock"));
     check(s, "lock", l != -1);
-    check(s, "lock is exclusive", os_lockfile(os, a, stpath(s, &a, "lock")) == -1);
+    check(s, "lock is exclusive", os_lockfile(os, a, stpath(s, "lock")) == -1);
     os_fclose(os, l);
-    l = os_lockfile(os, a, stpath(s, &a, "lock"));
+    l = os_lockfile(os, a, stpath(s, "lock"));
     check(s, "lock again once released", l != -1);
     os_fclose(os, l);
-    os_remove(os, a, stpath(s, &a, "lock"), none);
+    os_remove(os, a, stpath(s, "lock"), none);
 
     os_remove(os, a, pa, ida);
-    os_remove(os, a, stpath(s, &a, "b"), idb);
-    os_rmdir(os, a, stpath(s, &a, "d"));
+    os_remove(os, a, stpath(s, "b"), idb);
+    os_rmdir(os, a, stpath(s, "d"));
 }
 
 static void stsize(Out *o, Str name, i64 n)
@@ -237,6 +240,27 @@ static void stsize(Out *o, Str name, i64 n)
     } else {
         printsize(o, n);
     }
+}
+
+// A bin with no size limit (a Trash folder), never putting anything in
+// it: os_trash refuses a file that isn't want's, and a held one, and
+// leaves both where they were.
+static void sttrashkeep(Selftest *s, Arena a)
+{
+    Os    *os    = s->os;
+    Str    p     = stpath(s, "kept");
+    FileId id    = stcreate(s, a, "kept", "kept");
+    FileId other = id;
+    other.index++;
+    i32 r = id.ok ? os_trash(os, a, p, other, 0) : -1;
+    check(s, "trash refuses another file", r==TRASH_NOTFILE && sameid(os_fileid(os, a, p), id));
+    iz h = id.ok ? os_fopen(os, a, p, FOPEN_HOLD) : -1;
+    r = h!=-1 ? os_trash(os, a, p, id, 0) : -1;
+    check(s, "trash refuses a held file", h!=-1 && r!=TRASH_OK && sameid(os_fileid(os, a, p), id));
+    if (h != -1) {
+        os_fclose(os, h);
+    }
+    check(s, "kept file removed", os_remove(os, a, p, id));
 }
 
 // The Recycle Bin, never putting anything in it: a path too long for
@@ -254,7 +278,7 @@ static void sttrash(Selftest *s, Arena a)
         "TRASH_NUKE", "TRASH_NOBIN", "TRASH_NUKED", "TRASH_FAIL",
     };
 
-    Str    hp  = stpath(s, &a, "held");
+    Str    hp  = stpath(s, "held");
     FileId hid = stcreate(s, a, "held", "held");
     iz     h   = os_fopen(os, a, hp, FOPEN_HOLD);
     check(s, "hold", hid.ok && h!=-1);
@@ -262,7 +286,7 @@ static void sttrash(Selftest *s, Arena a)
     check(s, "hold denies a writer", u == -1);
     os_fclose(os, u);
     check(s, "hold denies a removal", !os_remove(os, a, hp, hid));
-    check(s, "hold denies a move", !os_move(os, a, hp, stpath(s, &a, "held2"), hid) &&
+    check(s, "hold denies a move", !os_move(os, a, hp, stpath(s, "held2"), hid) &&
           sameid(os_fileid(os, a, hp), hid));
     check(s, "hold shares with readers", stread(s, &a, "held") == "held");
     os_fclose(os, h);
@@ -270,15 +294,23 @@ static void sttrash(Selftest *s, Arena a)
 
     TrashInfo t = os_trashinfo(os, a, s->work);
     check(s, "trash info", t.ok);
-    stsize(out, "info  recycle bin: capacity ", t.capacity);
+    stsize(out, "info  " MAGOG_BIN ": capacity ", t.capacity);
     stsize(out, ", used ", t.used);
     print(out, " in ");
-    print(out, t.items);
+    if (t.items < 0) {
+        print(out, "unknown");
+    } else {
+        print(out, t.items);
+    }
     stsize(out, " items, volume ", t.volsize);
+    print(out, t.nolimit ? Str(", no size limit") : Str(""));
     print(out, t.nuke ? Str(", deletes at once\n") : Str("\n"));
     flush(out);
-    if (t.capacity<0 || t.nuke || t.volsize<0) {
-        print(out, "skip  the trash checks: no recycle bin with a known size here\n");
+    if (!t.ok || t.nuke || t.volsize<0 || (!t.nolimit && t.capacity<0)) {
+        print(out, "skip  the trash checks: no " MAGOG_BIN " with a known size here\n");
+        return;
+    } else if (t.nolimit) {
+        sttrashkeep(s, a);
         return;
     }
 
@@ -302,7 +334,7 @@ static void sttrash(Selftest *s, Arena a)
 
     // Sparse, and larger than the volume, so larger than any bin on it
     i64    size = t.volsize + ((i64)1<<30);
-    Str    bp   = stpath(s, &a, "big");
+    Str    bp   = stpath(s, "big");
     iz     f    = os_fopen(os, a, bp, FOPEN_CREATE);
     FileId bid  = {};
     ok = f!=-1 && os_fsparse(os, f) && os_fsetsize(os, f, size);
@@ -358,7 +390,7 @@ static void stguard(Selftest *s, Arena a, Str exe)
         concat(&a, s->app->datadir, "/../magog-guard-test"),
     };
     FileId mine = stcreate(s, a, "g", "guard");
-    Str    g    = stpath(s, &a, "g");
+    Str    g    = stpath(s, "g");
     for (iz i = 0; i < countof(outside); i++) {
         Str p = outside[i];
         b32 refused = !os_mkdir(os, a, p) &&
@@ -373,25 +405,25 @@ static void stguard(Selftest *s, Arena a, Str exe)
     }
     check(s, "guard kept the file it refused to move", sameid(os_fileid(os, a, g), mine));
 
-    // magog.exe stands in for a file outside, unless it isn't: then the
+    // The program stands in for a file outside, unless it isn't: then the
     // guard would rightly let these through, on the exe itself
     Str tmp = os_tempdir(os, &a);
     Str dat = s->app->datadir;
-    if (belowdir(exe, tmp) || belowdir(exe, dat)) {
-        print(s->app->out, "skip  the checks on magog.exe, which is inside an allowed folder\n");
+    if (!absolute(exe) || belowdir(exe, tmp) || belowdir(exe, dat)) {
+        print(s->app->out, "skip  the checks on the program itself, which is inside an allowed folder, or unknown\n");
         os_remove(os, a, g, mine);
         return;
     }
-    Str link = stpath(s, &a, "exe");
+    Str link = stpath(s, "exe");
     check(s, "guard refuses a link from outside",
           !os_hardlink(os, a, exe, link) && !os_stat(os, a, link).exists);
     check(s, "guard refuses changing a file outside",
           os_fopen(os, a, exe, FOPEN_UPDATE)==-1 &&
           !os_remove(os, a, exe, none) &&
-          !os_move(os, a, exe, stpath(s, &a, "moved"), none) &&
+          !os_move(os, a, exe, stpath(s, "moved"), none) &&
           os_stat(os, a, exe).exists);
     check(s, "guard refuses removing a folder outside",
-          !os_rmdir(os, a, concat(&a, os_tempdir(os, &a), "/..")));
+          !os_rmdir(os, a, concat(&s->names, os_tempdir(os, &s->names), "/..")));
     os_remove(os, a, link, none);  // only if the check failed
     os_remove(os, a, g, mine);
 #else
@@ -411,7 +443,7 @@ static void stmisc(Selftest *s, Arena a, Str self)
     i64 off = os_utcoffset(os, os_time(os));
     check(s, "UTC offset", off>=-14*3600*1000 && off<=14*3600*1000 && off%(15*60*1000)==0);
     check(s, "running finds this program", os_running(os, a, self));
-    check(s, "running finds no other", !os_running(os, a, "magog-no-such-program.exe"));
+    check(s, "running finds no other", !os_running(os, a, "magog-no-such-program" MAGOG_EXE));
 
     // Producers on threads, blocking for room in a small mailbox
     Mailbox *m = newmailbox(&a, 1<<10, 0, 0);
@@ -510,10 +542,91 @@ static void stengine(Selftest *s, Arena a)
     check(s, "engine frees every region", app->regions == before);
 }
 
+// HTTPS, with --net: a public GOG API response, asked for compressed and
+// raw, then refused by its receiver, then cancelled from another thread
+// while it arrives. Only what anyone may fetch, and nothing signed in.
+struct StNet {
+    Os     *os;
+    Buf    *body;
+    Cancel *cancel;   // cancel from another thread at the head
+    Event   done;
+    i32     status;
+    b32     refuse;   // the head says no
+};
+
+static void stnetcancel(void *arg)
+{
+    StNet *n = (StNet *)arg;
+    os_cancel(n->os, n->cancel);
+    os_signal(&n->done);
+}
+
+static b32 stnethead(void *ctx, HttpHead h)
+{
+    StNet *n = (StNet *)ctx;
+    n->status = h.status;
+    if (n->refuse) {
+        return 0;
+    } else if (n->cancel) {
+        return os_thread(n->os, stnetcancel, n) && os_wait(&n->done, 10000);
+    }
+    return 1;
+}
+
+static b32 stnetbody(void *ctx, Str data)
+{
+    StNet *n = (StNet *)ctx;
+    print(n->body, data);
+    return 1;
+}
+
+static void stnet(Selftest *s, Arena a)
+{
+    Os     *os  = s->os;
+    HttpReq req = {};
+    req.method  = "GET";
+    req.url     = "https://api.gog.com/products/1207658924";
+
+    Str got[2] = {};
+    for (i32 raw = 0; raw < 2; raw++) {
+        Arena    ba = carve(&a, 1<<20);  // apart from os_http's scratch
+        Buf      b(&ba);
+        StNet    n    = {};
+        n.os   = os;
+        n.body = &b;
+        HttpSink sink = {stnethead, stnetbody, &n};
+        req.raw = raw;
+        HttpResult r = os_http(os, a, req, &sink, 0);
+        got[raw] = r.err || n.status!=200 ? Str{} : finish(&b);
+    }
+    check(s, "https", got[0].len > 0);
+    check(s, "https raw is the same", got[1].len && got[0]==got[1]);
+
+    StNet    n    = {};
+    n.os     = os;
+    n.refuse = 1;
+    HttpSink sink = {stnethead, stnetbody, &n};
+    req.raw = 0;
+    check(s, "https refused by the receiver", os_http(os, a, req, &sink, 0).err == HTTP_EABORT);
+
+    Cancel c = {};
+    os_lockinit(&c.lock);
+    Arena ba = carve(&a, 1<<20);
+    Buf   b(&ba);
+    n = {};
+    n.os     = os;
+    n.body   = &b;
+    n.cancel = &c;
+    check(s, "https cancel", os_eventinit(&n.done) &&
+          os_http(os, a, req, &sink, &c).err==HTTP_ECANCEL);
+    check(s, "https cancelled first", os_http(os, a, req, &sink, &c).err == HTTP_ECANCEL);
+}
+
 static i32 cmdselftest(App *app, Arena a, Slice<Str> args)
 {
-    if (args.len != 3) {
-        print(app->err, "usage: magog selftest DIR (a folder in the temporary folder)\n");
+    b32 net = args.len==4 && args[3]=="--net";
+    if (args.len!=3 && !net) {
+        print(app->err, "usage: magog selftest DIR [--net] (DIR: a folder in the temporary folder)\n");
         return 1;
     }
     Os *os  = app->os;
@@ -543,6 +656,7 @@ static i32 cmdselftest(App *app, Arena a, Slice<Str> args)
     print(&w, "/magog-selftest-");
     printhex(&w, (u64)os_time(os), 12);
     s.work = finish(&w);
+    s.names = carve(&a, 1<<20);
     if (!os_mkdir(os, a, s.work)) {
         print(app->err, "magog: could not make ");
         print(app->err, s.work);
@@ -550,16 +664,13 @@ static i32 cmdselftest(App *app, Arena a, Slice<Str> args)
         return 1;
     }
 
-    Str exe  = endswithfold(args[0], ".exe") ? args[0] : concat(&a, args[0], ".exe");
-    Str self = args[0];
+    Str exe  = endswithfold(args[0], MAGOG_EXE) ? args[0] : concat(&a, args[0], MAGOG_EXE);
+    Str self = exe;
     for (iz i = self.len; i > 0; i--) {
         if (self[i-1]=='/' || self[i-1]=='\\') {
             self = cuthead(self, i);
             break;
         }
-    }
-    if (!endswithfold(self, ".exe")) {
-        self = concat(&a, self, ".exe");
     }
 
     stfiles(&s, a);
@@ -567,6 +678,11 @@ static i32 cmdselftest(App *app, Arena a, Slice<Str> args)
     stguard(&s, a, exe);
     stmisc(&s, a, self);
     stengine(&s, a);
+    if (net) {
+        stnet(&s, a);
+    } else {
+        print(app->out, "skip  the HTTPS checks (--net)\n");
+    }
     check(&s, "nothing left behind", !os_list(os, &a, s.work) && os_rmdir(os, a, s.work));
 
     print(app->out, (i64)s.run);

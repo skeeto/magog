@@ -248,6 +248,7 @@ W32(b32,    GetFileSizeEx(uz, i64 *));
 W32(i32,    GetFullPathNameW(c16 *, i32, c16 *, c16 **));
 W32(i32,    GetLastError());
 W32(i32,    GetLongPathNameW(c16 *, c16 *, i32));
+W32(u32,    GetModuleFileNameW(uz, c16 *, u32));
 W32(uz,     GetProcessHeap());
 W32(uz,     GetStdHandle(i32));
 W32(b32,    AttachConsole(i32));
@@ -1185,6 +1186,7 @@ static TrashInfo os_trashinfo(Os *, Arena scratch, Str path)
     r.used     = -1;
     r.items    = -1;
     r.volsize  = -1;
+    r.maxpath  = 260;  // MAX_PATH: the shell takes no longer path
     Str16 p = widepath(&scratch, path);
     if (!p.data) {
         return r;
@@ -2325,6 +2327,16 @@ void mainCRTStartup()
     iz   len = 0;
     for (; cmd[len]; len++) {}
     Slice<Str> args = splitcmdline(&a, fromwide(&a, cmd, len));
+    // This program's own path, however it was named: the selftest
+    // needs it absolute
+    c16 *self = alloc<c16>(&a, 1<<15);
+    u32  n    = GetModuleFileNameW(0, self, 1<<15);
+    if (args.len && n>0 && n<1<<15) {
+        args[0] = fromwide(&a, self, n);
+        for (iz i = 0; i < args[0].len; i++) {
+            args[0][i] = args[0][i]=='\\' ? '/' : args[0][i];
+        }
+    }
     SetConsoleCtrlHandler(ctrlhandler, 1);
     #if MAGOG_GUI
     if (!guiwanted(args)) {

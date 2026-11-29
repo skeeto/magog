@@ -37,8 +37,9 @@ enum : i32 {
     JOB_ADOPT,     // fs, ref an item, n[0] look only: take over Galaxy's
                    //   partials of its members marked adopt
     JOB_TRASHSTAT, // fs, s[0] relative paths, one per line: each one's
-                   //   identity as a data line, and the Recycle Bin:
-                   //   n[0] capacity, n[1] used, n[2] items, status nuke
+                   //   identity as a data line, and the bin: n[0]
+                   //   capacity, n[1] used, n[2] items, status ok |
+                   //   nuke<<1 | nolimit<<2 | maxpath<<3
     JOB_TRASH,     // fs, s[0] relative path, s[1] its game folder, n[0]
                    //   and n[1] its volume and index, n[2] 1 to delete
                    //   for good: status TRASH_*, or -1 refused (err)
@@ -140,7 +141,8 @@ static void joblibrary(Worker *w, Arena *a, JobSpec *j, JobOut *o)
             LibFile *f = &s->lib.files[i];
             if (f->resolved) {
                 Arena t = *a;
-                s->recmtime[i] = os_stat(app->os, t, filecache(app, &t, f->url, ".json")).mtime;
+                Str   p = filecache(app, &t, f->url, ".json");
+                s->recmtime[i] = os_stat(app->os, t, p).mtime;
             }
         }
     }
@@ -216,7 +218,8 @@ static void jobtrashstat(Worker *w, Arena *a, JobSpec *j, JobOut *o)
         Cut c = cut(rest, '\n');
         rest  = c.tail;
         Arena  u  = t;
-        FileId id = os_fileid(os, u, concat(&u, concat(&u, j->fs->root, "/"), c.head));
+        Str    p  = concat(&u, concat(&u, j->fs->root, "/"), c.head);
+        FileId id = os_fileid(os, u, p);
         if (!id.ok || id.isdir || id.reparse) {
             print(&b, "-\n");
             continue;
@@ -233,11 +236,8 @@ static void jobtrashstat(Worker *w, Arena *a, JobSpec *j, JobOut *o)
     o->n[0]   = bin.capacity;
     o->n[1]   = bin.used;
     o->n[2]   = bin.items;
-    o->status = bin.nuke;
+    o->status = bin.ok | bin.nuke<<1 | bin.nolimit<<2 | bin.maxpath<<3;
     o->ok     = 1;
-    if (!bin.ok) {
-        o->n[0] = -1;  // unknown: nothing can be recycled
-    }
 }
 
 // Recycle or delete one confirmed file, unless Galaxy is at work in its

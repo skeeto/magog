@@ -1912,7 +1912,7 @@ static AllowCheck allowcheck(App *app, Arena scratch, LibConfig *lc, Library *li
         r.dirs++;
         r.games += lib && upsert(&lib->byslug, foldcase(&scratch, e->name), 0);
     }
-    r.driveroot = fs->root.len==3 && fs->root[1]==':';
+    r.driveroot = (fs->root.len==3 && fs->root[1]==':') || fs->root=="/";
     r.doubtful  = r.driveroot || r.games*2<r.dirs;
     return r;
 }

@@ -443,9 +443,10 @@ static Str renderconfig(Arena *a, Config c)
 // The saved config, empty if there is none yet.
 static Config loadconfig(App *app, Arena *perm)
 {
-    Str src = os_read(app->os, perm, configpath(app, perm), 1<<20);
+    Str path = configpath(app, perm);
+    Str src  = os_read(app->os, perm, path, 1<<20);
     if (!src.data) {
-        Stat st = os_stat(app->os, *perm, configpath(app, perm));
+        Stat st = os_stat(app->os, *perm, path);
         Config r = {};
         if (st.exists) {
             r.err = "config.json could not be read";

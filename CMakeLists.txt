@@ -1,4 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
+# macOS 13 and later, set before project() so the toolchain sees it
+set(CMAKE_OSX_DEPLOYMENT_TARGET 13.0 CACHE STRING "oldest macOS")
 project(magog VERSION 0.1.0 LANGUAGES C CXX)
 
 # Unity build: each executable is a single translation unit, a platform
@@ -61,13 +63,46 @@ include(FetchWuffs)
 
 # The core embeds the GUI's fonts with #embed, which not every compiler
 # lists as dependencies.
-set_property(SOURCE src/main_win32.cpp src/main_test.cpp APPEND PROPERTY OBJECT_DEPENDS
+set_property(SOURCE src/main_win32.cpp src/main_posix.cpp src/main_test.cpp
+  APPEND PROPERTY OBJECT_DEPENDS
   ${PROJECT_SOURCE_DIR}/assets/Roboto-Medium.ttf
   ${PROJECT_SOURCE_DIR}/assets/JetBrainsMono-Regular.ttf
   ${PROJECT_SOURCE_DIR}/assets/codicon.ttf)
 
 if(NOT WIN32)
-  message(FATAL_ERROR "magog: only the Win32 layer exists so far")
+  # macOS and Linux: one platform layer, main_posix.cpp. HTTPS goes
+  # through the magog_http object, the one translation unit with the C++
+  # standard library (and so libc++ or libstdc++ at link).
+  include(FetchNet)
+  find_package(Threads REQUIRED)
+  add_library(magog_http OBJECT src/http_httplib.cpp)
+  target_link_libraries(magog_http PUBLIC httpnet)
+  target_compile_options(magog_http PRIVATE -fno-exceptions)
+  add_executable(magog src/main_posix.cpp)
+  target_link_libraries(magog PRIVATE magog_http Threads::Threads
+    magog_core_flags wuffs)
+  if(MAGOG_GUI)
+    # SDL3 and OpenGL, through ImGui's backends (gui_sdl.cpp, included by
+    # main_posix.cpp), with the window's icon embedded on Linux
+    include(FetchGui)
+    target_compile_definitions(magog PRIVATE MAGOG_GUI=1)
+    target_link_libraries(magog PRIVATE imgui)
+    set_property(SOURCE src/main_posix.cpp APPEND PROPERTY OBJECT_DEPENDS
+      ${PROJECT_SOURCE_DIR}/src/gui_sdl.cpp ${PROJECT_SOURCE_DIR}/assets/magog.png)
+  else()
+    target_compile_definitions(magog PRIVATE MAGOG_GUI=0)
+  endif()
+  if(APPLE)
+    # NSFileManager (the Trash), NSPasteboard and NSProcessInfo, through
+    # the Objective-C runtime's C functions
+    target_link_libraries(magog PRIVATE objc
+      "-framework Foundation" "-framework AppKit")
+  else()
+    check_linker_flag(CXX -static-libstdc++ HAS_STATICXX)
+    if(HAS_STATICXX)
+      target_link_options(magog PRIVATE -static-libstdc++ -static-libgcc)
+    endif()
+  endif()
 elseif(MAGOG_GUI)
   include(FetchGui)
   # The GUI build has CRT startup, since ImGui needs a CRT, though the
@@ -122,11 +157,72 @@ else()
     target_link_options(magog PRIVATE -nostdlib++)
   endif()
 endif()
-# Magog.exe: the name as people see it (Linux keeps "magog" for the
-# command line)
-set_target_properties(magog PROPERTIES OUTPUT_NAME Magog)
-# A zero PE timestamp, so the same sources link the same program
-target_link_options(magog PRIVATE -Wl,--no-insert-timestamp)
+if(APPLE AND MAGOG_GUI)
+  # The same binary, also wrapped as Magog.app, which macOS wants for a
+  # window of its own in the Dock and app switcher. Info.plist names the
+  # bundle identifier and the version, and its build number
+  # (CFBundleVersion) is the time of the build, in seconds:
+  # LaunchServices prefers the highest, so "open -a Magog" runs the
+  # newest copy it knows. Signed ad hoc unless MAGOG_SIGN_IDENTITY names
+  # one from the keychain, and then with the real bundle identifier
+  # (ad hoc: ".dev" after it, so a test build never claims the real
+  # app's privacy grants, such as reading the clipboard).
+  set(MAGOG_SIGN_IDENTITY "" CACHE STRING
+      "macOS code-signing identity for Magog.app (empty: ad hoc)")
+  if(MAGOG_SIGN_IDENTITY)
+    set(magog_bundle_id com.nullprogram.magog)
+    set(magog_sign ${MAGOG_SIGN_IDENTITY})
+  else()
+    set(magog_bundle_id com.nullprogram.magog.dev)
+    set(magog_sign -)
+  endif()
+  if(MAGOG_SIGN_IDENTITY MATCHES "^Developer ID Application")
+    set(magog_signopts --options runtime --timestamp)
+  else()
+    set(magog_signopts --timestamp=none)
+  endif()
+  configure_file(assets/Info.plist.in ${CMAKE_BINARY_DIR}/Info.plist @ONLY)
+  add_custom_command(OUTPUT Magog.app/Contents/MacOS/Magog
+    COMMAND ${CMAKE_COMMAND} -E make_directory Magog.app/Contents/MacOS
+            Magog.app/Contents/Resources
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${CMAKE_BINARY_DIR}/Info.plist Magog.app/Contents/Info.plist
+    COMMAND sh -c "plutil -replace CFBundleVersion -string \"$(date +%s)\" Magog.app/Contents/Info.plist"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${PROJECT_SOURCE_DIR}/assets/magog.icns
+            Magog.app/Contents/Resources/magog.icns
+    COMMAND ${CMAKE_COMMAND} -E copy
+            $<TARGET_FILE:magog> Magog.app/Contents/MacOS/Magog
+    COMMAND codesign --force ${magog_signopts} --identifier ${magog_bundle_id}
+            --sign ${magog_sign} Magog.app
+    DEPENDS magog ${CMAKE_BINARY_DIR}/Info.plist
+            ${PROJECT_SOURCE_DIR}/assets/magog.icns
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+    VERBATIM
+  )
+  add_custom_target(magog_app ALL
+    DEPENDS ${CMAKE_BINARY_DIR}/Magog.app/Contents/MacOS/Magog)
+  install(DIRECTORY ${CMAKE_BINARY_DIR}/Magog.app DESTINATION .
+          USE_SOURCE_PERMISSIONS)
+elseif(NOT WIN32)
+  # The program, and on Linux its desktop entry and icon, under the
+  # prefix (cmake --install build --prefix ~/.local)
+  include(GNUInstallDirs)
+  install(TARGETS magog)
+  if(NOT APPLE AND MAGOG_GUI)
+    install(FILES assets/magog.desktop
+            DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+    install(FILES assets/magog.png
+            DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/256x256/apps)
+  endif()
+endif()
+if(WIN32)
+  # Magog.exe: the name as people see it (macOS and Linux keep "magog"
+  # for the command line)
+  set_target_properties(magog PROPERTIES OUTPUT_NAME Magog)
+  # A zero PE timestamp, so the same sources link the same program
+  target_link_options(magog PRIVATE -Wl,--no-insert-timestamp)
+endif()
 
 # Unit tests: the core over an in-memory platform, with the C runtime
 # for printing and memory.

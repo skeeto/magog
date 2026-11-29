@@ -3,23 +3,35 @@
 # requires-python = ">=3.11"
 # dependencies = ["pillow"]
 # ///
-"""Draw magog's icon and build assets/magog.ico from it.
+"""Draw magog's icon and build its forms from it.
 
   uv run tools/icons.py [--out assets] [--offsets]
 
 The artwork is drawn here, at 1024 pixels: a rounded tile in the accent
 blue, with a stack of three installer boxes and a downward arrow over
-them. From it, magog.ico (src/gui_win32.cpp): 32-bit BMPs from 16 to 64
-pixels, then a 256-pixel PNG, in that order, as the .incbin slices
-there expect (rerun with --offsets to print them). After prospero's
-tools/icons.py, whose ICO writer this is.
+them. From it:
+
+- magog.ico: the Windows icon (src/gui_win32.cpp), 32-bit BMPs from 16
+  to 64 pixels, then a 256-pixel PNG, in that order, as the .incbin
+  slices there expect (rerun with --offsets to print them);
+- magog.png: the window icon on X11 and Wayland (src/gui_sdl.cpp), and
+  the desktop file's, 256 pixels;
+- magog.icns: Magog.app's icon, the tile shrunk onto Apple's grid (an
+  824-pixel tile in 1024). macOS only (iconutil).
+
+After prospero's tools/icons.py, whose ICO and icns writers these are.
 
 This is free and unencumbered software released into the public domain.
 """
 
 import argparse
 import io
+import os
+import shutil
 import struct
+import subprocess
+import sys
+import tempfile
 
 from PIL import Image, ImageDraw, ImageFilter
 
@@ -98,6 +110,24 @@ def ico(im):
     return out + b"".join(images)
 
 
+def icns(im, path):
+    if not shutil.which("iconutil"):
+        print(f"{path}: skipped, no iconutil", file=sys.stderr)
+        return
+    # The tile is 944 pixels wide in 1024 (an inset of 40): shrunk to
+    # Apple's 824, centered
+    a = round(S*824/944)
+    big = Image.new("RGBA", (S, S))
+    big.alpha_composite(im.resize((a, a), Image.LANCZOS), ((S - a)//2, (S - a)//2))
+    with tempfile.TemporaryDirectory() as d:
+        iconset = os.path.join(d, "magog.iconset")
+        os.mkdir(iconset)
+        for n in [16, 32, 128, 256, 512]:
+            big.resize((n, n), Image.LANCZOS).save(f"{iconset}/icon_{n}x{n}.png")
+            big.resize((2*n, 2*n), Image.LANCZOS).save(f"{iconset}/icon_{n}x{n}@2x.png")
+        subprocess.run(["iconutil", "-c", "icns", "-o", path, iconset], check=True)
+
+
 def offsets(path):
     with open(path, "rb") as f:
         data = f.read()
@@ -116,8 +146,12 @@ def main():
                    help="print magog.ico's layout, build nothing")
     args = p.parse_args()
     if not args.offsets:
+        im = art()
         with open(f"{args.out}/magog.ico", "wb") as f:
-            f.write(ico(art()))
+            f.write(ico(im))
+        with open(f"{args.out}/magog.png", "wb") as f:
+            f.write(png(scaled(im, PNG)))
+        icns(im, f"{args.out}/magog.icns")
     offsets(f"{args.out}/magog.ico")
 
 

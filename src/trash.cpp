@@ -6,13 +6,13 @@
 // anything is offered, the games are checked with GOG again (details and
 // every file name), the library rebuilt and the folder scanned, so a
 // verdict that changed drops its file. Each file is then identified, and
-// the Recycle Bin read: a file is recycled only if it fits what the bin
+// the bin (MAGOG_BIN) read: a file is recycled only if it fits what the bin
 // has free, so Windows never erases older items to make room. What doesn't
 // fit, or a bin that deletes at once, is offered for deleting for good,
 // which needs a second confirmation.
 
 enum : u8 {
-    TF_RECYCLE,   // goes into the Recycle Bin
+    TF_RECYCLE,   // goes into the bin (MAGOG_BIN)
     TF_DELETE,    // deleted for good (magog delete)
     TF_TOOBIG,    // more than the bin has free: delete only
     TF_TOOLONG,   // a path the bin can't take: delete only
@@ -30,9 +30,9 @@ static Str tfwhy(u8 status)
     switch (status) {
     case TF_RECYCLE: return "recycle";
     case TF_DELETE:  return "delete for good";
-    case TF_TOOBIG:  return "more than the Recycle Bin has free";
-    case TF_TOOLONG: return "path too long for the Recycle Bin";
-    case TF_NOBIN:   return "the Recycle Bin can't take it";
+    case TF_TOOBIG:  return "more than the " MAGOG_BIN " has free";
+    case TF_TOOLONG: return "path too long for the " MAGOG_BIN;
+    case TF_NOBIN:   return "the " MAGOG_BIN " can't take it";
     case TF_SUSPECT: return "sparse file (suspect): left alone";
     case TF_CONSENT: return "the only installer present: needs --only-copy";
     case TF_MAYBE:   return "Old? until every file is named (magog sync --names)";
@@ -115,12 +115,14 @@ static TrashPlan trashplan(Slice<TrashFile> files, TrashInfo bin, Str root, b32 
     p.files = files;
     p.bin   = bin;
     p.del   = del;
-    b32 nobin = bin.nuke || bin.capacity<0 || bin.used<0 || !bin.ok;
+    b32 sized = bin.capacity>=0 && bin.used>=0;
+    b32 nobin = !bin.ok || bin.nuke || (!bin.nolimit && !sized);
     if (!del && nobin) {
-        p.binwhy = bin.nuke ? Str{"the Recycle Bin on this drive deletes at once"}
-                            : Str{"the Recycle Bin's size on this drive is unknown"};
+        p.binwhy = !bin.ok  ? Str{"this drive has no " MAGOG_BIN " to use"}
+                 : bin.nuke ? Str{"the " MAGOG_BIN " on this drive deletes at once"}
+                 :            Str{"the " MAGOG_BIN "'s size on this drive is unknown"};
     }
-    i64 avail = nobin ? 0 : bin.capacity - bin.used;
+    i64 avail = nobin || bin.nolimit ? 0 : bin.capacity - bin.used;
     for (iz i = 0; i < files.len; i++) {
         TrashFile *f = files.data + i;
         f->status = f->preset;
@@ -134,8 +136,10 @@ static TrashPlan trashplan(Slice<TrashFile> files, TrashInfo bin, Str root, b32 
             f->status = TF_DELETE;
         } else if (nobin) {
             f->status = TF_NOBIN;
-        } else if (utf16len(root) + 1 + utf16len(f->rel) >= 260) {
+        } else if (bin.maxpath && utf16len(root)+1+utf16len(f->rel)>=bin.maxpath) {
             f->status = TF_TOOLONG;
+        } else if (bin.nolimit) {
+            // moved into a folder on the same volume: any size fits
         } else if (f->id.size > avail) {
             f->status = TF_TOOBIG;
         } else {
@@ -342,8 +346,10 @@ static void trashstats(TrashTask *t, JobOut *o)
     bin.capacity = o->n[0];
     bin.used     = o->n[1];
     bin.items    = o->n[2];
-    bin.nuke     = o->status != 0;
-    bin.ok       = o->n[0] >= 0;
+    bin.ok       = o->status & 1;  // jobtrashstat's packing
+    bin.nuke     = o->status>>1 & 1;
+    bin.nolimit  = o->status>>2 & 1;
+    bin.maxpath  = o->status >> 3;
     t->plan = trashplan(fs, bin, t->fs->root, t->del, t->onlycopy);
 }
 

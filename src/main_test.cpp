@@ -22,6 +22,19 @@
 #include <stdlib.h>
 #include "magog.cpp"
 
+// os_exit's escape. clang has no __builtin_setjmp on arm64, and mingw's
+// longjmp unwinds through SEH, which these frames can't do.
+#if __clang__
+#  include <setjmp.h>
+typedef jmp_buf Jmp;
+#  define testsetjmp(b)  setjmp(b)
+#  define testlongjmp(b) longjmp(b, 1)
+#else
+typedef void *Jmp[5];
+#  define testsetjmp(b)  __builtin_setjmp(b)
+#  define testlongjmp(b) __builtin_longjmp(b, 1)
+#endif
+
 struct VNode {
     u8  *data;
     iz   len;
@@ -127,7 +140,7 @@ struct Os {
     i32      failwrite; // make this one (from 1) fail, 0 for none
     i32      nfailwrite; // writes failing from there, at least one
     b32      failthread; // os_thread fails rather than trapping
-    void   **exitjmp;   // os_exit longjmps here (__builtin_setjmp), or traps
+    Jmp     *exitjmp;   // os_exit longjmps here, or traps
     i32      exitcode;  // its code
     i32      exits;     // os_exit calls
     b32      interrupt; // os_interrupted's answer
@@ -704,6 +717,7 @@ static TrashInfo os_trashinfo(Os *os, Arena, Str)
     r.used     = os->binused;
     r.items    = os->binitems;
     r.volsize  = os->volsize;
+    r.maxpath  = 260;  // as Windows' shell
     r.nuke     = os->binnuke;
     r.ok       = 1;
     return r;
@@ -883,7 +897,7 @@ static b32 os_running(Os *os, Arena, Str exe)
     if (!os->exitjmp) {
         __builtin_trap();
     }
-    __builtin_longjmp(os->exitjmp, 1);
+    testlongjmp(*os->exitjmp);
 }
 
 static b32 os_interrupted(Os *os)

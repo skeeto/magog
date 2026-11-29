@@ -480,10 +480,10 @@ static void test_queue(Test *t)
         qrestart(w, "exit@chunk:1");
         qview(w);
         queueadd(w->q, &w->view, qsets(w, Q_BETA), 0);
-        void *jb[5] = {};
-        w->os->exitjmp = jb;
+        Jmp jb;
+        w->os->exitjmp = &jb;
         volatile b32 crashed = 0;
-        if (!__builtin_setjmp(jb)) {
+        if (!testsetjmp(jb)) {
             qrun(w, 200);
         } else {
             crashed = 1;
@@ -531,10 +531,10 @@ static void test_queue(Test *t)
                 m->state  = M_TODO;
             }
         } else {
-            void *jb[5] = {};
-            w->os->exitjmp = jb;
+            Jmp jb;
+            w->os->exitjmp = &jb;
             volatile b32 crashed = 0;
-            if (!__builtin_setjmp(jb)) {
+            if (!testsetjmp(jb)) {
                 qrun(w, 200);
             } else {
                 crashed = 1;
@@ -596,10 +596,10 @@ static void test_queue(Test *t)
         qrestart(w, finish(&fb));
         qview(w);
         queueadd(w->q, &w->view, qsets(w, Q_BETA), 0);
-        void *jb[5] = {};
-        w->os->exitjmp = jb;
+        Jmp jb;
+        w->os->exitjmp = &jb;
         volatile b32 crashed = 0;
-        if (!__builtin_setjmp(jb)) {
+        if (!testsetjmp(jb)) {
             qrun(w, 200);
         } else {
             crashed = 1;
@@ -870,8 +870,9 @@ static void test_queue(Test *t)
         }
         for (i32 i = 0; i < 6; i++) {
             if (i%3 == 0) continue;  // game folders: not leftovers here
+            Str p = concat(&a, "/lib/", dirs[i]);
             addleftover(w->q, i<3 ? Str("alpha") : Str("beta"), dirs[i],
-                        os_fileid(w->os, a, concat(&a, "/lib/", dirs[i])));
+                        os_fileid(w->os, a, p));
             fscreated(w->fs, dirs[i]);
         }
         w->fs->limited = 1;
@@ -921,8 +922,9 @@ static void test_queue(Test *t)
         for (i32 j = 0; j < 6; j++) {
             i32 i = (j+3) % 6;  // beta's first: alpha's never wait on it
             if (i%3 == 0) continue;
+            Str p = concat(&a, "/lib/", dirs[i]);
             addleftover(w->q, i<3 ? Str("alpha") : Str("beta"), dirs[i],
-                        os_fileid(w->os, a, concat(&a, "/lib/", dirs[i])));
+                        os_fileid(w->os, a, p));
             fscreated(w->fs, dirs[i]);
         }
         w->os->running = "GalaxyClient.exe";

@@ -458,9 +458,12 @@ static void jobadopt(Worker *w, Arena *a, JobSpec *j, JobOut *o)
         Str    fin = concat(&t, dir, r->file);
         Str    dl  = concat(&t, fin, ".download");
         Str    st  = concat(&t, fin, ".state");
-        FileId atfin = os_fileid(os, t, rootpath(&t, j->fs, fin));
-        FileId atdl  = os_fileid(os, t, rootpath(&t, j->fs, dl));
-        FileId atst  = os_fileid(os, t, rootpath(&t, j->fs, st));
+        Str    pfin  = rootpath(&t, j->fs, fin);
+        Str    pdl   = rootpath(&t, j->fs, dl);
+        Str    pst   = rootpath(&t, j->fs, st);
+        FileId atfin = os_fileid(os, t, pfin);
+        FileId atdl  = os_fileid(os, t, pdl);
+        FileId atst  = os_fileid(os, t, pst);
         if (!atdl.ok && !atfin.ok) {
             m->note = "nothing of Galaxy's: fetched by magog";
             continue;
@@ -517,7 +520,7 @@ static void jobadopt(Worker *w, Arena *a, JobSpec *j, JobOut *o)
 
             i32 done = 0, started = 0, matched = 0;
             i64 kept = 0;
-            iz  fd   = hasxml ? os_fopen(os, t, rootpath(&t, j->fs, dl), FOPEN_HOLD) : -1;
+            iz  fd   = hasxml ? os_fopen(os, t, pdl, FOPEN_HOLD) : -1;
             if (hasxml && (fd==-1 || !sameid(os_ffileid(os, fd), atdl))) {
                 os_fclose(os, fd);
                 why = concat(a, "could not read ", concat(a, r->file, ".download, Galaxy's partial"));
@@ -739,7 +742,8 @@ struct Finalizer {
 static FileId fzid(Finalizer *f, Str rel)
 {
     Arena t = f->tmp;
-    return os_fileid(f->app->os, t, rootpath(&t, &f->fs, rel));
+    Str   p = rootpath(&t, &f->fs, rel);
+    return os_fileid(f->app->os, t, p);
 }
 
 static void fzstep(Plan *p, Arena *a, i32 op, Str from, Str to, FileId id, i32 member)
@@ -1152,11 +1156,16 @@ static void jobreconcile(Worker *w, Arena *a, JobSpec *j, JobOut *o)
         Str    dl     = concat(&t, concat(&t, dir, r->file), ".download");
         Str    st     = concat(&t, concat(&t, dir, r->file), ".state");
         Str    staged = concat(&t, dir, r->file);
-        FileId atpart = os_fileid(os, t, rootpath(&t, &fs, ptemp));
-        FileId atstmp = os_fileid(os, t, rootpath(&t, &fs, stemp));
-        FileId atdl   = os_fileid(os, t, rootpath(&t, &fs, dl));
-        FileId atst   = os_fileid(os, t, rootpath(&t, &fs, st));
-        FileId atfin  = os_fileid(os, t, rootpath(&t, &fs, staged));
+        Str    ppart  = rootpath(&t, &fs, ptemp);
+        Str    pstmp  = rootpath(&t, &fs, stemp);
+        Str    pdl    = rootpath(&t, &fs, dl);
+        Str    pst    = rootpath(&t, &fs, st);
+        Str    pfin   = rootpath(&t, &fs, staged);
+        FileId atpart = os_fileid(os, t, ppart);
+        FileId atstmp = os_fileid(os, t, pstmp);
+        FileId atdl   = os_fileid(os, t, pdl);
+        FileId atst   = os_fileid(os, t, pst);
+        FileId atfin  = os_fileid(os, t, pfin);
 
         // Galaxy never makes a .magog- name: the name proves it
         r->part      = !r->part.ok && atpart.ok ? atpart : r->part;
@@ -1185,7 +1194,8 @@ static void jobreconcile(Worker *w, Arena *a, JobSpec *j, JobOut *o)
         b32 placed = 0;
         if (!hasstaged && !haspart && (r->part.ok || r->staged.ok)) {
             Str    fin  = concat(&t, concat(&t, it.folder, "/"), r->file);
-            FileId atfn = os_fileid(os, t, rootpath(&t, &fs, fin));
+            Str    pfn  = rootpath(&t, &fs, fin);
+            FileId atfn = os_fileid(os, t, pfn);
             placed = !atfn.isdir && !atfn.reparse && atfn.size==r->bytes &&
                      (sameid(atfn, r->part) || sameid(atfn, r->staged));
         }

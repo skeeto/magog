@@ -497,7 +497,8 @@ static i32 cmdfixture(App *app, Arena a, Slice<Str> args)
                 return fixfail(app, "could not write the XML of ", name);
             }
         }
-        fixrecord(app, t, url, f->os.len ? f->version : Str(""), fixsize(&t, f->bytes),
+        Str sz = fixsize(&t, f->bytes);
+        fixrecord(app, t, url, f->os.len ? f->version : Str(""), sz,
                   name, f->bytes, md5, chunks);
 
         Str path = concat(&t, concat(&t, concat(&t, lib, "/"), slug), concat(&t, "/", name));
@@ -519,8 +520,9 @@ static i32 cmdfixture(App *app, Arena a, Slice<Str> args)
             for (i32 c = 0; c < chunks && c < countof(states); c++) {
                 states[c] = c < (chunks+2)/3 ? CHUNK_DONE : CHUNK_TODO;
             }
+            Str enc = stateencode(&t, states, chunks);
             ok = fixwrite(os, t, dl, f->bytes, 0, {}) &&
-                 fixwrite(os, t, st, 0, 0, stateencode(&t, states, chunks));
+                 fixwrite(os, t, st, 0, 0, enc);
         } break;
         }
         if (!ok) {
@@ -541,7 +543,8 @@ static i32 cmdfixture(App *app, Arena a, Slice<Str> args)
                 Str xp  = xmlpath(app, &t, md5);
                 savefile(app, t, xp, xml);
             }
-            fixrecord(app, t, url, which ? Str("") : Str("1.0"), fixsize(&t, bytes),
+            Str sz = fixsize(&t, bytes);
+            fixrecord(app, t, url, which ? Str("") : Str("1.0"), sz,
                       name, bytes, md5, which ? 0 : 1);
             if (g%4 != 3) {
                 Str path = concat(&t, concat(&t, concat(&t, lib, "/"), slug), concat(&t, "/", name));

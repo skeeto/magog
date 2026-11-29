@@ -1,8 +1,9 @@
 // magog: keep a folder of GOG offline installers in sync with a library
 //
-// Unity build: a platform layer (main_win32.cpp, or main_test.cpp for the
-// unit tests) includes this file and implements the os_* API, and this
-// file includes the modules in dependency order.
+// Unity build: a platform layer (main_win32.cpp, main_posix.cpp for macOS
+// and Linux, or main_test.cpp for the unit tests) includes this file and
+// implements the os_* API, and this file includes the modules in
+// dependency order.
 //   $ cmake -B build && cmake --build build
 //   $ c++ -std=c++20 -nostartfiles -o magog.exe src/main_win32.cpp
 //         -lwinhttp -luser32 -lshell32 -lole32 -ladvapi32
@@ -41,6 +42,35 @@
 // libraries turns it off (cmake -DMAGOG_DEVGUARD=OFF).
 #ifndef MAGOG_DEVGUARD
 #  define MAGOG_DEVGUARD 1
+#endif
+
+// What the platform calls things, for messages: a platform layer defines
+// its own before including this file. These are Windows' (and the unit
+// tests', so their results don't depend on the host).
+#ifndef MAGOG_BIN
+#  define MAGOG_BIN "Recycle Bin"             // where recycled files go
+#endif
+#ifndef MAGOG_CTRL
+#  define MAGOG_CTRL "Ctrl+"                  // the shortcut modifier
+#endif
+#ifndef MAGOG_EXE
+#  define MAGOG_EXE ".exe"                    // a program's file suffix
+#endif
+#ifndef MAGOG_HOSTOS
+#  define MAGOG_HOSTOS   OS_WINDOWS           // the filter's default system,
+#  define MAGOG_HOSTNAME "windows"            //   and its -o name
+#endif
+#ifndef MAGOG_SEP
+#  define MAGOG_SEP '\\'                      // a path's separator, shown
+#endif
+#ifndef MAGOG_DATAHOME
+#  define MAGOG_DATAHOME "LOCALAPPDATA/magog" // the default data folder
+#endif
+// Galaxy's programs, as os_running names them (on Linux, Galaxy runs only
+// under Wine, as these same names)
+#ifndef MAGOG_GALAXY
+#  define MAGOG_GALAXY \
+    "GalaxyClient.exe", "GalaxyClientService.exe", "GalaxyCommunication.exe"
 #endif
 
 struct Os;
@@ -114,14 +144,18 @@ enum : i32 {
                        //   denied, so it stays put while held
 };
 
-struct TrashInfo {   // the Recycle Bin of the volume holding a path
+struct TrashInfo {   // the bin (MAGOG_BIN) of the volume holding a path
     i64 capacity;    // bytes, -1 if unknown
     i64 used;        // bytes in it now, -1 if unknown
     i64 items;       // items in it now, -1 if unknown
     i64 volsize;     // bytes on the volume, -1 if unknown
+    i32 maxpath;     // the longest path it takes, in UTF-16 units (the
+                     //   shell's MAX_PATH), 0 if any
+    b32 nolimit;     // files move into a folder (macOS, Linux): no size
+                     //   limit, so capacity and used don't matter
     b32 nuke;        // it deletes at once: NukeOnDelete, the NoRecycleFiles
                      //   policy, or no bin (not a fixed drive)
-    b32 ok;          // the volume was identified
+    b32 ok;          // the volume was identified, and has a bin to use
 };
 
 enum : i32 {
@@ -232,7 +266,7 @@ static b32        os_hardlink(Os *, Arena, Str existing, Str link);
 static b32        os_remove(Os *, Arena, Str path, FileId want);
 // An empty directory only.
 static b32        os_rmdir(Os *, Arena, Str path);
-// The Recycle Bin of the volume holding path: reads only, any thread.
+// The bin of the volume holding path: reads only, any thread.
 static TrashInfo  os_trashinfo(Os *, Arena, Str path);
 // Recycle one regular file, want's (sameid): a TRASH_* code. Refuses a
 // file that wouldn't fit the bin, and a bin that deletes at once, unless
@@ -272,7 +306,8 @@ static void       os_keepawake(Os *, b32 on);
 // Open a URL in the user's web browser.
 static b32        os_openurl(Os *, Arena, Str url);
 // Text on the clipboard, or null. Its sequence number changes whenever
-// the clipboard does, so polling is cheap.
+// the clipboard does, so polling is cheap. 0 if it can't be watched here
+// (a command line on Wayland).
 static u32        os_clipseq(Os *);
 static Str        os_clipboard(Os *, Arena *);
 

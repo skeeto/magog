@@ -281,7 +281,8 @@ static void test_fsops(Test *t)
 
         Str  slug = {};
         for (i32 i = 0; i < 24; i++) slug = concat(&a, slug, "slugslug10");
-        expect(t, "fs long", istr(&a, fsmkdir(fs, a, concat(&a, "alpha/!Temp/", slug))), "0");
+        Str deep = concat(&a, "alpha/!Temp/", slug);
+        expect(t, "fs long", istr(&a, fsmkdir(fs, a, deep)), "0");
 
         fs->rootid.index++;
         expect(t, "fs root moved", istr(&a, fsmkdir(fs, a, "alpha/old")), "0");

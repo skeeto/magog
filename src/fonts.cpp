@@ -8,6 +8,11 @@
 //
 // This is free and unencumbered software released into the public domain.
 
+// clang calls #embed an extension before C++26
+#ifdef __clang__
+#  pragma clang diagnostic push
+#  pragma clang diagnostic ignored "-Wc23-extensions"
+#endif
 static u8 const robotottf[] = {
     #embed "../assets/Roboto-Medium.ttf"
 };
@@ -17,6 +22,9 @@ static u8 const monottf[] = {
 static u8 const codiconttf[] = {
     #embed "../assets/codicon.ttf"
 };
+#ifdef __clang__
+#  pragma clang diagnostic pop
+#endif
 
 enum : i32 {
     FONT_BODY  = 15,  // px at a scale of 1

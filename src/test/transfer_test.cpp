@@ -269,7 +269,8 @@ static void test_transfer(Test *t)
                md5hex(&a, md5("\x02\x03\x00\x00\x00" "\x02\x01\x00\x00\x00\x01" "\x02\x01\x00\x00\x00\x01" "\x02\x01\x00\x00\x00\x01")));
         expect(t, "xfer clean fetched", istr(&a, w->rec.fetched), "3");
         expect(t, "xfer clean dirs", istr(&a, w->rec.dirs.len), "3");
-        expect(t, "xfer clean xml kept", os_stat(w->os, a, concat(&a, w->app->datadir, concat(&a, "/cache/xml/", concat(&a, w->md5, ".xml")))).exists ? Str("kept") : Str("lost"), "kept");
+        Str xp = concat(&a, w->app->datadir, concat(&a, "/cache/xml/", concat(&a, w->md5, ".xml")));
+        expect(t, "xfer clean xml kept", os_stat(w->os, a, xp).exists ? Str("kept") : Str("lost"), "kept");
 
         expect(t, "readback clean", xreadback(w), "staged");
         expect(t, "readback tree", xtree(w), "!Temp/\n!Temp/alpha/\n!Temp/alpha/setup.exe 20972520\n");
@@ -349,10 +350,10 @@ static void test_transfer(Test *t)
         Arena   a = t->perm;
         XWorld *w = xworld(&a, SIZE, 0);
         xrestart(w, "exit@chunk:2");
-        void *jb[5] = {};
-        w->os->exitjmp = jb;
+        Jmp jb;
+        w->os->exitjmp = &jb;
         volatile b32 crashed = 0;
-        if (!__builtin_setjmp(jb)) {
+        if (!testsetjmp(jb)) {
             xfetch(w);
         } else {
             crashed = 1;

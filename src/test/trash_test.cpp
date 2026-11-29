@@ -22,6 +22,7 @@ static TrashInfo tbin(i64 capacity, i64 used, b32 nuke)
     b.capacity = capacity;
     b.used     = used;
     b.nuke     = nuke;
+    b.maxpath  = 260;
     b.ok       = 1;
     return b;
 }
@@ -152,6 +153,18 @@ static void test_trashplan(Test *t)
         };
         TrashPlan p = trashplan(tfiles(&a, fs, 2), tbin(100, 0, 0), "/lib", 0, 0);
         expect(t, "plan toolong", tstatus(&a, &p), "RL");
+
+        // A trash folder (macOS, Linux): no size or path limit
+        TrashInfo bin = tbin(-1, -1, 0);
+        bin.nolimit = 1;
+        bin.maxpath = 0;
+        TrashFile gs[] = {
+            tfile(no,        OLD_SUPERSEDED, (i64)1<<40, 1, 1),
+            tfile("g/b.exe", OLD_SUPERSEDED, 1,          1, 2),
+        };
+        p = trashplan(tfiles(&a, gs, 2), bin, "/lib", 0, 0);
+        expect(t, "plan nolimit", tstatus(&a, &p), "RR");
+        expect(t, "plan nolimit why", istr(&a, !p.binwhy.data), "1");
     }
 
     // Hard links: bytes in the bin per item, freed on disk only when
@@ -222,13 +235,14 @@ static void test_fstrash(Test *t)
     Str refused[] = {"alpha/old/nodate/a.exe", "alpha/!Temp/alpha/x.download", "top.exe"};
     for (iz i = 0; i < countof(refused); i++) {
         Str    rel = refused[i];
-        FileId rid = os_fileid(os, a, concat(&a, "/lib/", rel));
+        Str    at  = concat(&a, "/lib/", rel);
+        FileId rid = os_fileid(os, a, at);
         fsdoomed(fs, rel, 1);
         expect(t, concat(&a, "trash rule ", rel), istr(&a, fstrash(fs, a, rel, rid)), "-1");
         fsdoomed(fs, rel, 1);
         expect(t, concat(&a, "delete rule ", rel), istr(&a, fsdeletefile(fs, a, rel, rid)), "0");
         expect(t, concat(&a, "rule intact ", rel),
-               istr(&a, os_stat(os, a, concat(&a, "/lib/", rel)).exists), "1");
+               istr(&a, os_stat(os, a, at).exists), "1");
     }
 
     // Deleting for good

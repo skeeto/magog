@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Magog
+Comment=Keep GOG offline installers up to date
+Exec=magog
+Icon=magog
+Terminal=false
+Categories=Network;FileTransfer;
+StartupWMClass=magog

@@ -258,6 +258,12 @@ static b32 letter(u8 c)
     return (c>='a' && c<='z') || (c>='A' && c<='Z');
 }
 
+// An absolute path as either platform writes one, "X:/..." or "/..."
+static b32 absolute(Str p)
+{
+    return (p.len>=3 && letter(p[0]) && p[1]==':' && p[2]=='/') || (p.len && p[0]=='/');
+}
+
 static b32 alnum(u8 c)
 {
     return letter(c) || digit(c);
