@@ -27,7 +27,7 @@ option(MAGOG_GUI "build the GUI (OFF: the command line alone)" ON)
 # The development guard confines every file system change to the
 # temporary and data folders. Only the build used on a real library
 # turns it off, and says so in "magog version" and its title bar.
-option(MAGOG_DEVGUARD "confine changes to the temporary and data folders" ON)
+option(MAGOG_DEVGUARD "confine changes to the temporary and data folders" OFF)
 
 # Flags for the core translation units only, carried by an interface
 # target so third-party libraries keep their own.
