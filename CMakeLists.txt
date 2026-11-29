@@ -122,6 +122,9 @@ else()
     target_link_options(magog PRIVATE -nostdlib++)
   endif()
 endif()
+# Magog.exe: the name as people see it (Linux keeps "magog" for the
+# command line)
+set_target_properties(magog PROPERTIES OUTPUT_NAME Magog)
 # A zero PE timestamp, so the same sources link the same program
 target_link_options(magog PRIVATE -Wl,--no-insert-timestamp)
 

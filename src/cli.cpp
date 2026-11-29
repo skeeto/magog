@@ -602,8 +602,8 @@ static i32 cmdscan(App *app, Arena scratch, Opts *o, b32 status)
 
 static i32 cmdversion(App *app)
 {
-    print(app->out, "magog " MAGOG_VERSION ", development guard ");
-    print(app->out, MAGOG_DEVGUARD ? Str("on\n") : Str("off\n"));
+    print(app->out, "Magog " MAGOG_VERSION);
+    print(app->out, MAGOG_DEVGUARD ? Str(", a development build\n") : Str("\n"));
     return 0;
 }
 

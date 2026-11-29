@@ -10,14 +10,14 @@
 # (to compare MD5s and copy test material); nothing here writes outside
 # the run folder except token.json, which magog itself may refresh.
 #
-# Environment: MAGOG (default build/magog.exe), GOGLIB (default F:/gog,
+# Environment: MAGOG (default build/Magog.exe), GOGLIB (default F:/gog,
 # read only), KEEP=1 keeps the run folder.
 #
 # This is free and unencumbered software released into the public domain.
 
 set -u
 export MSYS_NO_PATHCONV=1   # manualUrls aren't paths
-MAGOG=${MAGOG:-build/magog.exe}
+MAGOG=${MAGOG:-build/Magog.exe}
 GOGLIB=${GOGLIB:-F:/gog}
 # Empty TEMP or LOCALAPPDATA would put the run at the drive's root
 [ -n "$TEMP" ] && [ -n "$LOCALAPPDATA" ] || { echo "e2e: TEMP and LOCALAPPDATA must be set" >&2; exit 2; }

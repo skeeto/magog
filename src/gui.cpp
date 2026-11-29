@@ -161,6 +161,7 @@ struct Gui {
     b32        hasview;
     b32        viewdirty;
     ViewFilter filter;
+    b32        filtered;   // changed: name what it now shows (a sync)
     i32        tab;        // VIEW_*
     char       search[256];
     i32        sortkey;
@@ -178,6 +179,8 @@ struct Gui {
     f32        rowtop;     // the row being drawn: its top, on screen
     f32        rowh;       // and its height
     b32        focussearch;
+    b32        filterwasopen;  // the filter popover, last frame
+    b32        filterclosing;  //   and a press on its button closed it
     b32        allowdlg;
     b32        allowsure;  // the doubtful folder's extra confirmation
     b32        readonlydlg;
@@ -612,6 +615,8 @@ static void startbuild(Gui *g)
     }
 }
 
+static void startsyncgui(Gui *, b32);
+
 static void viewupdate(Gui *g)
 {
     g->hasview   = 0;
@@ -637,6 +642,20 @@ static void viewupdate(Gui *g)
     g->verified = mk->verified;
     g->view     = computeview(&a, &g->libsnap->lib, &g->scansnap->scan, &g->filter, mk);
     g->hasview  = 1;
+
+    // A filter that now shows files no sync has named, as macOS turned
+    // on after syncs for Windows, syncs for their names
+    if (g->filtered && !syncing(g)) {
+        g->filtered = 0;
+        Library *lib = &g->libsnap->lib;
+        for (iz i = 0; i < lib->files.len; i++) {
+            LibFile *f = &lib->files[i];
+            if (g->view.wanted[i] && !f->resolved && !f->gone) {
+                startsyncgui(g, 0);
+                break;
+            }
+        }
+    }
 }
 
 
@@ -1192,8 +1211,8 @@ static void settitle(Gui *g)
     Arena a = g->frame;
     Buf   b(&a, 256);
     print(&b, "Magog");
-    if (!MAGOG_DEVGUARD) {
-        print(&b, " \xe2\x80\x94 development guard off");
+    if (MAGOG_DEVGUARD) {
+        print(&b, " \xe2\x80\x94 development build");
     }
     if (g->fixture) {
         print(&b, " \xe2\x80\x94 fixture");
@@ -1458,7 +1477,7 @@ static i32 gui_main(App *app, Arena a, Slice<Str> args)
     setscale(g, g->forcescale>0 ? g->forcescale : 1);
 
     g->sched = newsched(os_ticks(g->os), 16667);
-    Str title = MAGOG_DEVGUARD ? Str("Magog") : Str("Magog \xe2\x80\x94 development guard off");
+    Str title = MAGOG_DEVGUARD ? Str("Magog \xe2\x80\x94 development build") : Str("Magog");
     if (!os_guiopen(g->os, g, title, g->cls)) {
         print(app->err, "magog: could not open a window\n");
         return 1;

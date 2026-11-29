@@ -86,6 +86,8 @@ struct ViewFilter {
     b32        dlc;
     b32        patches;
     b32        extras;
+    b32        mp3;             // extras whose names say MP3
+    b32        flac;            //   or FLAC: either one passes
     b32        hidden;          // games GOG hides from its listing
     b32        showignored;     // list ignored games in the views
 };
@@ -165,8 +167,8 @@ static b32 gameignored(Marks *mk, Arena scratch, Game *g)
     return marked(&mk->ignored, finish(&b));
 }
 
-// Windows, English, installers, DLC and extras: patches, macOS and
-// Linux off.
+// Windows, English, installers, DLC and extras in every audio format:
+// patches, macOS and Linux off.
 static ViewFilter defaultfilter(Arena *a)
 {
     ViewFilter f = {};
@@ -175,6 +177,8 @@ static ViewFilter defaultfilter(Arena *a)
     f.installers = 1;
     f.dlc        = 1;
     f.extras     = 1;
+    f.mp3        = 1;
+    f.flac       = 1;
     f.hidden     = 1;
     return f;
 }
@@ -265,12 +269,14 @@ static b32 isdlc(Library *lib, LibFile *f)
     return f->product != lib->games[f->game].product;
 }
 
-// Whether a file passes the filter's kinds and OS. Languages are per
-// game: see gamelangs.
+// Whether a file passes the filter's kinds and OS, and an extra its
+// audio formats. Languages are per game: see langwanted.
 static b32 kindwanted(ViewFilter *flt, Library *lib, LibFile *f)
 {
     if (f->kind == KIND_EXTRA) {
-        return flt->extras;
+        i32 audio = audioformats(f->name) | audioformats(f->filename);
+        return flt->extras && (!audio || (audio&AUDIO_MP3 && flt->mp3) ||
+                                         (audio&AUDIO_FLAC && flt->flac));
     } else if (f->kind == KIND_PATCH && !flt->patches) {
         return 0;
     } else if (f->kind==KIND_INSTALLER && !(isdlc(lib, f) ? flt->dlc : flt->installers)) {
@@ -299,9 +305,30 @@ static Str fallbacklang(ViewFilter *flt, Library *lib, Game *g)
     return first;
 }
 
+// An extra passes when its name gives no language, or one of the
+// filter's (or the game's fallback).
+static b32 extralangwanted(ViewFilter *flt, Str fallback, LibFile *f)
+{
+    ExtraLangs el = extralangs(f->name);
+    for (i32 i = 0; i < el.len; i++) {
+        if (fallback.len) {
+            if (el.lang[i] == langbase(langenglish(fallback))) return 1;
+            continue;
+        }
+        for (iz k = 0; k < flt->langs.len; k++) {
+            if (el.lang[i] == langbase(langenglish(flt->langs[k]))) return 1;
+        }
+    }
+    return !el.len;
+}
+
 static b32 langwanted(ViewFilter *flt, Str fallback, LibFile *f)
 {
-    if (f->kind==KIND_EXTRA || !flt->langs.len || !f->lang.len) {
+    if (!flt->langs.len) {
+        return 1;
+    } else if (f->kind == KIND_EXTRA) {
+        return extralangwanted(flt, fallback, f);
+    } else if (!f->lang.len) {
         return 1;
     }
     return fallback.len ? f->lang==fallback : member(flt->langs, f->lang);

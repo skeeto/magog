@@ -66,3 +66,207 @@ static Str langenglish(Str gog)
     }
     return gog;
 }
+
+// A language's English name without its variant: "Chinese
+// (Simplified)" is Chinese, "Portuguese (Brazil)" Portuguese.
+static Str langbase(Str english)
+{
+    iz i = find(english, " (");
+    return i<0 ? english : takehead(english, i);
+}
+
+
+// Languages in extras' names
+//
+// GOG gives extras no language: their names say it, as "manual (PL)",
+// "(HU, PL)", "(Win/DE)", "(original game, English, Linux)", "Making
+// Of - ENG", "Spellbook DE", "Language Patch - Polish" or "Russian
+// localization (Fargus)".
+
+struct LangWord {
+    Str word;     // compared ignoring case
+    Str english;  // as langbase gives it
+};
+
+// Codes of two or three letters count outside parentheses only in
+// capitals, where "IT" or "ES" can't be an ordinary word.
+static LangWord const langwords[] = {
+    {"english",    "English"},   {"en",  "English"},   {"eng", "English"},
+    {"german",     "German"},    {"deutsch", "German"},
+    {"de",         "German"},    {"ger", "German"},    {"deu", "German"},
+    {"french",     "French"},    {"fr",  "French"},    {"fra", "French"},
+    {"fre",        "French"},
+    {"spanish",    "Spanish"},   {"es",  "Spanish"},   {"spa", "Spanish"},
+    {"esp",        "Spanish"},
+    {"italian",    "Italian"},   {"it",  "Italian"},   {"ita", "Italian"},
+    {"russian",    "Russian"},   {"ru",  "Russian"},   {"rus", "Russian"},
+    {"polish",     "Polish"},    {"polski", "Polish"},
+    {"pl",         "Polish"},    {"pol", "Polish"},
+    {"czech",      "Czech"},     {"cz",  "Czech"},     {"cs",  "Czech"},
+    {"cze",        "Czech"},
+    {"hungarian",  "Hungarian"}, {"hu",  "Hungarian"}, {"hun", "Hungarian"},
+    {"chinese",    "Chinese"},   {"zh",  "Chinese"},   {"zhs", "Chinese"},
+    {"zht",        "Chinese"},   {"cn",  "Chinese"},
+    {"japanese",   "Japanese"},  {"jp",  "Japanese"},  {"jpn", "Japanese"},
+    {"korean",     "Korean"},    {"kr",  "Korean"},    {"kor", "Korean"},
+    {"portuguese", "Portuguese"},{"pt",  "Portuguese"},{"brazilian", "Portuguese"},
+    {"turkish",    "Turkish"},   {"tr",  "Turkish"},
+    {"ukrainian",  "Ukrainian"}, {"ua",  "Ukrainian"}, {"ukr", "Ukrainian"},
+    {"dutch",      "Dutch"},     {"swedish", "Swedish"},
+    {"danish",     "Danish"},    {"finnish", "Finnish"},
+    {"norwegian",  "Norwegian"}, {"greek",   "Greek"},
+    {"romanian",   "Romanian"},  {"arabic",  "Arabic"},
+};
+
+// Words that may stand beside languages in a parenthesized list.
+static Str const langquals[] = {
+    "and", "win", "windows", "linux", "mac", "osx", "macos", "original",
+    "game", "optional", "legacy", "version", "simplified", "traditional",
+    "only", "edition", "language", "languages",
+};
+
+// Words after a full language name that make it the extra's language.
+static Str const langnouns[] = {
+    "localization", "localisation", "language", "translation", "patch",
+    "version", "manual", "voices", "subtitles",
+};
+
+static Str langword(Str w)
+{
+    for (i32 i = 0; i < countof(langwords); i++) {
+        if (equalfold(w, langwords[i].word)) {
+            return langwords[i].english;
+        }
+    }
+    return {};
+}
+
+static b32 oneof(Str w, Str const *set, i32 n)
+{
+    for (i32 i = 0; i < n; i++) {
+        if (equalfold(w, set[i])) return 1;
+    }
+    return 0;
+}
+
+static b32 capitals(Str w)
+{
+    for (iz i = 0; i < w.len; i++) {
+        if (w[i]<'A' || w[i]>'Z') return 0;
+    }
+    return 1;
+}
+
+enum { EXTRALANGS_MAX = 8 };
+
+struct ExtraLangs {
+    Str lang[EXTRALANGS_MAX];  // English, as langbase gives it
+    i32 len;
+};
+
+static void addlang(ExtraLangs *r, Str lang)
+{
+    for (i32 i = 0; i < r->len; i++) {
+        if (r->lang[i] == lang) return;
+    }
+    if (r->len < EXTRALANGS_MAX) {
+        r->lang[r->len++] = lang;
+    }
+}
+
+static b32 wordbyte(u8 c)
+{
+    return alnum(c) || c>=0x80;
+}
+
+// The next word at or after i, and where it ends; an empty word at the
+// end, and whether a '-' came before it.
+struct Word {
+    Str w;
+    iz  end;
+    b32 dash;
+};
+
+static Word nextword(Str s, iz i)
+{
+    Word r = {};
+    for (; i<s.len && !wordbyte(s[i]); i++) {
+        r.dash |= s[i] == '-';
+    }
+    iz beg = i;
+    for (; i<s.len && wordbyte(s[i]); i++) {}
+    r.w   = span(s.data+beg, s.data+i);
+    r.end = i;
+    return r;
+}
+
+// The languages an extra's name gives, if any. A parenthesized group
+// counts when every word in it is a language or a word such as
+// "Windows" or "original game"; after "AKA" the rest is a title.
+static ExtraLangs extralangs(Str name)
+{
+    ExtraLangs r = {};
+    if (!name.len) {
+        return r;
+    }
+
+    // Parenthesized lists
+    for (iz i = 0; i < name.len; i++) {
+        if (name[i] != '(') continue;
+        iz end = i + 1;
+        for (; end<name.len && name[end]!=')'; end++) {}
+        Str        group = span(name.data+i+1, name.data+end);
+        ExtraLangs found = {};
+        b32        ok    = 1;
+        for (Word w = nextword(group, 0); w.w.len; w = nextword(group, w.end)) {
+            Str lang = langword(w.w);
+            if (lang.len) {
+                addlang(&found, lang);
+            } else if (equalfold(w.w, "aka")) {
+                break;
+            } else if (!oneof(w.w, langquals, countof(langquals))) {
+                ok = 0;
+                break;
+            }
+        }
+        for (i32 k = 0; ok && k < found.len; k++) {
+            addlang(&r, found.lang[k]);
+        }
+        i = end;
+    }
+
+    // Words anywhere: a capitalized code ("Spellbook DE"), a full name
+    // before a noun ("Russian localization") or last after a dash
+    // ("Language Patch - Polish")
+    for (Word w = nextword(name, 0); w.w.len;) {
+        Word next = nextword(name, w.end);
+        Str  lang = langword(w.w);
+        if (lang.len) {
+            b32 code = w.w.len <= 3;
+            if (code ? capitals(w.w)
+                     : oneof(next.w, langnouns, countof(langnouns)) ||
+                       (w.dash && !next.w.len)) {
+                addlang(&r, lang);
+            }
+        }
+        w = next;
+    }
+    return r;
+}
+
+// Audio formats an extra's name or file name gives, as AUDIO_* bits.
+enum {
+    AUDIO_MP3  = 1<<0,
+    AUDIO_FLAC = 1<<1,
+};
+
+static i32 audioformats(Str s)
+{
+    i32 r = 0;
+    // Underscores separate words too, as file names join them
+    for (Word w = nextword(s, 0); w.w.len; w = nextword(s, w.end)) {
+        r |= equalfold(w.w, "mp3")  ? AUDIO_MP3  : 0;
+        r |= equalfold(w.w, "flac") ? AUDIO_FLAC : 0;
+    }
+    return r;
+}

@@ -724,7 +724,7 @@ static Str actionlabel(Gui *g, Slice<i32> games, b32 *enabled)
     return finish(&b);
 }
 
-static void uifilter(Gui *);
+static void uifilter(Gui *, ImVec2);
 
 static void uitoolbar(Gui *g, Slice<i32> games)
 {
@@ -779,22 +779,49 @@ static void uitoolbar(Gui *g, Slice<i32> games)
         g->focussearch = 0;
     }
     ImGui::SetNextItemWidth(sw);
+    ImGui::SetNextItemAllowOverlap();  // under its clear button
     if (ImGui::InputTextWithHint("##search", ICON_SEARCH "  Search title or slug",
                                  g->search, sizeof(g->search))) {
         g->cursor = -1;
     }
-    if (ImGui::IsItemActive() && ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+    b32 typing = ImGui::IsItemActive();
+    if (typing && ImGui::IsKeyPressed(ImGuiKey_Escape)) {
         g->search[0] = 0;
     }
-    ImGui::SameLine();
+    if (g->search[0]) {
+        // A clear button inside the field's right end
+        ImVec2 lo = ImGui::GetItemRectMin();
+        ImVec2 hi = ImGui::GetItemRectMax();
+        ImGui::SameLine(0, 0);
+        ImGui::SetCursorScreenPos(ImVec2(hi.x - (hi.y-lo.y), lo.y));
+        ImGui::PushStyleColor(ImGuiCol_Button, 0);
+        ImGui::PushStyleColor(ImGuiCol_Text, g->pal->dim);
+        if (iconbutton("##clear", ICON_CLOSE, hi.y-lo.y)) {
+            g->search[0] = 0;
+            g->cursor    = -1;
+            if (typing) ImGui::ClearActiveID();  // or the field keeps its text
+        }
+        ImGui::PopStyleColor(2);
+        tooltip("Clear the search (Esc)");
+    }
+    ImGui::SameLine(right - 2*bw - ImGui::GetStyle().ItemSpacing.x);
     b32 filtered = g->filter.patches || g->filter.os[OS_MAC] || g->filter.os[OS_LINUX] ||
                    !g->filter.os[OS_WINDOWS] || !g->filter.installers || !g->filter.dlc ||
-                   !g->filter.extras || !g->filter.hidden || g->filter.showignored;
-    if (iconbutton("##filter", filtered ? ICON_FILTERON : ICON_FILTER, bw)) {
+                   !g->filter.extras || !g->filter.mp3 || !g->filter.flac ||
+                   !g->filter.hidden || g->filter.showignored;
+    // A press that closes the open popover (as any press outside it
+    // does) mustn't open it again on release: the button toggles it
+    b32 pressed = iconbutton("##filter", filtered ? ICON_FILTERON : ICON_FILTER, bw);
+    if (ImGui::IsItemActivated()) {
+        g->filterclosing = g->filterwasopen;
+    }
+    if (pressed && !g->filterclosing) {
         ImGui::OpenPopup("filter");
     }
     tooltip("Filter");
-    uifilter(g);
+    // Hung below the button, right edges aligned
+    uifilter(g, ImVec2(ImGui::GetItemRectMax().x, ImGui::GetItemRectMax().y + px(g, 4)));
+    g->filterwasopen = ImGui::IsPopupOpen("filter");
     ImGui::SameLine();
     if (iconbutton("##settings", ICON_GEAR, bw)) {
         g->settings = 1;
@@ -962,8 +989,9 @@ static void setlang(Gui *g, Str lang, b32 on)
     g->filter.langs = r;
 }
 
-static void uifilter(Gui *g)
+static void uifilter(Gui *g, ImVec2 anchor)
 {
+    ImGui::SetNextWindowPos(anchor, ImGuiCond_Appearing, ImVec2(1, 0));
     if (!ImGui::BeginPopup("filter")) {
         return;
     }
@@ -978,6 +1006,12 @@ static void uifilter(Gui *g)
     checkbox("DLC", &g->filter.dlc);
     checkbox("Patches", &g->filter.patches);
     checkbox("Extras", &g->filter.extras);
+    ImGui::BeginDisabled(!g->filter.extras);
+    ImGui::Indent();
+    checkbox("MP3 soundtracks", &g->filter.mp3);
+    checkbox("FLAC soundtracks", &g->filter.flac);
+    ImGui::Unindent();
+    ImGui::EndDisabled();
     checkbox("Hidden on GOG", &g->filter.hidden);
     checkbox("Show ignored", &g->filter.showignored);
     ImGui::Separator();
@@ -1034,6 +1068,7 @@ static void uifilter(Gui *g)
     }
     if (__builtin_memcmp(&was, &g->filter, sizeof(was))) {
         g->viewdirty = 1;
+        g->filtered  = 1;
         g->cursor    = -1;
     }
     ImGui::EndPopup();
@@ -1585,6 +1620,10 @@ static void uitable(Gui *g, Slice<i32> games)
     f32 xh = xfersheight(g);
     avail.y -= xh + (xh>0 ? px(g, 4) : 0);
     avail.y  = avail.y<rowh ? rowh : avail.y;
+    // Out to the window's right edge, past its padding, so that the
+    // scrollbar sits against the edge: maximized, against the display's,
+    // where the mouse can't overshoot it
+    avail.x += ImGui::GetStyle().WindowPadding.x;
     if (!ImGui::BeginTable("games", COL_COUNT, flags, avail)) {
         return;
     }
@@ -1598,7 +1637,38 @@ static void uitable(Gui *g, Slice<i32> games)
     ImGui::TableSetupColumn("Status", 0, px(g, 190), SORT_STATUS);
     ImGui::TableSetupColumn(g->tab==VIEW_OLD ? "Size" : "To fetch", 0, px(g, 90), SORT_FETCH);
     ImGui::TableSetupColumn(g->tab==VIEW_OLD ? "Date" : "Built", 0, px(g, 96), SORT_BUILT);
-    ImGui::TableHeadersRow();
+    // The headers, the first a checkbox for every game listed: checked
+    // when all are, so a click checks all or clears them all
+    ImGui::TableNextRow(ImGuiTableRowFlags_Headers);
+    for (i32 c = 0; c < COL_COUNT; c++) {
+        if (!ImGui::TableSetColumnIndex(c)) continue;
+        if (c != COL_CHECK) {
+            ImGui::TableHeader(ImGui::TableGetColumnName(c));
+            continue;
+        }
+        i32 all = 0, none = 0, any = 0;
+        for (iz i = 0; g->tab!=VIEW_OLD && i < games.len; i++) {
+            i32 st = gamecheck(&g->view, games[i], issetselected, g);
+            b32 can = 0;
+            for (i32 si = g->view.setbeg[games[i]]; si < g->view.setbeg[games[i]+1]; si++) {
+                can |= setcheckable(&g->view, si);
+            }
+            if (!can) continue;
+            any++;
+            all  += st == 2;
+            none += st == 0;
+        }
+        if (!any) continue;
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+                            ImVec2(ImGui::GetStyle().FramePadding.x, px(g, 2)));
+        if (tricheck((char *)"##all", all==any ? 2 : none==any ? 0 : 1)) {
+            for (iz i = 0; i < games.len; i++) {
+                selectgame(g, games[i], all != any);
+            }
+        }
+        ImGui::PopStyleVar();
+        tooltip(all==any ? Str("Uncheck every game listed") : Str("Check every game listed"));
+    }
     if (ImGuiTableSortSpecs *ss = ImGui::TableGetSortSpecs()) {
         if (ss->SpecsDirty && ss->SpecsCount) {
             g->sortkey  = (i32)ss->Specs[0].ColumnUserID;
@@ -2065,6 +2135,64 @@ static void toggleignore(Gui *g, Str key)
 
 // A progress bar drawn by hand, as an item: a rounded track and fill,
 // and the percentage over both in their own colors.
+// Sizes that change as they're watched, drawn in slots of fixed width:
+// the whole part right-aligned against where the point goes, then the
+// fraction and the unit, each in room for the widest, so that a value
+// going 10.9, 10, 11.1 stays put and its unit doesn't move.
+static f32 sizeslotwidth(Str suffix)
+{
+    f32 digits = ImGui::CalcTextSize("000").x;
+    f32 frac   = ImGui::CalcTextSize(".0").x;
+    f32 unit   = 0;
+    static char const *units[] = {" B", " kB", " MB", " GB", " TB"};
+    for (i32 i = 0; i < countof(units); i++) {
+        f32 w = ImGui::CalcTextSize(units[i]).x;
+        unit = w>unit ? w : unit;
+    }
+    if (suffix.len) {
+        unit += ImGui::CalcTextSize((char *)suffix.data, (char *)suffix.data+suffix.len).x;
+    }
+    return digits + frac + unit;
+}
+
+// Draw n in its slot at the cursor; with more, stay on the line at the
+// slot's end.
+static void sizeslot(Gui *g, i64 n, Str suffix, u32 color, b32 more)
+{
+    Arena a  = g->frame;
+    f32   x0 = ImGui::GetCursorPosX();
+    // As printsize, but one decimal at most, so there's less to reserve
+    static Str const units[] = {"B", "kB", "MB", "GB", "TB"};
+    f64 v = (f64)n;
+    i32 u = 0;
+    for (; v>=999.95 && u<4; u++) {
+        v /= 1000;
+    }
+    Buf b(&a, 32);
+    printfloat(&b, u ? v : (f64)n, u ? 1 : 0);
+    Cut part  = cut(finish(&b), '.');
+    Str whole = part.head;
+    Str frac  = part.ok ? concat(&a, ".", part.tail) : Str{};
+    f32 digits = ImGui::CalcTextSize("000").x;
+    f32 fracw  = ImGui::CalcTextSize(".0").x;
+    f32 ww     = ImGui::CalcTextSize((char *)whole.data, (char *)whole.data+whole.len).x;
+    ImGui::PushStyleColor(ImGuiCol_Text, color);
+    ImGui::SetCursorPosX(x0 + digits - ww);
+    text(whole);
+    if (frac.len) {
+        ImGui::SameLine(0, 0);
+        text(frac);
+    }
+    ImGui::SameLine(0, 0);
+    ImGui::SetCursorPosX(x0 + digits + fracw);
+    text(concat(&a, concat(&a, " ", units[u]), suffix));
+    ImGui::PopStyleColor();
+    if (more) {
+        ImGui::SameLine(0, 0);
+        ImGui::SetCursorPosX(x0 + sizeslotwidth(suffix));
+    }
+}
+
 static void progressbar(Gui *g, f32 w, f64 frac, b32 paused, b32 label)
 {
     ImDrawList *dl = ImGui::GetWindowDrawList();
@@ -2319,14 +2447,17 @@ static void xline(Gui *g, Item *it, Member *m, i32 group, i32 id)
         }
     }
     ImGui::TableSetColumnIndex(XC_BYTES);
-    Buf bb(&a, 48);
-    if (group==G_ACTIVE || group==G_PAUSED || group==G_FAILED || group==G_NEEDS) {
-        printsize(&bb, done);
-        print(&bb, " / ");
-    }
-    printsize(&bb, total);
     pushsmall(g);
-    textcolor(finish(&bb), g->pal->dim);
+    // done / total, the totals in one column whether done shows or not
+    f32 x0 = ImGui::GetCursorPosX();
+    if (group==G_ACTIVE || group==G_PAUSED || group==G_FAILED || group==G_NEEDS) {
+        sizeslot(g, done, {}, g->pal->dim, 1);
+        textcolor(" / ", g->pal->dim);
+        ImGui::SameLine(0, 0);
+    } else {
+        ImGui::SetCursorPosX(x0 + sizeslotwidth({}) + ImGui::CalcTextSize(" / ").x);
+    }
+    sizeslot(g, total, {}, g->pal->dim, 0);
     popfont();
 
     ImGui::TableSetColumnIndex(XC_BAR);
@@ -2341,11 +2472,8 @@ static void xline(Gui *g, Item *it, Member *m, i32 group, i32 id)
     }
     if (group==G_ACTIVE && rate>0) {
         ImGui::TableSetColumnIndex(XC_SPEED);
-        Buf sb(&a, 32);
-        printsize(&sb, rate);
-        print(&sb, "/s");
         pushsmall(g);
-        textcolor(finish(&sb), g->pal->dim);
+        sizeslot(g, rate, "/s", g->pal->dim, 0);
         popfont();
         ImGui::TableSetColumnIndex(XC_ETA);
         Buf eb(&a, 32);
@@ -2526,15 +2654,15 @@ static void uixfers(Gui *g)
         if (ImGui::BeginTable("xfers", XC_COUNT, tf, size)) {
             // The fixed columns shrink in a narrow window, so the name
             // keeps a third of it
-            f32 fixed = px(g, 170+130+140+70+56+92);
+            f32 fixed = px(g, 170+150+140+80+56+92);
             f32 k     = size.x*2/3 / fixed;
             k = k<1 ? k : 1;
             ImGui::TableSetupColumn("##i", 0, ImGui::GetTextLineHeight());
             ImGui::TableSetupColumn("##n", ImGuiTableColumnFlags_WidthStretch);
             ImGui::TableSetupColumn("##s", 0, k*px(g, 170));
-            ImGui::TableSetupColumn("##b", 0, k*px(g, 130));
+            ImGui::TableSetupColumn("##b", 0, k*px(g, 150));
             ImGui::TableSetupColumn("##p", 0, k*px(g, 140));
-            ImGui::TableSetupColumn("##v", 0, k*px(g, 70));
+            ImGui::TableSetupColumn("##v", 0, k*px(g, 80));
             ImGui::TableSetupColumn("##e", 0, k*px(g, 56));
             ImGui::TableSetupColumn("##a", 0, px(g, 92));
             i32 id    = 0;
@@ -2570,7 +2698,9 @@ static void uixfers(Gui *g)
                     textcolor(finish(&cb), g->pal->dim);
                     ImGui::TableSetColumnIndex(XC_BYTES);
                     pushsmall(g);
-                    textcolor(sizestr(&a, bytes), g->pal->dim);
+                    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + sizeslotwidth({}) +
+                                         ImGui::CalcTextSize(" / ").x);
+                    sizeslot(g, bytes, {}, g->pal->dim, 0);
                     popfont();
                     continue;
                 }
@@ -3768,8 +3898,10 @@ static void uisettings(Gui *g)
     ImGui::Spacing();
     ImGui::TextDisabled("About");
     Buf b(&a, 256);
-    print(&b, "Magog " MAGOG_VERSION ", development guard ");
-    print(&b, MAGOG_DEVGUARD ? Str("on") : Str("off"));
+    print(&b, "Magog " MAGOG_VERSION);
+    if (MAGOG_DEVGUARD) {
+        print(&b, ", a development build");
+    }
     text(finish(&b));
     textcolor("Dear ImGui (MIT), Wuffs (Apache 2.0), Roboto (Apache 2.0), "
               "JetBrains Mono (OFL 1.1), Codicons (CC BY 4.0, Microsoft). "

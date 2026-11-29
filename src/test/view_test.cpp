@@ -372,3 +372,47 @@ static void test_viewdlc(Test *t)
     // Omega's base set is missing: its old installer is the only copy
     expect(t, "viewdlc.old.omega", oldnames[v.old[0].kind], "Only copy");
 }
+
+// Extras by the language their names give and by audio format.
+static void test_viewextras(Test *t)
+{
+    Arena      a   = t->perm;
+    ViewFilter flt = defaultfilter(&a);
+    Library    lib = {};
+    static struct { Str name; Str file; b32 want; } const cases[] = {
+        {"manual (PL)",        "",                 0},
+        {"manual (EN, PL)",    "",                 1},
+        {"Making Of - ENG",    "",                 1},
+        {"Making Of - DE",     "",                 0},
+        {"manual (37 pages)",  "",                 1},
+        {"soundtrack (FLAC)",  "",                 0},
+        {"soundtrack (MP3)",   "",                 1},
+        {"Soundtrack",         "game_ost_flac.zip",0},
+        {"Soundtrack",         "game_ost.zip",     1},
+        {"soundtrack (FLAC and MP3)", "",          1},
+    };
+    flt.flac = 0;
+    for (i32 i = 0; i < countof(cases); i++) {
+        LibFile f  = {};
+        f.kind     = KIND_EXTRA;
+        f.os       = OS_NONE;
+        f.name     = cases[i].name;
+        f.filename = cases[i].file;
+        b32 got = kindwanted(&flt, &lib, &f) && langwanted(&flt, {}, &f);
+        expect(t, concat(&a, "view.extras: ", cases[i].name), istr(&a, got),
+               istr(&a, cases[i].want));
+    }
+
+    // A game in German alone wants German extras, not English ones
+    LibFile de = {};
+    de.kind = KIND_EXTRA;
+    de.name = "manual (DE)";
+    expect(t, "view.extras.fallback", istr(&a, langwanted(&flt, "Deutsch", &de)), "1");
+    de.name = "manual (EN)";
+    expect(t, "view.extras.fallback.en", istr(&a, langwanted(&flt, "Deutsch", &de)), "0");
+
+    // All languages takes them all
+    flt.langs = {};
+    de.name   = "manual (PL)";
+    expect(t, "view.extras.all", istr(&a, langwanted(&flt, {}, &de)), "1");
+}

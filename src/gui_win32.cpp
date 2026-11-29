@@ -223,18 +223,18 @@ __asm__(
     ".Lst: .short .Lstend - .Lst, 0, 1\n"
     "    .short 48, 52, 48, 57, 48, 52, 66, 48, 0\n"
     "    .p2align 2\n"
-    // FileDescription: "magog"
+    // FileDescription: "Magog"
     ".Ls0: .short .Ls0end - .Ls0, 6, 1\n"
     "    .short 70, 105, 108, 101, 68, 101, 115, 99, 114, 105, 112, 116, 105, 111, 110, 0\n"
     "    .p2align 2\n"
-    "    .short 109, 97, 103, 111, 103, 0\n"
+    "    .short 77, 97, 103, 111, 103, 0\n"
     ".Ls0end:\n"
     "    .p2align 2\n"
-    // ProductName: "magog"
+    // ProductName: "Magog"
     ".Ls1: .short .Ls1end - .Ls1, 6, 1\n"
     "    .short 80, 114, 111, 100, 117, 99, 116, 78, 97, 109, 101, 0\n"
     "    .p2align 2\n"
-    "    .short 109, 97, 103, 111, 103, 0\n"
+    "    .short 77, 97, 103, 111, 103, 0\n"
     ".Ls1end:\n"
     "    .p2align 2\n"
     ".Ls2: .short .Ls2end - .Ls2, (.Ls2end - .Ls2v)/2, 1\n"
@@ -249,11 +249,11 @@ __asm__(
     ".Ls3v: .short " MAGOG_VERSION_UTF16 ", 0\n"
     ".Ls3end:\n"
     "    .p2align 2\n"
-    // OriginalFilename: "magog.exe"
+    // OriginalFilename: "Magog.exe"
     ".Ls4: .short .Ls4end - .Ls4, 10, 1\n"
     "    .short 79, 114, 105, 103, 105, 110, 97, 108, 70, 105, 108, 101, 110, 97, 109, 101, 0\n"
     "    .p2align 2\n"
-    "    .short 109, 97, 103, 111, 103, 46, 101, 120, 101, 0\n"
+    "    .short 77, 97, 103, 111, 103, 46, 101, 120, 101, 0\n"
     ".Ls4end:\n"
     "    .p2align 2\n"
     ".Lstend:\n"
@@ -678,7 +678,7 @@ static void resetdevice(W32Gui *w)
     dropdevice(w);
     if (!makedevices(w)) {
         MessageBoxW(w->hwnd, L"Could not create a Direct3D 11 device.",
-                    L"magog", MB_ICONERROR);
+                    L"Magog", MB_ICONERROR);
         ExitProcess(2);
     }
     ImGui_ImplWin32_Init(w->hwnd);

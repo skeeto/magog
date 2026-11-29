@@ -19,4 +19,62 @@ static void test_langs(Test *t)
         }
     }
     expect(t, "langs.unique", istr(&a, dups), "0");
+
+    // Languages in extras' names, joined by spaces; "-" for none
+    static struct { Str name; Str want; } const extras[] = {
+        {"manual (PL)",                             "Polish"},
+        {"manual (HU, PL)",                         "Hungarian Polish"},
+        {"manual (Win/DE)",                         "German"},
+        {"manual (Windows, German)",                "German"},
+        {"manual (EN, FR, ITA, SPA)",               "English French Italian Spanish"},
+        {"game (original game, English, Linux)",    "English"},
+        {"artbook (zhs)",                           "Chinese"},
+        {"manual (kr)",                             "Korean"},
+        {"manual (English AKA Book of Patterns)",   "English"},
+        {"Russian localization (Fargus)",           "Russian"},
+        {"Linux Russian localization (Fargus)",     "Russian"},
+        {"Making Of - ENG",                         "English"},
+        {"Making Of - PL",                          "Polish"},
+        {"Spellbook DE",                            "German"},
+        {"Language Patch - Polish",                 "Polish"},
+        {"IL-Sturmovik 1946 RU 4.10m Part 1 of 3",  "Russian"},
+        {"Patch 2.0.119.430 (Czech language hotfix)", "Czech"},
+        {"manual (37 pages)",                       "-"},
+        {"soundtrack (FLAC and MP3)",               "-"},
+        {"soundtrack (10 tracks, FLAC)",            "-"},
+        {"Battle Chess II: Chinese Chess manual",   "-"},
+        {"Matters of Conscience (Simplified)",      "-"},
+        {"Tips (it is not a code)",                 "-"},
+        {"Spanish Galleon Concept Art",             "-"},
+        {"",                                        "-"},
+    };
+    for (i32 i = 0; i < countof(extras); i++) {
+        Arena      s  = a;
+        ExtraLangs el = extralangs(extras[i].name);
+        Buf        b(&s);
+        for (i32 k = 0; k < el.len; k++) {
+            if (k) putbyte(&b, ' ');
+            print(&b, el.lang[k]);
+        }
+        if (!el.len) print(&b, "-");
+        Str name = concat(&s, "langs.extra: ", extras[i].name);
+        expect(t, name, finish(&b), extras[i].want);
+    }
+    expect(t, "langs.base", langbase("Chinese (Simplified)"), "Chinese");
+    expect(t, "langs.base.plain", langbase("English"), "English");
+
+    static struct { Str s; i32 want; } const audio[] = {
+        {"soundtrack (MP3)",          AUDIO_MP3},
+        {"soundtrack (FLAC)",         AUDIO_FLAC},
+        {"soundtrack (FLAC and MP3)", AUDIO_MP3|AUDIO_FLAC},
+        {"another_world_ost_flac.zip", AUDIO_FLAC},
+        {"soundtrack (WAV)",          0},
+        {"Soundtrack",                0},
+        {"mp3s.zip",                  0},
+    };
+    for (i32 i = 0; i < countof(audio); i++) {
+        Arena s = a;
+        expect(t, concat(&s, "langs.audio: ", audio[i].s),
+               istr(&s, audioformats(audio[i].s)), istr(&s, audio[i].want));
+    }
 }
