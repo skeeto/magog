@@ -56,10 +56,28 @@ struct Product {
     i32 nfile;
 };
 
+// The listing's "url", the path of a game's store page, which often
+// isn't its slug ("/en/game/wing_commander_35th_anniversary_edition"
+// for wing_commander): null unless a plain path.
+static Str pagepath(Str url)
+{
+    if (url.len<2 || url.data[0]!='/' || url.data[1]=='/') {
+        return {};
+    }
+    for (iz i = 0; i < url.len; i++) {
+        u8 c = url.data[i];
+        b32 ok = (c>='a' && c<='z') || (c>='A' && c<='Z') || (c>='0' && c<='9') ||
+                 c=='_' || c=='-' || c=='.' || c=='/';
+        if (!ok) return {};
+    }
+    return url;
+}
+
 struct Game {
     i64 id;
     Str title;
     Str slug;
+    Str page;       // its store page's path on www.gog.com, or null
     Str image;      // protocol-relative base URL of its images
     i32 product;    // products[product .. product+nproduct), itself first
     i32 nproduct;
@@ -531,6 +549,7 @@ static Library listgames(App *app, Arena *perm, Arena scratch, i64 maxage)
             g.id      = jsonint(jsonget(p, "id"), 0);
             g.title   = keep(perm, trim(jsonstr(jsonget(p, "title"))));
             g.slug    = keep(perm, jsonstr(jsonget(p, "slug")));
+            g.page    = keep(perm, pagepath(jsonstr(jsonget(p, "url"))));
             g.image   = keep(perm, jsonstr(jsonget(p, "image")));
             g.updated = jsonint(jsonget(p, "updates"), 0) > 0;
             g.listedat = c.mtime;

@@ -21,7 +21,7 @@ enum : i32 {
 
 enum : i32 { CHECK_INDENT = 12 };  // a set's checkbox under its game's (logical px)
 
-static Str const gogpage = "https://www.gog.com/en/game/";
+static Str const gogsite = "https://www.gog.com";
 
 // Downloads, defined further down
 static b32        writable(Gui *);
@@ -1538,7 +1538,8 @@ static void rowmenu(Gui *g, Row *r)
     }
     ImGui::EndDisabled();
     if (ImGui::MenuItem(ICON_EXTERNAL "  GOG page")) {
-        Str url = concat(a, gogpage, gm->slug);
+        Str page = gm->page.data ? gm->page : concat(a, "/en/game/", gm->slug);
+        Str url  = concat(a, gogsite, page);
         os_openurl(g->os, *a, url);
     }
     ImGui::Separator();

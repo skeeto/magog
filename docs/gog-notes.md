@@ -17,7 +17,11 @@ watches the clipboard for the address of the page GOG lands on, taking
 - `embed.gog.com/account/getFilteredProducts?mediaType=1&sortBy=title&page=N`:
   100 per page, `totalPages`. Each has `id`, `slug`, `title`, `image`
   (protocol-relative base URL for icons), `worksOn`, `updates`, and
-  `dlcCount`. DLCs are not listed separately. The top level has
+  `dlcCount`, and `url`, the store page's path. That path is often not
+  `/en/game/<slug>` (164 of 515 games): `wing_commander`'s is
+  `/en/game/wing_commander_35th_anniversary_edition`, several games
+  share one bundle's page, and a few have none (empty). DLCs are not
+  listed separately. The top level has
   `updatedProductsCount`, GOG's own "updated" badge count.
 - `embed.gog.com/account/gameDetails/ID.json`: `downloads` as
   `[[language, {os: [file...]}]]`, where each file has `manualUrl`,

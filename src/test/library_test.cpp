@@ -73,6 +73,28 @@ static Library fixbuild(App *app, Arena *perm)
     return buildlibrary(app, perm, scratch, I64MAX);
 }
 
+static void test_pagepath(Test *t)
+{
+    static struct { Str url, want; } cases[] = {
+        {"/en/game/wing_commander_35th_anniversary_edition",
+         "/en/game/wing_commander_35th_anniversary_edition"},
+        {"/en/game/x-com_2.0", "/en/game/x-com_2.0"},
+        {"",                    "(null)"},
+        {"/",                   "(null)"},
+        {"//evil.example/x",    "(null)"},
+        {"en/game/x",           "(null)"},
+        {"https://gog.com/x",   "(null)"},
+        {"/en/game/x?y=1",      "(null)"},
+        {"/en/game/x@y",        "(null)"},
+        {"/en/game/x y",        "(null)"},
+    };
+    for (iz i = 0; i < countof(cases); i++) {
+        Str got = pagepath(cases[i].url);
+        expect(t, concat(&t->perm, "pagepath ", cases[i].url),
+               got.data ? got : Str("(null)"), cases[i].want);
+    }
+}
+
 static void test_sets(Test *t)
 {
     Arena a   = t->perm;

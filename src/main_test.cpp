@@ -1263,6 +1263,7 @@ int main()
     test_resolvenames(&t);
     test_resolvexml(&t);
     test_resolvedurl(&t);
+    test_pagepath(&t);
     test_sets(&t);
     test_names(&t);
     test_nameonly(&t);
