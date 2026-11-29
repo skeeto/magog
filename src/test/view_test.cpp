@@ -416,3 +416,53 @@ static void test_viewextras(Test *t)
     de.name   = "manual (PL)";
     expect(t, "view.extras.all", istr(&a, langwanted(&flt, {}, &de)), "1");
 }
+
+// Speeds average over the window: bursts and stalls within it even out,
+// and a restart starts it over.
+static void test_rate(Test *t)
+{
+    Arena a = t->perm;
+    Rate  r = {};
+    expect(t, "rate empty", istr(&a, rateof(&r)), "0");
+
+    // Ten ticks a second, alternating 2 MB and nothing: 10 MB/s
+    i64 now = 1000000, bytes = 0;
+    for (i32 i = 0; i < 20; i++) {
+        now   += 100000;
+        bytes += i%2 ? 0 : 2000000;
+        rateadd(&r, now, bytes);
+    }
+    expect(t, "rate too soon", istr(&a, rateof(&r)), "0");
+    for (i32 i = 0; i < 20; i++) {
+        now   += 100000;
+        bytes += i%2 ? 0 : 2000000;
+        rateadd(&r, now, bytes);
+    }
+    i64 burst = rateof(&r);
+    expect(t, "rate bursts", istr(&a, burst>9500000 && burst<10500000), "1");
+
+    // A minute at 1 MB/s, then a two-second stall: still about 1 MB/s
+    for (i32 i = 0; i < 600; i++) {
+        now   += 100000;
+        bytes += 100000;
+        rateadd(&r, now, bytes);
+    }
+    expect(t, "rate steady", istr(&a, rateof(&r)), "1000000");
+    for (i32 i = 0; i < 20; i++) {
+        now += 100000;
+        rateadd(&r, now, bytes);
+    }
+    expect(t, "rate stall", istr(&a, rateof(&r)/100000), "9");
+
+    // Unfocused ticks, half a second apart, keep the same window
+    for (i32 i = 0; i < 120; i++) {
+        now   += 500000;
+        bytes += 1000000;
+        rateadd(&r, now, bytes);
+    }
+    expect(t, "rate slow ticks", istr(&a, rateof(&r)), "2000000");
+
+    // Bytes going back: a new window
+    rateadd(&r, now+100000, 5);
+    expect(t, "rate restart", istr(&a, rateof(&r)), "0");
+}

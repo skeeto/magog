@@ -70,8 +70,7 @@ struct Member {
     i64  kept;      // bytes of chunks in its partial, as its last fetch left it
     i64  done;      // progress, copied from the job's slot
     i64  total;
-    i64  seen;      // the window's: done at its last tick, and the
-    i64  rate;      //   speed since (bytes/s, smoothed)
+    i64  rate;      // the window's: its speed (bytes/s, averaged)
 };
 
 struct Item {

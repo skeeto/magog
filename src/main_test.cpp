@@ -1291,6 +1291,7 @@ int main()
     test_view(&t);
     test_viewdlc(&t);
     test_viewextras(&t);
+    test_rate(&t);
     test_transfer(&t);
     test_finalize(&t);
     test_queue(&t);

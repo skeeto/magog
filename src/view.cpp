@@ -1026,3 +1026,61 @@ static Str setline(Arena *a, View *v, i32 set)
     print(&b, " files");
     return finish(&b);
 }
+
+
+// Transfer speeds
+//
+// A speed is the bytes over the last half minute, from a sample each
+// second, so it reads as an average, and the time left from it holds
+// steady. Nothing shows for the first few seconds.
+
+enum : i32 {
+    RATE_N = 31,  // samples kept: a 30-step window
+};
+
+enum : i64 {
+    RATE_STEP = 1000000,  // µs between samples
+    RATE_MIN  = 3000000,  // µs of samples before there is a speed
+};
+
+struct Rate {
+    i64 t[RATE_N];  // sample times (µs), a ring
+    i64 b[RATE_N];  // bytes by then
+    i32 next;
+    i32 len;
+    i64 nowt;       // the latest progress, between samples
+    i64 nowb;
+};
+
+// Note progress: bytes so far at time now (µs). Bytes going back (a
+// download started over) start the window over too.
+static void rateadd(Rate *r, i64 now, i64 bytes)
+{
+    if (r->len && bytes<r->nowb) {
+        *r = {};
+    }
+    r->nowt = now;
+    r->nowb = bytes;
+    i32 last = (r->next + RATE_N - 1) % RATE_N;
+    if (r->len && now-r->t[last]<RATE_STEP) {
+        return;
+    }
+    r->t[r->next] = now;
+    r->b[r->next] = bytes;
+    r->next = (r->next + 1) % RATE_N;
+    r->len += r->len < RATE_N;
+}
+
+// Bytes per second over the window, or 0 until it spans RATE_MIN.
+static i64 rateof(Rate *r)
+{
+    if (!r->len) {
+        return 0;
+    }
+    i32 first = (r->next + RATE_N - r->len) % RATE_N;
+    i64 dt    = r->nowt - r->t[first];
+    if (dt < RATE_MIN) {
+        return 0;
+    }
+    return (r->nowb - r->b[first]) * 1000000 / dt;
+}

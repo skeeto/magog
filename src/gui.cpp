@@ -77,6 +77,14 @@ struct SyncShown {
     iz  total;
 };
 
+// A download's speed, kept by job while it runs
+struct JobRate {
+    u64  job;   // 0: free
+    b32  seen;  // at this tick
+    i64  done;  // bytes, at the last tick
+    Rate r;
+};
+
 struct Gui {
     Os        *os;
     App       *app;
@@ -193,9 +201,10 @@ struct Gui {
     Str          qerr;       // why there is no queue, or null
     i32          qchanges;   // q->changes when the view was computed
     i32          qdone;      // done items when the folder was scanned
-    i64          ratet;      // the last tick's time (µs), for speeds
-    i64          ratebytes;  // bytes done by then
-    i64          rate;       // bytes/s over every download, smoothed
+    JobRate      jobrates[8];  // each download running, by job
+    Rate         totalrate;  // over every download
+    i64          xferbytes;  // bytes they received, all told
+    i64          rate;       // totalrate's speed (bytes/s)
     Slice<PendingVerify> verifywait;  // BULK had no room yet
     Region      *actmem;     // the confirmation's sets
     Slice<i32>   confirmsets;
@@ -823,30 +832,70 @@ static void pumpqueue(Gui *g)
     }
 }
 
-// The progress tick: copy the workers' progress, and the speeds.
+// A download's speed window, by job, found or taken (from done bytes).
+static JobRate *jobrate(Gui *g, u64 job, i64 done)
+{
+    JobRate *spare = 0;
+    for (i32 j = 0; j < countof(g->jobrates); j++) {
+        JobRate *jr = g->jobrates + j;
+        if (jr->job == job) {
+            jr->seen = 1;
+            return jr;
+        }
+        if (!jr->job && !spare) {
+            spare = jr;
+        }
+    }
+    if (spare) {
+        *spare = {};
+        spare->job  = job;
+        spare->seen = 1;
+        spare->done = done;
+    }
+    return spare;
+}
+
+static void resetrates(Gui *g)
+{
+    for (i32 j = 0; j < countof(g->jobrates); j++) {
+        g->jobrates[j] = {};
+    }
+    g->totalrate = {};
+    g->xferbytes = g->rate = 0;
+}
+
+// The progress tick: copy the workers' progress, and the speeds. The
+// total counts bytes received rather than adding up the downloads'
+// speeds, so it doesn't dip as one download ends and the next begins.
 static void tickqueue(Gui *g, i64 now)
 {
-    QueueTask *q  = g->q;
-    i64        dt = g->ratet ? now-g->ratet : 0;
+    QueueTask *q = g->q;
     queueshown(q);
-    g->rate = 0;
+    for (i32 j = 0; j < countof(g->jobrates); j++) {
+        g->jobrates[j].seen = 0;
+    }
     for (iz i = 0; i < q->items.len; i++) {
         Item *it = q->items.data + i;
         for (iz k = 0; k < it->members.len; k++) {
-            Member *m = it->members.data + k;
-            if (!m->job || m->jobkind!=JOB_FETCH) {
-                m->seen = m->rate = 0;
+            Member  *m  = it->members.data + k;
+            JobRate *jr = m->job && m->jobkind==JOB_FETCH ? jobrate(g, m->job, m->done) : 0;
+            if (!jr) {
+                m->rate = 0;
                 continue;
             }
-            if (m->seen && dt>0 && m->done>=m->seen) {
-                i64 inst = (m->done - m->seen) * 1000000 / dt;
-                m->rate = m->rate ? (m->rate*7 + inst*3)/10 : inst;
+            if (m->done > jr->done) {
+                g->xferbytes += m->done - jr->done;
             }
-            m->seen  = m->done ? m->done : 1;
-            g->rate += m->rate;
+            jr->done = m->done;
+            rateadd(&jr->r, now, m->done);
+            m->rate = rateof(&jr->r);
         }
     }
-    g->ratet = now;
+    for (i32 j = 0; j < countof(g->jobrates); j++) {
+        if (!g->jobrates[j].seen) g->jobrates[j].job = 0;
+    }
+    rateadd(&g->totalrate, now, g->xferbytes);
+    g->rate = rateof(&g->totalrate);
 }
 
 // A new library (or null, to keep the one shown) and its scan go on
@@ -1334,8 +1383,8 @@ static void gui_frame(Gui *g)
         }
         g->lasttick = s->now;
     }
-    if (!transferring(g)) {
-        g->ratet = 0;
+    if (!transferring(g) && g->totalrate.len) {
+        resetrates(g);
     }
     if (g->lock<0 && s->now>=g->lockretry) {
         g->lock      = enginelock(g->app, g->frame);
