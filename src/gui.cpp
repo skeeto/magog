@@ -836,8 +836,11 @@ static void pumpqueue(Gui *g)
             break;
         }
     }
+    // The rest moves to the front of what remains, and cap with it, so
+    // that push sees only the room actually left.
     g->verifywait.data += n;
     g->verifywait.len  -= n;
+    g->verifywait.cap  -= n;
     queuefeed(q);
     if (looksdone(q) != g->adoptseen) {
         g->adoptseen = looksdone(q);
