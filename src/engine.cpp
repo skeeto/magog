@@ -204,6 +204,9 @@ struct Slot {
     i32 kind;
     i64 done;   // units of the job (bytes, files)
     i64 total;
+    u64 fvolume;  // the file it writes into, once fileok
+    u64 findex;
+    b32 fileok;
 };
 
 struct Engine;
@@ -348,6 +351,7 @@ static i32 workerstep(Worker *w)
     __atomic_store_n(&w->slot.kind, job.kind, __ATOMIC_RELAXED);
     __atomic_store_n(&w->slot.done, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&w->slot.total, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&w->slot.fileok, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&w->slot.job, job.id, __ATOMIC_RELEASE);
     os_unlock(&p->lock);
 
@@ -589,9 +593,10 @@ static b32 stopjob(Engine *e, u64 id, i32 why)
 // Progress of a running job of these pools, from its worker's Slot, or
 // not ok if no worker runs it now.
 struct Progress {
-    i64 done;
-    i64 total;
-    b32 ok;
+    i64    done;
+    i64    total;
+    FileId file;  // the file it writes into, if file.ok
+    b32    ok;
 };
 
 static Progress slotof(Engine *e, i32 pool, u64 job)
@@ -605,8 +610,14 @@ static Progress slotof(Engine *e, i32 pool, u64 job)
         }
         r.done  = __atomic_load_n(&s->done, __ATOMIC_RELAXED);
         r.total = __atomic_load_n(&s->total, __ATOMIC_RELAXED);
+        if (__atomic_load_n(&s->fileok, __ATOMIC_ACQUIRE)) {
+            r.file.volume = __atomic_load_n(&s->fvolume, __ATOMIC_RELAXED);
+            r.file.index  = __atomic_load_n(&s->findex, __ATOMIC_RELAXED);
+            r.file.ok     = 1;
+        }
         // Still that job's numbers only if it still runs it
         r.ok    = __atomic_load_n(&s->job, __ATOMIC_ACQUIRE) == job;
+        r.file.ok &= r.ok;
         break;
     }
     return r;

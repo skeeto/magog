@@ -1211,6 +1211,16 @@ static void test_queue(Test *t)
         expect(t, "marks galaxy", catcodes(&a, &nomarks, 1), "In Galaxy");
         AddSum again = queueadd(w->q, &v, qsets(w, Q_BETA), 0);
         expect(t, "marks partial resumes", addstr(&a, again), "0 items 0 files 0 bytes 0 checks 1 queued 0 resumed");
+
+        // Done and placed, but seen by the scan from before: still
+        // magog's partial, never Galaxy's, until the next scan
+        queuepause(w->q, 0);
+        qrun(w, 300);
+        expect(t, "marks done", qstates(w), "1:done(placed,keep) 2:done(placed)");
+        mk = {};
+        mk.owned = queuemarks(w->q, &a);
+        v = computeview(&a, &w->lib, &w->scan, &flt, &mk);
+        expect(t, "marks done stale scan", catcodes(&a, &v, 1), "Partial");
         qstop(w);
     }
     test_adopt(t);

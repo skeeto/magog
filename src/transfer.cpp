@@ -483,6 +483,14 @@ static void xslot(Xfer *x, i64 extra)
     __atomic_store_n(&x->w->slot.done, x->donebytes+extra, __ATOMIC_RELAXED);
 }
 
+// The file this job writes into, for the coordinator to claim.
+static void xslotfile(Xfer *x, FileId id)
+{
+    __atomic_store_n(&x->w->slot.fvolume, id.volume, __ATOMIC_RELAXED);
+    __atomic_store_n(&x->w->slot.findex, id.index, __ATOMIC_RELAXED);
+    __atomic_store_n(&x->w->slot.fileok, id.ok, __ATOMIC_RELEASE);
+}
+
 // Write the .state from the chunks done, after flushing the .download.
 static b32 xflush(Xfer *x)
 {
@@ -764,13 +772,16 @@ static i32 xcreate(Xfer *x, Str *err)
     b32 sized = os_fsetsize(os, fd, x->total);
     os_unlock(&app->spacelock);
 
-    // 2. Record it
+    // 2. Record it, and say so to the coordinator, which otherwise
+    // learns of it only when the job ends
     x->rec.part = os_ffileid(os, fd);
     os_fclose(os, fd);
     if (!xsave(x)) {
         *err = "could not record the partial";
         return OPEN_FAILED;
-    } else if (!sized) {
+    }
+    xslotfile(x, x->rec.part);
+    if (!sized) {
         fsremove(&x->fs, x->tmp, x->ptemp, x->rec.part);
         x->rec.part = {};
         xsave(x);

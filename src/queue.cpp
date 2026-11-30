@@ -1962,21 +1962,28 @@ static AllowCheck allowcheck(App *app, Arena scratch, LibConfig *lc, Library *li
 
 // What the view needs to know of the queue, Ignore and Verify
 
-// The files unfinished items hold, as view.cpp's Marks key them.
-// The identities of files magog owns in !Temp: what unfinished items
-// recorded, as Marks.owned takes them.
+// The identities of files magog owns in !Temp, as Marks.owned takes
+// them: what items recorded, and what running downloads created but
+// will report only when they end. Done items count too, since a scan
+// from before they were placed still finds their files in !Temp, and
+// an identity isn't reused while the placed file keeps it.
 static Map<b32> *queuemarks(QueueTask *q, Arena *perm)
 {
     Map<b32> *r = 0;
     for (iz i = 0; i < q->items.len; i++) {
         Item *it = q->items.data + i;
-        if (it->gone || it->state==I_DONE) {
+        if (it->gone) {
             continue;
         }
         for (iz k = 0; k < it->members.len; k++) {
-            Rec   *rec    = &it->members[k].rec;
-            FileId ids[2] = {rec->part, rec->staged};
-            for (i32 n = 0; n < 2; n++) {
+            Member  *m      = it->members.data + k;
+            Rec     *rec    = &m->rec;
+            Progress p      = {};
+            if (m->job && m->jobkind==JOB_FETCH) {
+                p = slotof(q->e, POOL_XFER, m->job);
+            }
+            FileId   ids[3] = {rec->part, rec->staged, p.file};
+            for (i32 n = 0; n < 3; n++) {
                 if (ids[n].ok) {
                     *upsert(&r, idstr(perm, ids[n]), perm) = 1;
                 }
