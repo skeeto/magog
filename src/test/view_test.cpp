@@ -392,8 +392,12 @@ static void test_viewextras(Test *t)
         {"Soundtrack",         "game_ost_flac.zip",0},
         {"Soundtrack",         "game_ost.zip",     1},
         {"soundtrack (FLAC and MP3)", "",          1},
+        {"Soundtrack (WAV)",   "",                 0},
+        {"Soundtrack (OGG)",   "",                 1},
+        {"Soundtrack (WAV, MP3)", "",              1},
     };
     flt.flac = 0;
+    flt.wav  = 0;
     for (i32 i = 0; i < countof(cases); i++) {
         LibFile f  = {};
         f.kind     = KIND_EXTRA;

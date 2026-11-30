@@ -840,6 +840,7 @@ static void uitoolbar(Gui *g, Slice<i32> games)
     ImGui::SameLine(right - 2*bw - ImGui::GetStyle().ItemSpacing.x);
     b32 filtered = g->filter.patches || !g->filter.installers || !g->filter.dlc ||
                    !g->filter.extras || !g->filter.mp3 || !g->filter.flac ||
+                   !g->filter.wav || !g->filter.ogg ||
                    !g->filter.hidden || g->filter.showignored;
     for (i32 os = OS_WINDOWS; os <= OS_LINUX; os++) {
         filtered |= g->filter.os[os] != (os==MAGOG_HOSTOS);  // not the default
@@ -1045,6 +1046,8 @@ static void uifilter(Gui *g, ImVec2 anchor)
     ImGui::Indent();
     checkbox("MP3 soundtracks", &g->filter.mp3);
     checkbox("FLAC soundtracks", &g->filter.flac);
+    checkbox("WAV soundtracks", &g->filter.wav);
+    checkbox("OGG soundtracks", &g->filter.ogg);
     ImGui::Unindent();
     ImGui::EndDisabled();
     checkbox("Hidden on GOG", &g->filter.hidden);

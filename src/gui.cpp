@@ -539,24 +539,29 @@ static void setscale(Gui *g, f32 scale)
 // gui.ini: the window's place, the view, the theme and the filter, as
 // lines of "key value". ImGui itself never reads or writes a file.
 
-// The filter's switches by name, as gui.ini lists those that are on.
+// The filter's switches by name, as gui.ini lists those that are on,
+// then those that are off. A switch added since the first gui.ini,
+// missing from a saved one, keeps its default; any other is off.
 struct FilterWord {
     Str  name;
     iz   offset;  // of its b32 in ViewFilter
+    b32  added;
 };
 
 static FilterWord const filterwords[] = {
-    {"windows",    __builtin_offsetof(ViewFilter, os) + OS_WINDOWS*sizeof(b32)},
-    {"mac",        __builtin_offsetof(ViewFilter, os) + OS_MAC*sizeof(b32)},
-    {"linux",      __builtin_offsetof(ViewFilter, os) + OS_LINUX*sizeof(b32)},
-    {"installers", __builtin_offsetof(ViewFilter, installers)},
-    {"dlc",        __builtin_offsetof(ViewFilter, dlc)},
-    {"patches",    __builtin_offsetof(ViewFilter, patches)},
-    {"extras",     __builtin_offsetof(ViewFilter, extras)},
-    {"mp3",        __builtin_offsetof(ViewFilter, mp3)},
-    {"flac",       __builtin_offsetof(ViewFilter, flac)},
-    {"hidden",     __builtin_offsetof(ViewFilter, hidden)},
-    {"ignored",    __builtin_offsetof(ViewFilter, showignored)},
+    {"windows",    __builtin_offsetof(ViewFilter, os) + OS_WINDOWS*sizeof(b32), 0},
+    {"mac",        __builtin_offsetof(ViewFilter, os) + OS_MAC*sizeof(b32), 0},
+    {"linux",      __builtin_offsetof(ViewFilter, os) + OS_LINUX*sizeof(b32), 0},
+    {"installers", __builtin_offsetof(ViewFilter, installers), 0},
+    {"dlc",        __builtin_offsetof(ViewFilter, dlc), 0},
+    {"patches",    __builtin_offsetof(ViewFilter, patches), 0},
+    {"extras",     __builtin_offsetof(ViewFilter, extras), 0},
+    {"mp3",        __builtin_offsetof(ViewFilter, mp3), 0},
+    {"flac",       __builtin_offsetof(ViewFilter, flac), 0},
+    {"wav",        __builtin_offsetof(ViewFilter, wav), 1},
+    {"ogg",        __builtin_offsetof(ViewFilter, ogg), 1},
+    {"hidden",     __builtin_offsetof(ViewFilter, hidden), 0},
+    {"ignored",    __builtin_offsetof(ViewFilter, showignored), 0},
 };
 
 static b32 *filterword(ViewFilter *f, i32 i)
@@ -602,14 +607,20 @@ static void loadini(Gui *g, Arena scratch)
             g->theme = parsetheme(val);
         } else if (key == "filter") {
             if (!filtered) {
+                ViewFilter d = defaultfilter(&scratch);
                 g->filter = {};
-                filtered  = 1;
+                for (i32 i = 0; i < countof(filterwords); i++) {
+                    if (filterwords[i].added) *filterword(&g->filter, i) = *filterword(&d, i);
+                }
+                filtered = 1;
             }
             Cut f = cut(val, ' ');
-            if (f.head == "on") {
+            if (f.head=="on" || f.head=="off") {
                 for (Cut w = cut(f.tail, ' '); w.head.len || w.ok; w = cut(w.tail, ' ')) {
                     for (i32 i = 0; i < countof(filterwords); i++) {
-                        if (w.head == filterwords[i].name) *filterword(&g->filter, i) = 1;
+                        if (w.head == filterwords[i].name) {
+                            *filterword(&g->filter, i) = f.head == "on";
+                        }
                     }
                     if (!w.ok) break;
                 }
@@ -637,11 +648,13 @@ static void saveini(Gui *g, Arena scratch)
     print(&b, viewkeys[g->tab]);
     print(&b, "\ntheme ");
     print(&b, themenames[g->theme]);
-    print(&b, "\nfilter on");
-    for (i32 i = 0; i < countof(filterwords); i++) {
-        if (*filterword(&g->filter, i)) {
-            putbyte(&b, ' ');
-            print(&b, filterwords[i].name);
+    for (i32 on = 1; on >= 0; on--) {
+        print(&b, on ? Str("\nfilter on") : Str("\nfilter off"));
+        for (i32 i = 0; i < countof(filterwords); i++) {
+            if (*filterword(&g->filter, i) == on) {
+                putbyte(&b, ' ');
+                print(&b, filterwords[i].name);
+            }
         }
     }
     putbyte(&b, '\n');

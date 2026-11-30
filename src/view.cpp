@@ -99,7 +99,9 @@ struct ViewFilter {
     b32        patches;
     b32        extras;
     b32        mp3;             // extras whose names say MP3
-    b32        flac;            //   or FLAC: either one passes
+    b32        flac;            //   or FLAC, WAV, OGG: any one of
+    b32        wav;             //   those it says passes
+    b32        ogg;
     b32        hidden;          // games GOG hides from its listing
     b32        showignored;     // list ignored games in the views
 };
@@ -191,6 +193,8 @@ static ViewFilter defaultfilter(Arena *a)
     f.extras     = 1;
     f.mp3        = 1;
     f.flac       = 1;
+    f.wav        = 1;
+    f.ogg        = 1;
     f.hidden     = 1;
     return f;
 }
@@ -288,7 +292,9 @@ static b32 kindwanted(ViewFilter *flt, Library *lib, LibFile *f)
     if (f->kind == KIND_EXTRA) {
         i32 audio = audioformats(f->name) | audioformats(f->filename);
         return flt->extras && (!audio || (audio&AUDIO_MP3 && flt->mp3) ||
-                                         (audio&AUDIO_FLAC && flt->flac));
+                                         (audio&AUDIO_FLAC && flt->flac) ||
+                                         (audio&AUDIO_WAV && flt->wav) ||
+                                         (audio&AUDIO_OGG && flt->ogg));
     } else if (f->kind == KIND_PATCH && !flt->patches) {
         return 0;
     } else if (f->kind==KIND_INSTALLER && !(isdlc(lib, f) ? flt->dlc : flt->installers)) {

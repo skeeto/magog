@@ -258,6 +258,8 @@ static ExtraLangs extralangs(Str name)
 enum {
     AUDIO_MP3  = 1<<0,
     AUDIO_FLAC = 1<<1,
+    AUDIO_WAV  = 1<<2,
+    AUDIO_OGG  = 1<<3,
 };
 
 static i32 audioformats(Str s)
@@ -267,6 +269,8 @@ static i32 audioformats(Str s)
     for (Word w = nextword(s, 0); w.w.len; w = nextword(s, w.end)) {
         r |= equalfold(w.w, "mp3")  ? AUDIO_MP3  : 0;
         r |= equalfold(w.w, "flac") ? AUDIO_FLAC : 0;
+        r |= equalfold(w.w, "wav")  ? AUDIO_WAV  : 0;
+        r |= equalfold(w.w, "ogg")  ? AUDIO_OGG  : 0;
     }
     return r;
 }

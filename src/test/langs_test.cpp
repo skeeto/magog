@@ -68,7 +68,10 @@ static void test_langs(Test *t)
         {"soundtrack (FLAC)",         AUDIO_FLAC},
         {"soundtrack (FLAC and MP3)", AUDIO_MP3|AUDIO_FLAC},
         {"another_world_ost_flac.zip", AUDIO_FLAC},
-        {"soundtrack (WAV)",          0},
+        {"soundtrack (WAV)",          AUDIO_WAV},
+        {"soundtrack (OGG)",          AUDIO_OGG},
+        {"Soundtrack (MP3, WAV)",     AUDIO_MP3|AUDIO_WAV},
+        {"wave.zip",                  0},
         {"Soundtrack",                0},
         {"mp3s.zip",                  0},
     };
