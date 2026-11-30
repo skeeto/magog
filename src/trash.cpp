@@ -492,7 +492,7 @@ static void trashstep(TrashTask *t)
         // game among many shouldn't hold back the rest
         t->checked = s->refetched;
         t->uncheck = s->refetchwhy;
-        if (!t->checked) {
+        if (s->nrefetch && !t->checked) {
             Str why = s->firsterr.len ? s->firsterr : Str{"no answer"};
             trashfinish(t, concat(t->perm, "could not check these games with GOG: ", why));
             return;
