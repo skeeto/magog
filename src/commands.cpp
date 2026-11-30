@@ -1033,6 +1033,10 @@ static i32 cmdtrash(App *app, Arena scratch, Opts *o, b32 del)
         if (word!="recycle" && word!="delete") {
             print(out, "             ");
             print(out, tfwhy(f->status));
+            if (f->note.len) {
+                print(out, ": ");
+                print(out, f->note);
+            }
             putbyte(out, '\n');
         }
     }

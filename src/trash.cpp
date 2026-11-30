@@ -5,7 +5,10 @@
 // its own consent), and the sets magog archived into old/<date>/. Before
 // anything is offered, the games are checked with GOG again (details and
 // every file name), the library rebuilt and the folder scanned, so a
-// verdict that changed drops its file. Each file is then identified, and
+// verdict that changed drops its file. A game that can't be checked
+// leaves its files out, with the reason, and the rest go on (a download
+// GOG has nothing behind is settled, not a failure). Each file is then
+// identified, and
 // the bin (MAGOG_BIN) read: a file is recycled only if it fits what the bin
 // has free, so Windows never erases older items to make room. What doesn't
 // fit, or a bin that deletes at once, is offered for deleting for good,
@@ -21,6 +24,7 @@ enum : u8 {
     TF_SUSPECT,   // sparse: never
     TF_CONSENT,   // the only copy, not confirmed as such: never
     TF_MAYBE,     // Old? until every file in the library is named: never
+    TF_UNCHECKED, // its game could not be checked with GOG (note): never
     TF_NOTOLD,    // not an old installer (any more): never
     TF_GONE,      // not a plain file (any more): never
 };
@@ -36,6 +40,7 @@ static Str tfwhy(u8 status)
     case TF_SUSPECT: return "sparse file (suspect): left alone";
     case TF_CONSENT: return "the only installer present: needs --only-copy";
     case TF_MAYBE:   return "Old? until every file is named (magog sync --names)";
+    case TF_UNCHECKED: return "could not check its game with GOG";
     case TF_NOTOLD:  return "not an old installer magog lists";
     case TF_GONE:    return "not a plain file";
     }
@@ -55,6 +60,7 @@ struct TrashFile {
     u8     kind;     // OLD_*
     u8     preset;   // TF_RECYCLE, or a refusal found before planning
     u8     status;   // TF_*, as planned
+    Str    note;     // TF_UNCHECKED: why
     b32    sparse;
     FileId id;       // with size, mtime and links
     i32    result;   // once run: TRASH_*, -1 failed, -2 not tried
@@ -209,6 +215,8 @@ struct TrashTask {
     Snapshot  *scan;
     TrashPlan  plan;
     Str        fail;      // why it ended before the plan, or null
+    Map<b32>  *checked;   // game ids (idkey) checked with GOG
+    Map<Str>  *uncheck;   //   and why each other one wasn't
     iz         next;      // the file to run next
     b32        deleterest;
     b32        cancel;
@@ -296,6 +304,13 @@ static Str trashmatch(TrashTask *t, View *v)
             f.kind   = o->kind;
             f.sparse = of->sparse;
             f.preset = o->kind==OLD_MAYBE ? TF_MAYBE : TF_RECYCLE;
+            Arena s  = *a;
+            Str  key = idkey(&s, g->id);
+            if (f.preset==TF_RECYCLE && !upsert(&t->checked, key, 0)) {
+                Str *w   = upsert(&t->uncheck, key, 0);
+                f.preset = TF_UNCHECKED;
+                f.note   = w ? *w : Str{"not in GOG's listing any more"};
+            }
         }
         fs = push(a, fs, f);
     }
@@ -473,8 +488,13 @@ static void trashstep(TrashTask *t)
     if (t->stage==TR_SYNC && t->sync && t->sync->t.finished) {
         SyncTask *s = t->sync;
         t->sync = 0;
-        if (!s->refetchok) {
-            trashfinish(t, "could not check these games with GOG, so nothing changed");
+        // Games that failed are left out, each with its reason: one bad
+        // game among many shouldn't hold back the rest
+        t->checked = s->refetched;
+        t->uncheck = s->refetchwhy;
+        if (!t->checked) {
+            Str why = s->firsterr.len ? s->firsterr : Str{"no answer"};
+            trashfinish(t, concat(t->perm, "could not check these games with GOG: ", why));
             return;
         }
         JobSpec spec = {};

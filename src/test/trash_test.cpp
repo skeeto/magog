@@ -31,7 +31,7 @@ static TrashInfo tbin(i64 capacity, i64 used, b32 nuke)
 // long, N no bin, S suspect, C consent, M maybe, O not old, G gone.
 static Str tstatus(Arena *a, TrashPlan *p)
 {
-    static u8 letters[] = "RDBLNSCMOG";
+    static u8 letters[] = "RDBLNSCMUOG";
     Buf b(a);
     for (iz i = 0; i < p->files.len; i++) {
         putbyte(&b, letters[p->files[i].status]);

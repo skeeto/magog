@@ -3120,6 +3120,10 @@ static void trashlist(Gui *g, TrashPlan *p, b32 deletes)
         } else if (!deletes && f->status!=TF_RECYCLE && f->status!=TF_DELETE) {
             print(&b, " \xc2\xb7 ");
             print(&b, tfwhy(f->status));
+            if (f->note.len) {
+                print(&b, ": ");
+                print(&b, f->note);
+            }
         }
         pushsmall(g);
         textcolor(finish(&b), f->status==TF_RECYCLE||f->status==TF_DELETE

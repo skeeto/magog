@@ -711,6 +711,39 @@ static void test_sync(Test *t)
            istr(&a, jsonint(jsonget(m1, "seen"), 0) == jsonint(jsonget(m1, "cleared"), 0)), "1");
 }
 
+// The trash check's refetch: a game with a download GOG has nothing
+// behind (404) is checked, while one whose download fails is not, and
+// says why.
+static void test_syncrefetch(Test *t)
+{
+    Arena a   = t->perm;
+    App  *app = syncapp(&a);
+    Os   *os  = app->os;
+    syncroutes(app, &a, 0, 0);
+    for (VRoute *r = os->routes; r; r = r->next) {
+        if (endswith(r->url, "/downloads/alpha/100")) r->status = 404;
+        if (endswith(r->url, "/downloads/beta/en1installer0")) r->status = 503;
+    }
+    Filter *f = alloc<Filter>(&a);
+    f->langs  = push(&a, f->langs, Str{"English"});
+    Engine   *e = testengine(app, &a, 2);
+    SyncTask *s = startsync(e, &a, app->err, f, 0, 1);
+    *upsert(&s->refetch, Str{"1"}, &a) = 1;
+    *upsert(&s->refetch, Str{"2"}, &a) = 1;
+    s->nrefetch = 2;
+    runtask(e, &s->t);
+    enginequit(e, a);
+    flush(app->err);
+    os->err.len = 0;
+    expect(t, "refetch not all", istr(&a, s->refetchok), "0");
+    expect(t, "refetch gone checked", istr(&a, upsert(&s->refetched, Str{"1"}, 0) != 0), "1");
+    expect(t, "refetch failed unchecked", istr(&a, upsert(&s->refetched, Str{"2"}, 0) != 0), "0");
+    Str *why = upsert(&s->refetchwhy, Str{"2"}, 0);
+    expect(t, "refetch failed why", why ? *why : Str{"(none)"},
+           "/downloads/beta/en1installer0: no redirect to the CDN (HTTP 503)");
+    expect(t, "refetch first error", istr(&a, s->firsterr.len > 0), "1");
+}
+
 // A DLC given since the last sync: neither the listing nor its game's
 // flag says so, but the owned products do, so its game's details are
 // refetched at once, and its files resolved.

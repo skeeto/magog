@@ -99,6 +99,9 @@ struct SyncTask {
                           //   again as if marked: the trash check's
     iz         nrefetch;  //   how many: each must be in the listing
     b32        refetchok; // each of those was, every file resolved
+    Map<b32>  *refetched; // of those, each checked: details and names
+    Map<Str>  *refetchwhy;//   and why each other failed
+    Str        firsterr;  // the first error reported, for a summary
     b32        marksdirty;
 
     Slice<i64> owned;     // from user/data/games, if it answered
@@ -158,6 +161,9 @@ static Str idkeyin(u8 *buf, i64 id)
 
 static void syncline(SyncTask *s, Str prefix, Str msg, Str suffix)
 {
+    if (!s->firsterr.data && msg.len) {
+        s->firsterr = clone(s->perm, msg);
+    }
     print(s->err, prefix);
     print(s->err, msg);
     print(s->err, suffix);
@@ -500,10 +506,23 @@ static void syncicons(SyncTask *s)
 // every file of them (syncplan takes them all, whatever the filter).
 static void syncclear(SyncTask *s)
 {
+    // A file GOG has nothing behind (403, 404, 410) is settled: it has
+    // no name to know, as the sync's summary says, not a failure
     Library *lib = &s->built->lib;
     b32     *bad = alloc<b32>(s->perm, lib->games.len);
+    Str     *why = alloc<Str>(s->perm, lib->games.len);
     for (iz k = 0; k < s->njobs; k++) {
-        bad[lib->files[s->jobs[k].file].game] |= !s->jobs[k].ok;
+        SyncJob *j = s->jobs + k;
+        i32      g = lib->files[j->file].game;
+        if (!j->ok && !j->gone) {
+            if (!bad[g]) {
+                LibFile *f = &lib->files[j->file];
+                Str name = f->filename.len ? f->filename : f->url;
+                why[g] = concat(s->perm, concat(s->perm, name, ": "),
+                                j->err.len ? j->err : Str{"could not be checked"});
+            }
+            bad[g] = 1;
+        }
     }
     i64 now = os_time(s->app->os);
     iz  nrefetch = 0, nchecked = 0;
@@ -513,6 +532,14 @@ static void syncclear(SyncTask *s)
         b32   ok  = s->detailnew[i] && !bad[i] && !lib->games[i].nodetails;
         nrefetch += ref;
         nchecked += ref && ok;
+        if (ref && ok) {
+            *upsert(&s->refetched, idkey(s->perm, lib->games[i].id), s->perm) = 1;
+        } else if (ref) {
+            Str w = bad[i]                ? why[i]
+                  : s->detailerr[i].len   ? s->detailerr[i]
+                  :                         Str{"its details could not be fetched"};
+            *upsert(&s->refetchwhy, idkey(s->perm, lib->games[i].id), s->perm) = w;
+        }
         if (s->marked[i] && s->detailnew[i] && !bad[i] && !lib->games[i].nodetails) {
             Arena t = *s->perm;
             Mark *k = upsert(&s->marks, idkey(&t, lib->games[i].id), 0);
@@ -643,6 +670,9 @@ static void syncadvance(SyncTask *s)
                     continue;
                 }
                 Str url = lib->files[j->file].url;
+                if (!s->firsterr.data) {
+                    s->firsterr = concat(s->perm, concat(s->perm, url, ": "), j->err);
+                }
                 print(s->err, "magog: ");
                 print(s->err, url);
                 print(s->err, ": ");
