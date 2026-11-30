@@ -643,8 +643,23 @@ static void printiso(Buf *b, i64 ms)
     putbyte(b, 'Z');
 }
 
+// The contents so far, leaving the buffer as it is.
+static Str contents(Buf *b)
+{
+    return {b->data, b->len};
+}
+
+// The result, when the buffer is done. While it still ends at its arena's
+// frontier, the unused capacity goes back to the arena, so a short string
+// costs its length and not the default 4 KiB. The arena must still be
+// live: a buffer that outlives it, or keeps its capacity across uses (Out),
+// uses contents instead. Appending again still works.
 static Str finish(Buf *b)
 {
+    if (b->a && (byte *)(b->data+b->cap)==b->a->beg) {
+        b->a->beg = (byte *)(b->data + b->len);
+        b->cap    = b->len;
+    }
     return {b->data, b->len};
 }
 

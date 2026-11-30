@@ -121,21 +121,32 @@ struct Marks {
     Map<Verified> *verified;  // verifykey
 };
 
+// Lowercase what was printed into b since at: foldcase, in place.
+static void foldfrom(Buf *b, iz at)
+{
+    for (iz i = at; i < b->len; i++) {
+        b->data[i] = lowercase(b->data[i]);
+    }
+}
+
 static Str filemark(Arena *a, i64 game, Str filename)
 {
-    Buf b(a);
+    Buf b(a, 21 + filename.len);  // sign, 19 digits, ':'
     print(&b, game);
     putbyte(&b, ':');
-    print(&b, foldcase(a, filename));
+    iz at = b.len;
+    print(&b, filename);
+    foldfrom(&b, at);
     return finish(&b);
 }
 
 static Str verifykey(Arena *a, Str root, Str rel, i64 size, i64 mtime)
 {
-    Buf b(a);
-    print(&b, foldcase(a, root));
+    Buf b(a, root.len + rel.len + 44);  // 2 x (sign, 19 digits), 3 x '|'
+    print(&b, root);
     putbyte(&b, '|');
-    print(&b, foldcase(a, rel));
+    print(&b, rel);
+    foldfrom(&b, 0);
     putbyte(&b, '|');
     print(&b, size);
     putbyte(&b, '|');

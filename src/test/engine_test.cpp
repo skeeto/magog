@@ -558,7 +558,7 @@ static Str runsyncf(App *app, Arena *a, i32 *status, Filter *f)
     enginequit(e, *a);
     flush(app->err);
     *status = s->status;
-    return clone(a, finish(&os->err));
+    return clone(a, contents(&os->err));
 }
 
 static Str runsync(App *app, Arena *a, i32 *status)

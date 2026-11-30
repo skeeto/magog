@@ -98,7 +98,7 @@ static void simrun(Sim *m, i64 until)
 
 static Str simtrace(Sim *m)
 {
-    Str r = finish(&m->trace);
+    Str r = contents(&m->trace);
     m->trace.len = 0;
     return r;
 }

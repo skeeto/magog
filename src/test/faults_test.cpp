@@ -72,7 +72,7 @@ static void test_faults(Test *t)
         Faults *ok = loadfaults(app, &tmp, "/TMP/lib");
         expect(t, "faults honored", istr(&tmp, ok && ok->list), "1");
         flush(app->err);
-        expect(t, "faults reported", istr(&tmp, find(finish(&app->os->err), "ignoring MAGOG_FAULTS")>=0), "1");
+        expect(t, "faults reported", istr(&tmp, find(contents(&app->os->err), "ignoring MAGOG_FAULTS")>=0), "1");
     }
 
     struct { Str path; Str dir; b32 want; } below[] = {

@@ -365,7 +365,7 @@ static void flushsome(Out *o, b32 all)
         break;
     }
     if (!o->err && n) {
-        o->err = !os_print(o->os, o->fd, takehead(finish(&o->b), n));
+        o->err = !os_print(o->os, o->fd, takehead(contents(&o->b), n));
     }
     iz rest = o->b.len - n;
     for (iz i = 0; i < rest; i++) {
