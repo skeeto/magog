@@ -49,7 +49,7 @@ static Str sumstr(Arena *a, ActionSum s)
 
 static Str rowstr(Arena *a, View *v, Slice<Row> rows)
 {
-    static char const kinds[] = "GSPFLOX";
+    static char const kinds[] = "GSPFLOXH";
     Buf b(a, 256);
     for (iz i = 0; i < rows.len; i++) {
         Row *r = &rows[i];
@@ -255,9 +255,11 @@ static void test_view(Test *t)
 
     // Old files: Superseded first, then Only copy, then strays
     Slice<i32> oldg = viewgames(&a, &v, VIEW_OLD, "", SORT_TITLE, 0);
-    Slice<Row> oldr = viewrows(&a, &v, VIEW_OLD, oldg, expandall, 0);
-    expect(t, "view.old.rows", rowstr(&a, &v, oldr), "O O X");
-    expect(t, "view.old.first", lib.games[oldr[0].game].slug, "zeta");
+    Slice<Row> oldr = viewrows(&a, &v, VIEW_OLD, oldg, expandall, 0, SORT_TITLE, 0);
+    expect(t, "view.old.rows", rowstr(&a, &v, oldr), "H O H O H X");
+    expect(t, "view.old.heads", concat(&a, istr(&a, oldr[0].index), concat(&a, ",",
+           concat(&a, istr(&a, oldr[2].index), concat(&a, ",", istr(&a, oldr[4].index))))), "0,1,4");
+    expect(t, "view.old.first", lib.games[oldr[1].game].slug, "zeta");
     expect(t, "view.old.kinds", concat(&a, oldnames[v.old[0].kind],
                                        concat(&a, ",", oldnames[v.old[1].kind])),
            "Superseded,Only copy");
@@ -276,7 +278,7 @@ static void test_view(Test *t)
 
     // Rows of an expanded game: its set and parts, then its extra
     Slice<i32> all  = viewgames(&a, &v, VIEW_ALL, "", SORT_TITLE, 0);
-    Slice<Row> rows = viewrows(&a, &v, VIEW_ALL, all, expandalpha, 0);
+    Slice<Row> rows = viewrows(&a, &v, VIEW_ALL, all, expandalpha, 0, SORT_TITLE, 0);
     expect(t, "view.rows.len", istr(&a, rows.len), "14");
     Slice<Row> head = {rows.data, 5, 5};
     expect(t, "view.rows.alpha", rowstr(&a, &v, head),

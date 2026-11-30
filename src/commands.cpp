@@ -946,7 +946,7 @@ static Str oldkindname(u8 kind)
     switch (kind) {
     case OLD_SUPERSEDED: return "superseded";
     case OLD_ONLYCOPY:   return "only copy";
-    case OLD_ARCHIVED:   return "archived";
+    case OLD_ARCHIVED:   return "replaced";
     }
     return "old?";
 }
@@ -977,7 +977,7 @@ static void printtrashfile(Out *out, Arena scratch, TrashFile *f, Str word)
     putbyte(out, '\n');
 }
 
-// Recycle, or with del delete for good, old installers the Old files
+// Recycle, or with del delete for good, old installers the Old
 // view lists. Their games are checked with GOG first. Without --yes it
 // only shows what would happen.
 static i32 cmdtrash(App *app, Arena scratch, Opts *o, b32 del)

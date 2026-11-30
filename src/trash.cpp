@@ -1,7 +1,7 @@
 // Recycling and deleting old installers, on request
 // This is free and unencumbered software released into the public domain.
 //
-// Only files the Old files view lists qualify: Superseded, Only copy (with
+// Only files the Old view lists qualify: Superseded, Only copy (with
 // its own consent), and the sets magog archived into old/<date>/. Before
 // anything is offered, the games are checked with GOG again (details and
 // every file name), the library rebuilt and the folder scanned, so a

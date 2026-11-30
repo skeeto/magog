@@ -28,7 +28,7 @@
 // Views: Updates (any Reissue, Unverified, New version or In Galaxy),
 // Missing (any New), Downloaded (local files, none of those and nothing
 // suspect), All,
-// and Old files (installers no product lists, by game). The tab counts
+// and Old (installers no product lists, by verdict). The tab counts
 // follow the filter, not the search; the actions follow both.
 //
 // This is free and unencumbered software released into the public domain.
@@ -66,7 +66,7 @@ enum : i32 {
     VIEW_COUNT,
 };
 
-static Str viewnames[] = {"Updates", "Missing", "Downloaded", "All", "Old files"};
+static Str viewnames[] = {"Updates", "Missing", "Downloaded", "All", "Old"};
 static Str viewkeys[]  = {"updates", "missing", "downloaded", "all", "old"};
 static_assert(countof(viewnames) == VIEW_COUNT);
 
@@ -75,9 +75,21 @@ enum : u8 {
     OLD_ONLYCOPY,    // none is: the only installer for that OS
     OLD_MAYBE,       // the library isn't fully named, so no verdict
     OLD_ARCHIVED,    // in old/<date>/, where magog moved a reissued set
+    OLD_COUNT,       // as a heading's: the folders matching no game
 };
 
-[[maybe_unused]] static Str oldnames[] = {"Superseded", "Only copy", "Old?", "Archived"};
+[[maybe_unused]] static Str oldnames[] = {"Superseded", "Only copy", "Old?", "Replaced"};
+
+// What each verdict means, for its tooltip.
+[[maybe_unused]] static Str oldhelp[] = {
+    "The current installer for this OS is in place, so this one isn't needed to install the game",
+    "Your only installer for this OS: recycling it means downloading the current one to install again",
+    "No verdict until every file in the library has its name: syncing finishes that",
+    "An earlier build of an installer GOG rebuilt under the same name, which Magog moved to old/<date>/",
+    "Folders matching no game: right-click one to say which game it holds",
+};
+static_assert(countof(oldnames) == OLD_COUNT);
+static_assert(countof(oldhelp) == OLD_COUNT+1);
 
 struct ViewFilter {
     b32        os[OS_OTHER+1];  // by OS_*; extras (OS_NONE) always pass
@@ -539,7 +551,7 @@ static View computeview(Arena *perm, Library *lib, Scan *scan, ViewFilter *flt,
         }
     }
 
-    // Old files: Superseded when an installer set for its OS is wholly
+    // Old: Superseded when an installer set for its OS is wholly
     // in place, else Only copy; Old? until every file has a name
     Slice<OldRow> sup = {}, only = {}, maybe = {}, arch = {};
     for (iz gi = 0; gi < lib->games.len; gi++) {
@@ -774,6 +786,8 @@ enum : u8 {
     ROW_LISTED,   // a local installer another product lists
     ROW_OLD,
     ROW_STRAY,    // a folder matching no game
+    ROW_HEAD,     // the Old view's heading of a verdict (index), or of
+                  // the strays (OLD_COUNT)
 };
 
 struct Row {
@@ -782,7 +796,8 @@ struct Row {
     i32 game;
     i32 set;     // ROW_SET, ROW_PART, ROW_FILE
     i32 file;    // ROW_PART, ROW_FILE: in the library
-    i32 index;   // ROW_LISTED, ROW_OLD: in its GameScan; ROW_STRAY: in strays
+    i32 index;   // ROW_LISTED: in its GameScan; ROW_OLD: in the view's
+                 // old; ROW_STRAY: in strays; ROW_HEAD: see above
 };
 
 // The sets of a game the table shows: those with a wanted member.
@@ -794,36 +809,90 @@ static b32 setshown(View *v, FileSet *s)
     return 0;
 }
 
+// The Old view's rows of the listed games, grouped by verdict, each
+// group under its heading and sorted within it, then the stray folders
+// under theirs. Sorting by status sorts by title.
+static Slice<Row> oldrows(Arena *perm, View *v, Slice<i32> games, i32 sortkey, b32 desc)
+{
+    Library   *lib = v->lib;
+    iz         n   = v->old.len;
+    iz         cap = n + OLD_COUNT + 1 + v->scan->strays.len;
+    Slice<Row> r   = {alloc<Row>(perm, cap), 0, cap};  // before scratch
+    Arena  scratch = *perm;
+    b32     *listed  = alloc<b32>(&scratch, lib->games.len);
+    for (iz i = 0; i < games.len; i++) {
+        listed[games[i]] = 1;
+    }
+    SortItem *items = alloc<SortItem>(&scratch, n);
+    iz        len   = 0;
+    for (iz i = 0; i < n; i++) {
+        OldRow *o = &v->old[i];
+        if (!listed[o->game]) continue;
+        OldFile  *f  = oldfile(v->scan, o);
+        SortItem *it = items + len++;
+        it->game  = (i32)i;  // its row
+        it->title = lib->games[o->game].title;
+        it->desc  = desc;
+        switch (sortkey) {
+        case SORT_FETCH: it->n = f->size;  break;
+        case SORT_BUILT: it->n = f->mtime; break;
+        default:
+            it->s = foldcase(&scratch, concat(&scratch, concat(&scratch, it->title, "/"), f->name));
+        }
+    }
+    sort(items, len, lessgame, scratch);
+
+    static u8 const order[] = {OLD_SUPERSEDED, OLD_ARCHIVED, OLD_ONLYCOPY, OLD_MAYBE};
+    static_assert(countof(order) == OLD_COUNT);
+    for (i32 g = 0; g < OLD_COUNT; g++) {
+        i32 k    = order[g];
+        b32 head = 0;
+        for (iz i = 0; i < len; i++) {
+            OldRow *o = &v->old[items[i].game];
+            if (o->kind != k) continue;
+            if (!head) {
+                Row h = {};
+                h.kind  = ROW_HEAD;
+                h.game  = -1;
+                h.index = k;
+                r.data[r.len++] = h;
+                head = 1;
+            }
+            Row row = {};
+            row.kind  = ROW_OLD;
+            row.game  = o->game;
+            row.index = items[i].game;
+            r.data[r.len++] = row;
+        }
+    }
+    for (iz i = 0; i < v->scan->strays.len; i++) {
+        if (!i) {
+            Row h = {};
+            h.kind  = ROW_HEAD;
+            h.game  = -1;
+            h.index = OLD_COUNT;
+            r.data[r.len++] = h;
+        }
+        Row row = {};
+        row.kind  = ROW_STRAY;
+        row.game  = -1;
+        row.index = (i32)i;
+        r.data[r.len++] = row;
+    }
+    return r;
+}
+
 // The table's rows: each game, and under an expanded one its sets and
 // their parts, then its local installers another product lists. The
-// Old files view lists old files instead, grouped by verdict, then the
-// stray folders.
+// Old view lists old files instead (oldrows).
 static Slice<Row> viewrows(Arena *perm, View *v, i32 view, Slice<i32> games,
-                           b32 (*expanded)(void *, i32), void *ctx)
+                           b32 (*expanded)(void *, i32), void *ctx,
+                           i32 sortkey, b32 desc)
 {
     Slice<Row> r   = {};
     Library   *lib = v->lib;
     if (view == VIEW_OLD) {
-        b32 *listed = alloc<b32>(perm, lib->games.len);  // before r grows
-        for (iz i = 0; i < games.len; i++) {
-            listed[games[i]] = 1;
-        }
-        for (iz i = 0; i < v->old.len; i++) {
-            if (!listed[v->old[i].game]) continue;
-            Row row = {};
-            row.kind  = ROW_OLD;
-            row.game  = v->old[i].game;
-            row.index = (i32)i;
-            r = push(perm, r, row);
-        }
-        for (iz i = 0; i < v->scan->strays.len; i++) {
-            Row row = {};
-            row.kind  = ROW_STRAY;
-            row.game  = -1;
-            row.index = (i32)i;
-            r = push(perm, r, row);
-        }
-        return r;
+        return oldrows(perm, v, games, sortkey, desc);
     }
     for (iz i = 0; i < games.len; i++) {
         i32 gi = games[i];

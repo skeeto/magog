@@ -552,6 +552,39 @@ static void oldselect(Gui *g, OldRow *o, b32 on)
     *v = on;
 }
 
+// The checkable Old rows of rows[beg, end): 0 none checked, 1 some,
+// 2 all, or -1 if none can be.
+static i32 oldcheck(Gui *g, Slice<Row> rows, iz beg, iz end)
+{
+    i32 n = 0, on = 0;
+    for (iz i = beg; i < end; i++) {
+        if (rows[i].kind != ROW_OLD) continue;
+        OldRow *o = &g->view.old[rows[i].index];
+        if (!oldcheckable(o)) continue;
+        n++;
+        on += oldselected(g, o) != 0;
+    }
+    return !n ? -1 : !on ? 0 : on==n ? 2 : 1;
+}
+
+static void oldselectrows(Gui *g, Slice<Row> rows, iz beg, iz end, b32 on)
+{
+    for (iz i = beg; i < end; i++) {
+        if (rows[i].kind == ROW_OLD) {
+            OldRow *o = &g->view.old[rows[i].index];
+            if (oldcheckable(o)) oldselect(g, o, on);
+        }
+    }
+}
+
+// The end of the group whose heading is rows[head].
+static iz groupend(Slice<Row> rows, iz head)
+{
+    iz i = head + 1;
+    for (; i<rows.len && rows[i].kind!=ROW_HEAD; i++) {}
+    return i;
+}
+
 // The checked Old rows among the listed games, as relative paths.
 static Slice<Str> oldpicked(Gui *g, Arena *a, Slice<i32> games)
 {
@@ -1329,6 +1362,49 @@ static void filerow(Gui *g, Row *r)
     }
 }
 
+// A verdict's heading in the Old view: a checkbox for the group, its
+// name, how many files and their size, and what it means on hover.
+static void headrow(Gui *g, Slice<Row> rows, iz index)
+{
+    View *v   = &g->view;
+    Arena a   = g->frame;
+    Row  *r   = &rows[index];
+    iz    end = groupend(rows, index);
+    i32   st  = oldcheck(g, rows, index+1, end);
+    if (st >= 0) {
+        ImGui::TableSetColumnIndex(COL_CHECK);
+        vcenter(g, ImGui::GetFrameHeight());
+        if (tricheck((char *)"##group", st)) {
+            oldselectrows(g, rows, index+1, end, st != 2);
+        }
+        tooltip(st==2 ? Str("Uncheck every file in this group")
+                      : Str("Check every file in this group"));
+    }
+    i64 bytes = 0;
+    for (iz i = index+1; i < end; i++) {
+        if (rows[i].kind == ROW_OLD) {
+            bytes += oldfile(v->scan, &v->old[rows[i].index])->size;
+        }
+    }
+    ImGui::TableSetColumnIndex(COL_TITLE);
+    vcenter(g, ImGui::GetTextLineHeight());
+    b32 strays = r->index == OLD_COUNT;
+    text(strays ? Str("Unmatched folders") : oldnames[r->index]);
+    tooltip(oldhelp[r->index]);
+    ImGui::SameLine();
+    Buf b(&a, 64);
+    print(&b, "\xc2\xb7 ");
+    print(&b, (i64)(end-index-1));
+    print(&b, strays ? (end-index-1==1 ? Str(" folder") : Str(" folders"))
+                     : (end-index-1==1 ? Str(" file") : Str(" files")));
+    textcolor(finish(&b), g->pal->dim);
+    if (!strays) {
+        ImGui::TableSetColumnIndex(COL_FETCH);
+        vcenter(g, ImGui::GetTextLineHeight());
+        textcolor(sizestr(&a, bytes), g->pal->dim);
+    }
+}
+
 static void oldrow(Gui *g, Row *r)
 {
     View    *v   = &g->view;
@@ -1379,6 +1455,7 @@ static void oldrow(Gui *g, Row *r)
              : o->kind==OLD_ARCHIVED   ? TONE_UPDATE
              : TONE_DIM;
     pill(g, oldnames[o->kind], tone);
+    tooltip(oldhelp[o->kind]);
     if (o->suspect) {
         ImGui::SameLine();
         pill(g, "Suspect", TONE_BAD);
@@ -1592,7 +1669,7 @@ static void uikeys(Gui *g, Slice<Row> rows, Slice<i32> games);
 static void uitable(Gui *g, Slice<i32> games)
 {
     View *v = &g->view;
-    Slice<Row> rows = viewrows(&g->frame, v, g->tab, games, isexpanded, g);
+    Slice<Row> rows = viewrows(&g->frame, v, g->tab, games, isexpanded, g, g->sortkey, g->sortdesc);
     g->rows = rows;
     if (g->cursor >= rows.len) {
         g->cursor = (i32)rows.len - 1;
@@ -1650,8 +1727,20 @@ static void uitable(Gui *g, Slice<i32> games)
             ImGui::TableHeader(ImGui::TableGetColumnName(c));
             continue;
         }
+        if (g->tab == VIEW_OLD) {
+            i32 st = oldcheck(g, rows, 0, rows.len);
+            if (st < 0) continue;
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+                                ImVec2(ImGui::GetStyle().FramePadding.x, px(g, 2)));
+            if (tricheck((char *)"##all", st)) {
+                oldselectrows(g, rows, 0, rows.len, st != 2);
+            }
+            ImGui::PopStyleVar();
+            tooltip(st==2 ? Str("Uncheck every file listed") : Str("Check every file listed"));
+            continue;
+        }
         i32 all = 0, none = 0, any = 0;
-        for (iz i = 0; g->tab!=VIEW_OLD && i < games.len; i++) {
+        for (iz i = 0; i < games.len; i++) {
             i32 st = gamecheck(&g->view, games[i], issetselected, g);
             b32 can = 0;
             for (i32 si = g->view.setbeg[games[i]]; si < g->view.setbeg[games[i]+1]; si++) {
@@ -1718,6 +1807,7 @@ static void uitable(Gui *g, Slice<i32> games)
         g->rowtop = ImGui::GetCursorScreenPos().y - ImGui::GetStyle().CellPadding.y;
         g->rowh   = h;
         u32 bg = i==g->cursor ? g->pal->selrow
+               : r->kind==ROW_HEAD ? g->pal->stripe
                : r->kind==ROW_GAME && (i & 1) ? g->pal->stripe : 0;
         if (bg) {
             ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, bg);
@@ -1754,6 +1844,7 @@ static void uitable(Gui *g, Slice<i32> games)
         ImGui::SetCursorPos(at);
         switch (r->kind) {
         case ROW_GAME:   gamerow(g, r, (i32)i, h); break;
+        case ROW_HEAD:   headrow(g, rows, i);      break;
         case ROW_OLD:
         case ROW_STRAY:  oldrow(g, r);             break;
         default:         filerow(g, r);            break;
@@ -1842,6 +1933,10 @@ static void uikeys(Gui *g, Slice<Row> rows, Slice<i32> games)
         } else if (r->kind==ROW_OLD && oldcheckable(&g->view.old[r->index])) {
             OldRow *o = &g->view.old[r->index];
             oldselect(g, o, !oldselected(g, o));
+        } else if (r->kind == ROW_HEAD) {
+            iz  end = groupend(rows, g->cursor);
+            i32 st  = oldcheck(g, rows, g->cursor+1, end);
+            if (st >= 0) oldselectrows(g, rows, g->cursor+1, end, st != 2);
         }
     }
 }
@@ -3656,8 +3751,8 @@ static void uiconfirm(Gui *g)
     if (p->sum.guessed) {
         Buf c(&a, 160);
         print(&c, (i64)p->sum.guessed);
-        print(&c, p->sum.guessed==1 ? Str(" set is skipped: a folder that matches no game may be its game's. Confirm it in the Old files view.")
-                                    : Str(" sets are skipped: folders that match no game may be their games'. Confirm them in the Old files view."));
+        print(&c, p->sum.guessed==1 ? Str(" set is skipped: a folder that matches no game may be its game's. Confirm it in the Old view.")
+                                    : Str(" sets are skipped: folders that match no game may be their games'. Confirm them in the Old view."));
         textcolor(finish(&c), g->pal->tone[TONE_AMBER]);
     }
     if (p->sum.outside) {
