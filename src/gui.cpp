@@ -175,6 +175,9 @@ struct Gui {
 
     // The view
     Region    *viewmem;
+    Region    *vermem;     // verify.log as read so far, kept across views
+    Arena      verarena;
+    VerifyLog  verlog;
     View       view;
     b32        hasview;
     b32        viewdirty;
@@ -723,10 +726,23 @@ static void viewupdate(Gui *g)
         g->viewmem = os_reserve(g->os, (iz)256<<20);
         if (!g->viewmem) return;
     }
+    if (!g->vermem) {
+        g->vermem = os_reserve(g->os, reservesize((iz)1<<30));
+        if (!g->vermem) return;
+        g->verarena = newarena(g->vermem);
+    }
+    // Only what verify.log gained since the last view, unless it was
+    // replaced: it gets a record for every file placed or verified
+    if (!readverified(g->app, &g->verarena, g->frame, &g->verlog)) {
+        g->verarena = newarena(g->vermem);
+        g->verlog   = {};
+        readverified(g->app, &g->verarena, g->frame, &g->verlog);
+    }
+
     Arena  a  = newarena(g->viewmem);  // the last view's memory, again
     Marks *mk = alloc<Marks>(&a);
     mk->ignored  = ignoremarks(&g->config, &a);
-    mk->verified = loadverified(g->app, &a);
+    mk->verified = g->verlog.map;
     if (g->q) {
         mk->owned   = queuemarks(g->q, &a);
         g->qchanges = g->q->changes;

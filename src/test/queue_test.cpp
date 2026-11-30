@@ -456,6 +456,65 @@ static void test_bytesleft(Test *t)
     expect(t, "left queued", istr(&a, bytesleft({its, 3, 3})), "160");
 }
 
+// verify.log read incrementally: only appended whole lines, the latest
+// record per file, and a replaced log noticed.
+static Str vlookup(Arena *a, VerifyLog *v, Str rel)
+{
+    Verified *f = upsert(&v->map, verifykey(a, "F:/gog", rel, 10, 5), 0);
+    if (!f) return "none";
+    return concat(a, concat(a, takehead(f->md5, 1), "@"), istr(a, f->t));
+}
+
+static void test_verifylog(Test *t)
+{
+    Arena  a       = t->perm;
+    App   *app     = newapp(&a);
+    Str    path    = concat(&a, app->datadir, "/verify.log");
+    Arena  perm    = carve(&a, 1<<20);
+    Arena  scratch = carve(&a, VERIFY_ROOM);
+    Str    rec[]   = {
+        R"({"root":"F:/gog","path":"a/x.exe","md5":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":10,"mtime":5,"t":1})" "\n",
+        R"({"root":"F:/gog","path":"A/X.exe","md5":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","size":10,"mtime":5,"t":2})" "\n",
+        R"({"root":"F:/gog","path":"b/y.exe","md5":"cccccccccccccccccccccccccccccccc","size":10,"mtime":5,"t":3})" "\n",
+        R"({"root":"F:/gog","path":"c/z.exe","md5":"dddddddddddddddddddddddddddddddd","size":10,"mtime":5,"t":4})",
+    };
+    VerifyLog v = {};
+    expect(t, "verifylog missing", istr(&a, readverified(app, &perm, scratch, &v)), "1");
+    expect(t, "verifylog missing map", vlookup(&a, &v, "a/x.exe"), "none");
+
+    Str text = rec[0];
+    vput(app->os, path, text);
+    expect(t, "verifylog first", istr(&a, readverified(app, &perm, scratch, &v)), "1");
+    expect(t, "verifylog first x", vlookup(&a, &v, "a/x.exe"), "a@1");
+    byte *mark = perm.beg;
+
+    // The same file again, another, and a line still being written
+    text = concat(&a, concat(&a, concat(&a, text, rec[1]), rec[2]), rec[3]);
+    vput(app->os, path, text);
+    expect(t, "verifylog tail", istr(&a, readverified(app, &perm, scratch, &v)), "1");
+    expect(t, "verifylog tail x", vlookup(&a, &v, "a/x.exe"), "b@2");
+    expect(t, "verifylog tail y", vlookup(&a, &v, "b/y.exe"), "c@3");
+    expect(t, "verifylog tail partial", vlookup(&a, &v, "c/z.exe"), "none");
+    expect(t, "verifylog tail offset", istr(&a, v.offset), istr(&a, text.len - rec[3].len));
+    iz grew = perm.beg - mark;
+    expect(t, "verifylog tail kept", istr(&a, grew>0 && grew<1024), "1");  // y only
+
+    text = concat(&a, text, "\n");
+    vput(app->os, path, text);
+    expect(t, "verifylog done", istr(&a, readverified(app, &perm, scratch, &v)), "1");
+    expect(t, "verifylog done z", vlookup(&a, &v, "c/z.exe"), "d@4");
+    expect(t, "verifylog done offset", istr(&a, v.offset), istr(&a, text.len));
+
+    // Replaced by a shorter log: read again from the start
+    vput(app->os, path, rec[2]);
+    expect(t, "verifylog replaced", istr(&a, readverified(app, &perm, scratch, &v)), "0");
+    perm = carve(&a, 1<<20);
+    v    = {};
+    expect(t, "verifylog reread", istr(&a, readverified(app, &perm, scratch, &v)), "1");
+    expect(t, "verifylog reread x", vlookup(&a, &v, "a/x.exe"), "none");
+    expect(t, "verifylog reread y", vlookup(&a, &v, "b/y.exe"), "c@3");
+}
+
 static void test_queue(Test *t)
 {
     // Beta is missing: queued, fetched, read back, placed, recorded
@@ -1259,4 +1318,5 @@ static void test_queue(Test *t)
         qstop(w);
     }
     test_adopt(t);
+    test_verifylog(t);
 }

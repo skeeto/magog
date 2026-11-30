@@ -2002,29 +2002,89 @@ static Map<b32> *ignoremarks(Config *c, Arena *perm)
     return r;
 }
 
-// Every file's latest Verify, from verify.log. Its garbage goes in perm.
+// verify.log as read so far: every file's latest Verify. Zero is empty.
+// The log only grows, so a reader keeps this and reads only what was
+// appended since (readverified).
+struct VerifyLog {
+    Map<Verified> *map;
+    FileId         id;      // the file read, to notice a replacement
+    i64            offset;  // bytes read: whole lines only
+};
+
+enum : iz {
+    VERIFY_PIECE = (iz)4 << 20,  // verify.log read at a time
+    VERIFY_ROOM  = (iz)5 << 20,  // scratch readverified needs
+};
+
+// Bring v up to date with what verify.log gained since. Only new keys
+// and their MD5s go in perm, about 300 bytes per file, and the rest in
+// scratch, which needs VERIFY_ROOM. Returns 0, having read nothing, if
+// the log is no longer the one v describes (replaced, or shorter): then
+// read again from a zero VerifyLog in an emptied arena.
+static b32 readverified(App *app, Arena *perm, Arena scratch, VerifyLog *v)
+{
+    Os    *os   = app->os;
+    Str    path = concat(&scratch, app->datadir, "/verify.log");
+    FileId id   = os_fileid(os, scratch, path);
+    if (!id.ok) {
+        return !v->offset;  // missing: nothing logged yet, or removed
+    } else if (v->offset && (!sameid(id, v->id) || id.size<v->offset)) {
+        return 0;
+    }
+    v->id = id;
+    while (v->offset < id.size) {
+        Arena t     = scratch;
+        Str   piece = os_readat(os, &t, path, v->offset, VERIFY_PIECE);
+        if (!piece.len) {
+            break;  // unreadable: try again at the next update
+        }
+        iz used = piece.len;
+        for (; used>0 && piece[used-1]!='\n'; used--) {}
+        if (!used) {
+            if (piece.len < VERIFY_PIECE) {
+                break;  // a line still being written
+            }
+            used = piece.len;  // one absurdly long line: skipped
+        }
+        v->offset += used;
+        for (Str rest = takehead(piece, used); rest.len;) {
+            Cut c = cut(rest, '\n');
+            rest  = c.tail;
+            Arena   lt = t;
+            if (!fits(&lt, 64*c.head.len + ((iz)1<<13))) {  // its Json nodes
+                continue;
+            }
+            JsonDoc d = jsonparse(&lt, c.head);
+            if (!d.ok || d.root->type!=JSON_OBJECT) {
+                continue;
+            }
+            Str root  = jsonstr(jsonget(d.root, "root"));
+            Str rel   = jsonstr(jsonget(d.root, "path"));
+            Str md5   = jsonstr(jsonget(d.root, "md5"));
+            i64 size  = jsonint(jsonget(d.root, "size"), -1);
+            i64 mtime = jsonint(jsonget(d.root, "mtime"), 0);
+            if (!root.len || !rel.len || md5.len!=32 || size<0) {
+                continue;
+            }
+            Str       key = verifykey(&lt, root, rel, size, mtime);
+            Verified *f   = upsert(&v->map, key, 0);
+            if (!f) {
+                f      = upsert(&v->map, clone(perm, key), perm);
+                f->md5 = clone(perm, md5);  // decoded in scratch if escaped
+            } else {
+                copybytes(f->md5.data, md5.data, 32);
+            }
+            f->t = jsonint(jsonget(d.root, "t"), 0);
+        }
+    }
+    return 1;
+}
+
+// Every file's latest Verify, from verify.log, read whole.
 static Map<Verified> *loadverified(App *app, Arena *perm)
 {
-    Map<Verified> *r   = 0;
-    Str            src = os_read(app->os, perm, concat(perm, app->datadir, "/verify.log"), (iz)1<<28);
-    for (Str rest = src; rest.len;) {
-        Cut c = cut(rest, '\n');
-        rest  = c.tail;
-        JsonDoc d = jsonparse(perm, c.head);
-        if (!d.ok || d.root->type!=JSON_OBJECT) {
-            continue;
-        }
-        Str root  = jsonstr(jsonget(d.root, "root"));
-        Str path  = jsonstr(jsonget(d.root, "path"));
-        Str md5   = jsonstr(jsonget(d.root, "md5"));
-        i64 size  = jsonint(jsonget(d.root, "size"), -1);
-        i64 mtime = jsonint(jsonget(d.root, "mtime"), 0);
-        if (!root.len || !path.len || md5.len!=32 || size<0) {
-            continue;
-        }
-        Verified *v = upsert(&r, verifykey(perm, root, path, size, mtime), perm);
-        v->md5 = md5;
-        v->t   = jsonint(jsonget(d.root, "t"), 0);
-    }
-    return r;
+    VerifyLog v       = {};
+    Arena     scratch = carve(perm, VERIFY_ROOM);
+    readverified(app, perm, scratch, &v);
+    return v.map;
 }
