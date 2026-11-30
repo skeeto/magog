@@ -1981,8 +1981,29 @@ static Slice<i32> actionsets(Gui *g, Arena *a, Slice<i32> games)
     return r;
 }
 
-// What queueing these sets would do, as the confirmation lists it.
-static ConfirmPlan *planconfirm(Gui *g, Arena *a, Slice<i32> sets, b32 anyfile)
+// What dropqueued reads of a planned item, in a: its state and folder,
+// and each member's name, size and MD5. The rest stays in scratch.
+static Item plannedcopy(Arena *a, Item *it)
+{
+    Item r   = {};
+    r.state  = it->state;
+    r.folder = clone(a, it->folder);
+    iz n     = it->members.len;
+    r.members = {alloc<Member>(a, n), n, n};
+    for (iz k = 0; k < n; k++) {
+        Rec *from = &it->members[k].rec;
+        Rec *to   = &r.members[k].rec;
+        to->file  = clone(a, from->file);
+        to->bytes = from->bytes;
+        to->md5   = clone(a, from->md5);
+    }
+    return r;
+}
+
+// What queueing these sets would do, as the confirmation lists it. Each
+// set is planned in scratch, and only what the plan keeps goes into a,
+// so a large confirmation costs about a kilobyte per set.
+static ConfirmPlan *planconfirm(Gui *g, Arena *a, Arena scratch, Slice<i32> sets, b32 anyfile)
 {
     ConfirmPlan *p      = alloc<ConfirmPlan>(a);
     View        *v      = &g->view;
@@ -1992,7 +2013,12 @@ static ConfirmPlan *planconfirm(Gui *g, Arena *a, Slice<i32> sets, b32 anyfile)
     i32          added  = 0;  // new items: queueadd numbers only these
     Slice<Item>  planned = {};  // queueadd sees each before the next
     for (iz i = 0; i < sets.len; i++) {
-        Item it = planitem(a, g->fs, v, sets[i], anyfile, 0, now, &p->sum, g->q->next+added, budget);
+        Arena t     = scratch;
+        u8   *prior = p->sum.longest.data;
+        Item  it    = planitem(&t, g->fs, v, sets[i], anyfile, 0, now, &p->sum, g->q->next+added, budget);
+        if (p->sum.longest.data != prior) {
+            p->sum.longest = clone(a, p->sum.longest);
+        }
         FileSet *s = &lib->sets[sets[i]];
         i64      id = lib->games[s->game].id;
         Item    *have = finditem(g->q, id, s->key, 0);
@@ -2006,13 +2032,13 @@ static ConfirmPlan *planconfirm(Gui *g, Arena *a, Slice<i32> sets, b32 anyfile)
                             " \xe2\x80\xba ", concat(a, it.setkey, "  resume"))));
             continue;
         } else if (have || (done && sameasdone(done, &it)) ||
-                   !dropqueued(g->q, a, &it, planned)) {
+                   !dropqueued(g->q, &t, &it, planned)) {
             p->sum.queued++;  // queueadd skips it
             continue;
         }
         p->items++;
         added++;
-        planned = push(a, planned, it);
+        planned = push(a, planned, plannedcopy(a, &it));
         if (it.state == I_BLOCKED) {
             // Queued, but waiting on the user: nothing fetched for now
             p->sum.blocked++;
@@ -2030,7 +2056,7 @@ static ConfirmPlan *planconfirm(Gui *g, Arena *a, Slice<i32> sets, b32 anyfile)
                 }
             }
             b32 moves = !m->check && fs && (fs->status==FILE_OK || fs->status==FILE_SIZE);
-            Buf l(a);
+            Buf l(&t, 256);
             print(&l, it.title);
             print(&l, " \xe2\x80\xba ");
             print(&l, m->rec.file);
@@ -2049,7 +2075,7 @@ static ConfirmPlan *planconfirm(Gui *g, Arena *a, Slice<i32> sets, b32 anyfile)
                 p->moving++;
                 p->moved += fs->size;
             }
-            p->lines = push(a, p->lines, finish(&l));
+            p->lines = push(a, p->lines, clone(a, finish(&l)));
         }
     }
     return p;
@@ -2072,7 +2098,7 @@ static void openconfirm(Gui *g, Slice<i32> sets, b32 anyfile)
     g->confirmany  = anyfile;
     g->confirmlib  = g->libsnap;
     g->confirmq    = g->q;
-    g->plan        = planconfirm(g, &a, r, anyfile);
+    g->plan        = planconfirm(g, &a, g->frame, r, anyfile);  // sets copied
     Arena t = g->frame;
     g->freebytes   = g->rooterr.len ? -1 : os_diskfree(g->os, t, g->root);
     g->plan->owed  = queueowed(g->q);

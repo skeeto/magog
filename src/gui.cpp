@@ -1596,7 +1596,7 @@ static i32 gui_main(App *app, Arena a, Slice<Str> args)
         return 1;
     }
     mailnotify(g->engine->mail, mailnotified, g);
-    g->actmem = os_reserve(g->os, (iz)64<<20);
+    g->actmem = os_reserve(g->os, reservesize((iz)1<<30));  // 64 MiB on i686
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
