@@ -213,7 +213,9 @@ static Str qmd5(QWorld *w, Arena *a, Str path)
 {
     Arena t = *a;
     Str   d = os_read(w->os, &t, path, (iz)64<<20);
-    return d.data ? clone(a, md5hex(&t, md5(d))) : Str{"missing"};
+    if (!d.data) return "missing";
+    Md5Sum h = md5(d);  // before a allocates over d
+    return md5hex(a, h);
 }
 
 // Galaxy's partial of Beta, as Galaxy leaves one: allocated at full

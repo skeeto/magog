@@ -9,8 +9,10 @@ static Str ratiostr(Arena *a, f64 r)
     return finish(&b);
 }
 
-static void checkpair(Test *t, Arena a, Str what, u32 fg, u32 bg, f64 min)
+// Takes the arena by address: its callers build what in the same arena.
+static void checkpair(Test *t, Arena *perm, Str what, u32 fg, u32 bg, f64 min)
 {
+    Arena a = *perm;
     f64 r = contrast(fg, bg);
     t->run++;
     if (r < min) {
@@ -40,32 +42,32 @@ static void test_theme(Test *t)
         Str gnames[]  = {"panel", "stripe", "selrow", "hover", "xfer"};
         for (i32 g = 0; g < countof(grounds); g++) {
             Str on = concat(&a, name, concat(&a, " on ", gnames[g]));
-            checkpair(t, a, concat(&a, "text", on), c->text, grounds[g], 4.5);
-            checkpair(t, a, concat(&a, "dim", on), c->dim, grounds[g], 4.5);
-            checkpair(t, a, concat(&a, "accent", on), c->accent, grounds[g], 3);
-            checkpair(t, a, concat(&a, "checkborder", on), c->checkborder, grounds[g], 3);
+            checkpair(t, &a, concat(&a, "text", on), c->text, grounds[g], 4.5);
+            checkpair(t, &a, concat(&a, "dim", on), c->dim, grounds[g], 4.5);
+            checkpair(t, &a, concat(&a, "accent", on), c->accent, grounds[g], 3);
+            checkpair(t, &a, concat(&a, "checkborder", on), c->checkborder, grounds[g], 3);
         }
-        checkpair(t, a, concat(&a, name, "text on frame"), c->text, c->frame, 4.5);
-        checkpair(t, a, concat(&a, name, "text on button"), c->text, c->btn, 4.5);
-        checkpair(t, a, concat(&a, name, "text on button hover"), c->text, c->btnhover, 4.5);
+        checkpair(t, &a, concat(&a, name, "text on frame"), c->text, c->frame, 4.5);
+        checkpair(t, &a, concat(&a, name, "text on button"), c->text, c->btn, 4.5);
+        checkpair(t, &a, concat(&a, name, "text on button hover"), c->text, c->btnhover, 4.5);
         u32 prim[] = {c->primary, c->primaryhover, c->primarypress};
         for (i32 i = 0; i < countof(prim); i++) {
-            checkpair(t, a, concat(&a, name, "primary text"), c->primarytext, prim[i], 4.5);
+            checkpair(t, &a, concat(&a, name, "primary text"), c->primarytext, prim[i], 4.5);
         }
         for (i32 i = 0; i < TONE_COUNT; i++) {
             Str tone = concat(&a, name, concat(&a, "tone ", istr(&a, i)));
-            checkpair(t, a, concat(&a, tone, " on its pill"), c->tone[i], c->pill[i], 4.5);
-            checkpair(t, a, concat(&a, tone, " on panel"), c->tone[i], c->panel, 4.5);
-            checkpair(t, a, concat(&a, tone, " on stripe"), c->tone[i], c->stripe, 4.5);
+            checkpair(t, &a, concat(&a, tone, " on its pill"), c->tone[i], c->pill[i], 4.5);
+            checkpair(t, &a, concat(&a, tone, " on panel"), c->tone[i], c->panel, 4.5);
+            checkpair(t, &a, concat(&a, tone, " on stripe"), c->tone[i], c->stripe, 4.5);
         }
-        checkpair(t, a, concat(&a, name, "bar fill on track"), c->barfill, c->bartrack, 3);
-        checkpair(t, a, concat(&a, name, "bar paused on track"), c->barpaused, c->bartrack, 3);
-        checkpair(t, a, concat(&a, name, "bar label on fill"), c->barlabelfill, c->barfill, 4.5);
-        checkpair(t, a, concat(&a, name, "bar label on paused"), c->barlabelfill, c->barpaused, 3);
-        checkpair(t, a, concat(&a, name, "bar label on track"), c->barlabeltrack, c->bartrack, 4.5);
+        checkpair(t, &a, concat(&a, name, "bar fill on track"), c->barfill, c->bartrack, 3);
+        checkpair(t, &a, concat(&a, name, "bar paused on track"), c->barpaused, c->bartrack, 3);
+        checkpair(t, &a, concat(&a, name, "bar label on fill"), c->barlabelfill, c->barfill, 4.5);
+        checkpair(t, &a, concat(&a, name, "bar label on paused"), c->barlabelfill, c->barpaused, 3);
+        checkpair(t, &a, concat(&a, name, "bar label on track"), c->barlabeltrack, c->bartrack, 4.5);
     }
     for (i32 i = 0; i < countof(icontints); i++) {
-        checkpair(t, a, concat(&a, "white on icon tint ", istr(&a, i)), rgb(0xffffff), icontints[i], 4.5);
+        checkpair(t, &a, concat(&a, "white on icon tint ", istr(&a, i)), rgb(0xffffff), icontints[i], 4.5);
     }
 
     expect(t, "theme.parse", istr(&a, parsetheme("dark")), istr(&a, THEME_DARK));

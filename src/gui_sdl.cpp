@@ -1017,7 +1017,9 @@ static char *fileurl(Arena *a, Str path)
 
 static b32 os_guireveal(Os *os, Arena scratch, Str dir)
 {
-    return os_openurl(os, scratch, fromcstr(fileurl(&scratch, dir)));
+    // Sequenced: the URL must be in scratch before scratch is copied
+    Str url = fromcstr(fileurl(&scratch, dir));
+    return os_openurl(os, scratch, url);
 }
 
 // The picker's answer, on whichever thread SDL gives it: the folder, or

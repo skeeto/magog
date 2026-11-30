@@ -218,7 +218,10 @@ static void test_fsops(Test *t)
         Str    lng = finish(&b);  // placed, past 240
         Str    exe = "setup_wing_commandertm_ii_vengeance_of_the_kilrathi_35th_anniversary_edition_v1.0_(95103).exe";
         fsnewdir(fs, g);
-        b32 ok = fsmkdir(fs, a, g) && fsmkdir(fs, a, concat(&a, g, "/!Temp")) && fsmkdir(fs, a, tmp);
+        // Each path is made before the call: an argument's allocation
+        // and the by-value copy of a are unsequenced
+        Str gtemp = concat(&a, g, "/!Temp");
+        b32 ok = fsmkdir(fs, a, g) && fsmkdir(fs, a, gtemp) && fsmkdir(fs, a, tmp);
         expect(t, "fs long dirs", istr(&a, ok), "1");
         Str part = concat(&a, concat(&a, tmp, "/"), concat(&a, exe, ".magog-1m0"));
         iz  f    = fscreate(fs, a, part);
@@ -227,9 +230,11 @@ static void test_fsops(Test *t)
         if (f != -1) os_fclose(os, f);
         Str download = concat(&a, concat(&a, tmp, "/"), concat(&a, exe, ".download"));
         expect(t, "fs long temp len", istr(&a, utf16len(concat(&a, "F:/gog/", download))), "263");
+        Str tmpexe = concat(&a, concat(&a, tmp, "/"), exe);
+        Str gexe   = concat(&a, concat(&a, g, "/"), exe);
         ok = fsstage(fs, a, part, download, id) &&
-             fsstage(fs, a, download, concat(&a, concat(&a, tmp, "/"), exe), id) &&
-             fsplace(fs, a, concat(&a, concat(&a, tmp, "/"), exe), concat(&a, concat(&a, g, "/"), exe), id);
+             fsstage(fs, a, download, tmpexe, id) &&
+             fsplace(fs, a, tmpexe, gexe, id);
         expect(t, "fs long placed", istr(&a, ok), "1");
         Str lpart = concat(&a, concat(&a, tmp, "/"), concat(&a, lng, ".magog-2m0"));
         f = fscreate(fs, a, lpart);
@@ -237,10 +242,12 @@ static void test_fsops(Test *t)
         id = f!=-1 ? os_ffileid(os, f) : FileId{};
         if (f != -1) os_fclose(os, f);
         Str staged = concat(&a, concat(&a, tmp, "/"), lng);
-        ok = fsstage(fs, a, lpart, concat(&a, staged, ".download"), id) &&
-             fsstage(fs, a, concat(&a, staged, ".download"), staged, id);
+        Str sdown = concat(&a, staged, ".download");
+        ok = fsstage(fs, a, lpart, sdown, id) &&
+             fsstage(fs, a, sdown, staged, id);
         expect(t, "fs longer staged", istr(&a, ok), "1");
-        ok = fsplace(fs, a, staged, concat(&a, concat(&a, g, "/"), lng), id);
+        Str glng = concat(&a, concat(&a, g, "/"), lng);
+        ok = fsplace(fs, a, staged, glng, id);
         expect(t, "fs longer placed refused", istr(&a, ok), "0");
     }
 
