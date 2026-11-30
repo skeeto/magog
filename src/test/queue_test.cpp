@@ -555,6 +555,39 @@ static void test_queue(Test *t)
         qstop(w);
     }
 
+    // Staged, but the record of it lost: a crash between the stage and
+    // the save after it, or Galaxy finishing magog's partial in !Temp.
+    // Reconcile hashes the file, with both read-ahead pieces (review #25).
+    {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        Str body  = xbytes(&a, 31<<20, 5);
+        qfile(w, Q_BETA, "1", "beta", "setup_beta.exe", body);
+        qrestart(w, "exit@chunk:1");
+        qview(w);
+        queueadd(w->q, &w->view, qsets(w, Q_BETA), 0);
+        Jmp jb;
+        w->os->exitjmp = &jb;
+        volatile b32 crashed = 0;
+        if (!testsetjmp(jb)) {
+            qrun(w, 200);
+        } else {
+            crashed = 1;
+        }
+        w->os->exitjmp = 0;
+        expect(t, "queue lost stage crash", crashed ? Str("crashed") : Str("ran"), "crashed");
+        Str part   = "/lib/beta/!Temp/beta/setup_beta.exe.download";
+        Str staged = "/lib/beta/!Temp/beta/setup_beta.exe";
+        expect(t, "queue lost stage partial", vfind(w->os, part, 0) ? Str("found") : Str("missing"), "found");
+        vput(w->os, part, body);
+        expect(t, "queue lost stage move", istr(&a, os_move(w->os, a, part, staged, {})), "1");
+        qrestart(w, {});
+        qrun(w, 300);
+        expect(t, "queue lost stage done", qstates(w), "1:done(placed)");
+        expect(t, "queue lost stage file", qsame(w->os, &a, "/lib/beta/setup_beta.exe", body), "same");
+        qstop(w);
+    }
+
     // Galaxy finished magog's partial and moved it into the game folder,
     // as it did on F:/gog: after a crash (reconcile) or a pause (the next
     // read-back, or the next fetch of a partial), the file there is

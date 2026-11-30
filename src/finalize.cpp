@@ -1133,7 +1133,7 @@ static void jobreconcile(Worker *w, Arena *a, JobSpec *j, JobOut *o)
         o->err    = why;
         return;
     }
-    Arena mem = carve(a, (iz)8<<20);  // reading a file takes 4 MiB
+    Arena mem = carve(a, (iz)20<<20);  // reading a file takes two 4 MiB pieces
 
     // A plan saved before the exit is the commit point, even if the
     // queue never heard of it: its staged files may already be placed
