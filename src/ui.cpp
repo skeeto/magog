@@ -3045,7 +3045,7 @@ static void uistatus(Gui *g)
         ImGui::SameLine();
         textcolor("\xc2\xb7 magog sync is running elsewhere", g->pal->tone[TONE_AMBER]);
     }
-    if (g->scanning || g->building) {
+    if (g->scanning || g->rescan==SCAN_NOW || g->building) {
         ImGui::SameLine();
         textcolor(g->building ? Str("\xc2\xb7 Loading the library\xe2\x80\xa6")
                               : Str("\xc2\xb7 Scanning\xe2\x80\xa6"), g->pal->dim);
@@ -4240,7 +4240,7 @@ static void uiframe(Gui *g)
             } else if (g->builderr.len) {
                 textcolor(concat(&g->frame, "Could not load the library: ", g->builderr),
                           g->pal->tone[TONE_BAD]);
-            } else if (g->building || g->scanning) {
+            } else if (g->building || g->scanning || g->rescan==SCAN_NOW) {
                 textcolor(g->building ? Str("Loading the library\xe2\x80\xa6")
                                       : Str("Scanning the folder\xe2\x80\xa6"), g->pal->dim);
             } else if (g->scansnap && !g->scansnap->scan.listed) {

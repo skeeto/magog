@@ -518,7 +518,7 @@ static void trashstep(TrashTask *t)
         }
         JobSpec spec = {};
         spec.kind = JOB_LIBRARY;
-        spec.n[0] = I64MAX;  // the cache, as the sync left it
+        spec.n[0] = CACHE_ONLY;  // the cache, as the sync left it
         trashsend(t, POOL_AUX, spec);
         t->stage = TR_BUILD;
     }

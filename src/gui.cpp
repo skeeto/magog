@@ -142,6 +142,10 @@ struct Gui {
     b32        building;
     b32        compacted;  // verify.log, once per run
     b32        scanning;
+    i32        rescan;     // a scan owed: SCAN_NOW or SCAN_LATER
+    i64        scanbegan;  // ticks: when the last scan was queued
+    i64        scanend;    // ticks: when the last scan landed
+    i64        scangap;    // ticks: the least before a SCAN_LATER
     Str        builderr;
     SyncTask  *sync;
     Region    *syncmem;
@@ -673,19 +677,40 @@ static void saveini(Gui *g, Arena scratch)
 
 // The engine's outcomes, on the UI thread
 
-// A scan of the root for the newest library. Any scan still running is
-// for an older library or root, and its outcome is dropped.
+enum : i32 {
+    SCAN_LATER = 1,  // the queue placed or removed files: debounced
+    SCAN_NOW   = 2,  // a new library, root or alias
+};
+
+enum : i64 {
+    SCAN_GAP    = 5000000,   // us: the least between SCAN_LATER scans
+    SCAN_GAPMAX = 60000000,  // us: the most
+    SCAN_RETRY  = 250000,    // us: while the disk pool is full
+};
+
+// Start the owed scan of the root for the newest library, once the disk
+// pool has room; until then the request stays. A SCAN_LATER waits, while
+// the queue still works, for a gap scaled to the last scan, so placing
+// many items costs a few whole-folder scans, not one each. Once a newer
+// scan is queued, one still running is for an older library, root or
+// alias, and its outcome is dropped.
 static void swapin(Gui *, Snapshot *, Snapshot *);
-static void startscan(Gui *g)
+static void pumpscan(Gui *g)
 {
-    g->scangen++;
-    g->scanning = 0;
+    if (!g->rescan || (g->scanning && g->rescan==SCAN_LATER)) {
+        return;
+    }
     Snapshot *lib = g->nextlib ? g->nextlib : g->libsnap;
     if (!lib || !g->root.len || g->rooterr.len) {
+        g->rescan = 0;
         if (g->nextlib) {
             swapin(g, g->nextlib, 0);  // nothing to scan: the library alone
             g->nextlib = 0;
         }
+        return;
+    }
+    b32 busy = g->q && g->q->t.pending;
+    if (g->rescan==SCAN_LATER && busy && g->sched.now<g->scanend+g->scangap) {
         return;
     }
     JobSpec j = {};
@@ -694,17 +719,27 @@ static void startscan(Gui *g)
     j.s[0] = g->root;
     Arena a = g->frame;  // enqueue copies it
     j.s[3] = rootaliases(&a, &g->config, g->root);
-    j.n[3] = g->scangen;
+    j.n[3] = g->scangen + 1;
     if (enqueue(g->engine, &g->task.t, POOL_DISK, j)) {
-        g->scanning = 1;
+        g->scangen++;
+        g->scanning  = 1;
+        g->rescan    = 0;
+        g->scanbegan = g->sched.now;
     }
+}
+
+// A scan for the newest library, root or alias, as soon as it can start.
+static void startscan(Gui *g)
+{
+    g->rescan = SCAN_NOW;
+    pumpscan(g);
 }
 
 static void startbuild(Gui *g)
 {
     JobSpec j = {};
     j.kind = JOB_LIBRARY;
-    j.n[0] = I64MAX;  // the cache only: never the network
+    j.n[0] = CACHE_ONLY;  // never the network
     j.n[3] = ++g->buildgen;
     if (enqueue(g->engine, &g->task.t, POOL_AUX, j)) {
         g->building = 1;
@@ -882,7 +917,7 @@ static void pumpqueue(Gui *g)
         if (done>g->qdone || q->removed!=g->qremoved) {
             // Placed files, or removed partials: the folder changed
             g->qremoved = q->removed;
-            startscan(g);
+            g->rescan   = g->rescan ? g->rescan : SCAN_LATER;
             Arena a = g->frame;
             g->freebytes = os_diskfree(g->os, a, g->root);
         }
@@ -998,19 +1033,21 @@ static void guidone(Task *t, JobDone *d)
             break;
         }
         release(g->nextlib);
-        g->nextlib = o->snap;
+        g->nextlib = o->snap;  // swapped in with its scan
         startscan(g);
-        if (!g->scanning) {
-            swapin(g, g->nextlib, 0);
-            g->nextlib = 0;
-        }
         break;
     case JOB_SCAN:
-        if (o->n[3] != g->scangen) {
-            release(o->snap);
+        if (o->n[3]!=g->scangen || g->rescan==SCAN_NOW) {
+            release(o->snap);  // superseded, or about to be
+            g->scanning = o->n[3]==g->scangen ? 0 : g->scanning;
+            pumpscan(g);
             break;
         }
         g->scanning = 0;
+        g->scanend  = g->sched.now;
+        g->scangap  = 4*(g->scanend - g->scanbegan);
+        g->scangap  = g->scangap<SCAN_GAP ? SCAN_GAP : g->scangap;
+        g->scangap  = g->scangap>SCAN_GAPMAX ? SCAN_GAPMAX : g->scangap;
         if (o->snap) {
             swapin(g, g->nextlib, o->snap);
             g->nextlib = 0;
@@ -1092,6 +1129,7 @@ static void gui_wake(Gui *g)
     }
     while (enginepump(g->engine, 0)) {}
     pumpqueue(g);
+    pumpscan(g);
     pumptrash(g);
     if (g->sync && g->sync->t.finished) {
         syncended(g);
@@ -1426,6 +1464,7 @@ static void gui_frame(Gui *g)
 
     // The progress tick: what a sync or a download shows changes only here
     pumpqueue(g);
+    pumpscan(g);
     pumptrash(g);
     pumpalias(g);
     i64 period = g->focused ? TICK_FOCUSED : TICK_UNFOCUSED;
@@ -1483,6 +1522,11 @@ static void gui_frame(Gui *g)
     }
     if (g->aliaswait && !g->scanning) {
         schedat(s, g->aliasretry + ALIAS_RETRY, DUE_APP);
+    }
+    if (g->rescan == SCAN_NOW) {
+        schedat(s, s->now + SCAN_RETRY, DUE_APP);  // the disk pool was full
+    } else if (g->rescan==SCAN_LATER && !g->scanning) {
+        schedat(s, g->scanend + g->scangap, DUE_APP);
     }
     if (g->watching) {
         schedat(s, g->watchuntil, DUE_APP);
