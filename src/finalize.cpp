@@ -1191,11 +1191,17 @@ static void jobreconcile(Worker *w, Arena *a, JobSpec *j, JobOut *o)
             // before it was staged, so only its MD5 is missing
             Checksum xml = loadxml(app, &t, r->md5);
             Hashed   h   = hashfile(w, &t, rootpath(&t, &fs, staged), xml.valid ? &xml : 0, 0);
-            if (h.ok && !h.nbad && (!r->md5.len || equalfold(h.md5, r->md5))) {
+            if (!h.ok) {
+                // Unknown, not wrong: keep the record and look again later
+                Str why   = concat(a, r->file, ": ");
+                o->status = OUT_HELD;
+                o->err    = concat(a, why, h.err);
+                return;
+            } else if (!h.nbad && (!r->md5.len || equalfold(h.md5, r->md5))) {
                 r->staged = r->part;
                 r->gotmd5 = clone(a, h.md5);
                 hasstaged = 1;
-            } else if (h.ok && !r->adopted) {
+            } else if (!r->adopted) {
                 fsdrop(&fs, t, staged, r->part);
             }
         }

@@ -1157,6 +1157,15 @@ static void reconciledone(QueueTask *q, Item *it, JobDone *d)
     if (d->out.status == OUT_GALAXY) {
         galaxyhold(q, it, d->out.err);  // reconciled once it may write
         return;
+    } else if (d->out.stopped) {
+        return;  // its records untouched: reconciled next run
+    } else if (d->out.status == OUT_HELD) {
+        // A staged file could not be read through: reconciled later
+        it->unheld   = it->state==I_HELD ? it->unheld : it->state;
+        it->state    = I_HELD;
+        it->heldtill = os_time(q->app->os) + NET_PROBE;
+        it->why      = clone(&q->mem, d->out.err);
+        return;
     }
     it->reconcile = 0;
     Arena scratch = qscratch(q);

@@ -805,6 +805,42 @@ static void test_queue(Test *t)
         qstop(w);
     }
 
+    // The same, but the staged file can't be read while reconciling (held
+    // by another program): the record stays, and the item waits rather
+    // than forgetting its own file and fetching it again (review #80)
+    {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        Str body  = xbytes(&a, 31<<20, 5);
+        qfile(w, Q_BETA, "1", "beta", "setup_beta.exe", body);
+        qrestart(w, "exit@chunk:1");
+        qview(w);
+        queueadd(w->q, &w->view, qsets(w, Q_BETA), 0);
+        Jmp jb;
+        w->os->exitjmp = &jb;
+        volatile b32 crashed = 0;
+        if (!testsetjmp(jb)) {
+            qrun(w, 200);
+        } else {
+            crashed = 1;
+        }
+        w->os->exitjmp = 0;
+        expect(t, "queue unread stage crash", crashed ? Str("crashed") : Str("ran"), "crashed");
+        Str part   = "/lib/beta/!Temp/beta/setup_beta.exe.download";
+        Str staged = "/lib/beta/!Temp/beta/setup_beta.exe";
+        vput(w->os, part, body);
+        expect(t, "queue unread stage move", istr(&a, os_move(w->os, a, part, staged, {})), "1");
+        iz lock = os_lockfile(w->os, a, staged);
+        qrestart(w, {});
+        qsettle(w);
+        expect(t, "queue unread stage held", qstates(w), "1:held(todo) why=setup_beta.exe: could not open it");
+        os_fclose(w->os, lock);
+        qrun(w, 300);
+        expect(t, "queue unread stage done", qstates(w), "1:done(placed)");
+        expect(t, "queue unread stage file", qsame(w->os, &a, "/lib/beta/setup_beta.exe", body), "same");
+        qstop(w);
+    }
+
     // Galaxy finished magog's partial and moved it into the game folder,
     // as it did on F:/gog: after a crash (reconcile) or a pause (the next
     // read-back, or the next fetch of a partial), the file there is
