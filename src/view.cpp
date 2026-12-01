@@ -245,7 +245,7 @@ struct GameView {
     i64 newbytes;
     i32 nwanted;
     b32 haslocal;         // a wanted file is present, at least partly
-    i32 nold;
+    i32 nold;             // old files, including those in old/<date>/
     // The second line of an updated game: yours, then GOG's
     i64 yours;            // newest file date of what it replaces, or 0
     Str gogversion;
@@ -548,7 +548,7 @@ static View computeview(Arena *perm, Library *lib, Scan *scan, ViewFilter *flt,
             }
         }
         gv->yours = yours;
-        gv->nold  = (i32)gs->old.len;
+        gv->nold  = (i32)(gs->old.len + gs->archived.len);
 
         if (!flt->showignored && gameignored(mk, *perm, g)) {
             continue;
@@ -629,7 +629,10 @@ static View computeview(Arena *perm, Library *lib, Scan *scan, ViewFilter *flt,
     for (iz i = 0; i < arch.len; i++)  r.old = push(perm, r.old, arch[i]);
     for (iz i = 0; i < only.len; i++)  r.old = push(perm, r.old, only[i]);
     for (iz i = 0; i < maybe.len; i++) r.old = push(perm, r.old, maybe[i]);
-    r.counts[VIEW_OLD] = (i32)r.old.len;
+    // Count only what the view lists: not the files of an ignored game
+    for (iz i = 0; i < r.old.len; i++) {
+        r.counts[VIEW_OLD] += (r.games[r.old[i].game].views>>VIEW_OLD) & 1;
+    }
     return r;
 }
 

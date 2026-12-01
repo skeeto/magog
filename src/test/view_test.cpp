@@ -196,6 +196,8 @@ static void test_view(Test *t)
     vput(os, "/lib/zeta/setup_zeta.exe", nbytes(&a, 40));
     vput(os, "/lib/zeta/setup_zeta_0.9.exe", nbytes(&a, 39));
     vput(os, "/lib/eta/setup_eta_de.exe", nbytes(&a, 5));
+    // A game whose only old file is one magog archived
+    vput(os, "/lib/eta/old/2019-05-30/setup_eta_de.exe", nbytes(&a, 4));
     vput(os, "/lib/theta/!Temp/theta/setup_theta.exe.download", nbytes(&a, 30));
     VFile *sparse = vput(os, "/lib/iota/setup_iota.exe", nbytes(&a, 10));
     sparse->node->sparse = 1;
@@ -217,7 +219,7 @@ static void test_view(Test *t)
     expect(t, "view.cat.eta.fallback", catcodes(&a, &v, 6), "OK,-");
     expect(t, "view.cat.theta", catcodes(&a, &v, 7), "In Galaxy");
     expect(t, "view.cat.iota", catcodes(&a, &v, 8), "Suspect");
-    expect(t, "view.counts", countstr(&a, &v), "4 3 2 10 2");
+    expect(t, "view.counts", countstr(&a, &v), "4 3 2 10 3");
 
     Slice<i32> upd = viewgames(&a, &v, VIEW_UPDATES, "", SORT_TITLE, 0);
     expect(t, "view.updates", gamelist(&a, &v, upd), "alpha eps gamma theta");
@@ -256,13 +258,14 @@ static void test_view(Test *t)
     // Old files: Superseded first, then Only copy, then strays
     Slice<i32> oldg = viewgames(&a, &v, VIEW_OLD, "", SORT_TITLE, 0);
     Slice<Row> oldr = viewrows(&a, &v, VIEW_OLD, oldg, expandall, 0, SORT_TITLE, 0);
-    expect(t, "view.old.rows", rowstr(&a, &v, oldr), "H O H O H X");
+    expect(t, "view.old.rows", rowstr(&a, &v, oldr), "H O H O H O H X");
+    expect(t, "view.old.count", istr(&a, v.counts[VIEW_OLD]), "3");
     expect(t, "view.old.heads", concat(&a, istr(&a, oldr[0].index), concat(&a, ",",
-           concat(&a, istr(&a, oldr[2].index), concat(&a, ",", istr(&a, oldr[4].index))))), "0,1,4");
+           concat(&a, istr(&a, oldr[2].index), concat(&a, ",", istr(&a, oldr[4].index))))), "0,3,1");
     expect(t, "view.old.first", lib.games[oldr[1].game].slug, "zeta");
     expect(t, "view.old.kinds", concat(&a, oldnames[v.old[0].kind],
                                        concat(&a, ",", oldnames[v.old[1].kind])),
-           "Superseded,Only copy");
+           "Superseded,Replaced");
 
     // Pills and the second line
     expect(t, "view.pill.alpha", gamepill(&a, &v, 0).text, "Update \xc2\xb7 1 set");
@@ -301,7 +304,7 @@ static void test_view(Test *t)
     ViewFilter f2 = flt;
     f2.hidden = 0;
     View v2 = computeview(&a, &lib, &s, &f2);
-    expect(t, "view.counts.nohidden", countstr(&a, &v2), "4 2 2 9 2");
+    expect(t, "view.counts.nohidden", countstr(&a, &v2), "4 2 2 9 3");
     ViewFilter f3 = flt;
     f3.patches       = 1;
     f3.os[OS_LINUX]  = 1;
@@ -312,7 +315,7 @@ static void test_view(Test *t)
     f4.langs = {};
     View v4 = computeview(&a, &lib, &s, &f4);
     expect(t, "view.cat.eta.all", catcodes(&a, &v4, 6), "OK,New");
-    expect(t, "view.counts.alllangs", countstr(&a, &v4), "4 4 1 10 2");
+    expect(t, "view.counts.alllangs", countstr(&a, &v4), "4 4 1 10 3");
 }
 
 // DLCs beside old base installers stay New, a complete DLC set doesn't
