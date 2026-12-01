@@ -166,6 +166,10 @@ static i32 cmdlogin(App *app, Arena scratch, Slice<Str> args)
                 print(app->err, "magog: gave up waiting for the sign-in address\n");
                 return 1;
             }
+            if (os_interrupted(app->os)) {
+                print(app->err, "magog: interrupted\n");
+                return 1;
+            }
             os_sleep(app->os, 250);
             u32 now = os_clipseq(app->os);
             if (now != seq) {
@@ -258,8 +262,21 @@ static i32 cmdsync(App *app, Arena scratch, Opts *o)
     Config    cfg   = loadconfig(app, &scratch);
     b32       names = o->names || cfg.names;
     SyncTask *s     = startsync(e, &scratch, app->err, &o->filter, o->force, names);
-    runtask(e, &s->t);
-    enginequit(e, scratch);
+    while (!s->t.finished) {
+        if (os_interrupted(app->os)) {
+            s->stop = 1;
+            break;
+        }
+        enginepump(e, 100);
+    }
+    enginequit(e, scratch);  // what is still out ends the sync
+    if (s->stop) {
+        if (!s->t.finished) {
+            syncfinish(s, 1);  // nothing was out
+        }
+        print(app->err, "magog: sync interrupted\n");
+        flush(app->err);
+    }
     os_fclose(app->os, lock);
     return s->status;
 }

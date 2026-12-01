@@ -78,6 +78,7 @@ struct SyncTask {
     Filter    *filter;
     i64        maxage;
     b32        force;
+    b32        stop;      // interrupted: what is still out ends it quietly
     b32        names;     // name every file, for the name index
     i32        stage;
     i32        status;    // the exit status, once finished
@@ -733,6 +734,15 @@ static void syncdone(Task *t, JobDone *d)
     SyncTask *s   = (SyncTask *)t;
     JobOut   *o   = &d->out;
     i64       tag = o->n[3];
+    if (s->stop) {
+        if (d->kind==JOB_LISTED || d->kind==JOB_LIBRARY) {
+            release(o->snap);
+        }
+        if (!t->pending && s->stage!=SYNC_DONE) {
+            syncfinish(s, 1);
+        }
+        return;
+    }
     switch (d->kind) {
     case JOB_IMPORT:
         break;

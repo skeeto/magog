@@ -827,16 +827,23 @@ static i32 cmdqueue(App *app, Arena scratch, Opts *o)
             // Only the removal runs (and reconciling): discarding its files
             b32 was = q->paused;
             q->paused = 1;
+            b32 stopped = 0;
             for (;;) {
                 queuefeed(q);
                 Item *it = itembyid(q, id.val);
                 if (!it ? !q->sweep : (!it->removing && !q->t.pending)) {
                     break;  // gone and its folders swept, or blocked saying why
+                } else if (os_interrupted(app->os)) {
+                    stopped = 1;  // e.g. held while Galaxy has the folder
+                    break;
                 }
                 enginepump(s->e, 100);
             }
             Item *it = itembyid(q, id.val);
-            if (it) {
+            if (stopped) {
+                complain(app, "interrupted: item ", o->args[1], " is not yet removed");
+                r = 1;
+            } else if (it) {
                 complain(app, "item ", o->args[1], concat(&scratch, " was not removed: ", it->why));
                 r = 1;
             }
@@ -1158,17 +1165,10 @@ static i32 cmdverify(App *app, Arena scratch, Opts *o)
     i32        n   = 0;
     i64        bytes = 0;
     for (iz i = 0; i < p.files.len; i++) {
-        i32        fi = p.files[i];
-        LibFile   *f  = &lib->files[fi];
-        FileState *fs = v->scan->files + fi;
-        if (fs->status!=FILE_OK && fs->status!=FILE_SIZE) {
-            continue;
-        }
-        n++;
-        bytes += fs->size;
-        Str rel = filerel(&scratch, lib, v->scan, fi);
-        while (!queueverify(q, rel, f->md5, lib->games[f->game].title)) {
-            enginepump(s->e, 100);  // BULK's queue is full
+        FileState *fs = v->scan->files + p.files[i];
+        if (fs->status==FILE_OK || fs->status==FILE_SIZE) {
+            n++;
+            bytes += fs->size;
         }
     }
     print(out, "==> Verifying ");
@@ -1177,9 +1177,29 @@ static i32 cmdverify(App *app, Arena scratch, Opts *o)
     printsize(out, bytes);
     print(out, ")\n");
     flush(out);
+
+    // Queue as BULK takes them, and report each as it finishes
     i32 shown = 0, bad = 0;
-    while (shown < q->verifies.len) {
+    iz  next  = 0;
+    for (;;) {
         if (os_interrupted(app->os)) {
+            complain(app, "interrupted");
+            break;
+        }
+        for (; next < p.files.len; next++) {
+            i32        fi = p.files[next];
+            LibFile   *f  = &lib->files[fi];
+            FileState *fs = v->scan->files + fi;
+            if (fs->status!=FILE_OK && fs->status!=FILE_SIZE) {
+                continue;
+            }
+            Arena t   = scratch;
+            Str   rel = filerel(&t, lib, v->scan, fi);
+            if (!queueverify(q, rel, f->md5, lib->games[f->game].title)) {
+                break;  // BULK's queue is full
+            }
+        }
+        if (next==p.files.len && shown==q->verifies.len) {
             break;
         }
         enginepump(s->e, 250);
