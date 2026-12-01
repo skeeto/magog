@@ -1267,6 +1267,7 @@ int main()
     test_sets(&t);
     test_names(&t);
     test_nameonly(&t);
+    test_badbodies(&t);
     test_state(&t);
     test_scan(&t);
     test_fsops(&t);

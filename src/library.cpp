@@ -543,8 +543,17 @@ static Library listgames(App *app, Arena *perm, Arena scratch, i64 maxage)
         }
         Str     src = c.body;
         JsonDoc doc = jsonparse(&tmp, src);
+        Json   *ps  = jsonget(doc.root, "products");
         pages = jsonint(jsonget(doc.root, "totalPages"), 0);
-        for (Json *p = jsonget(doc.root, "products")->child; p; p = p->next) {
+        if (ps->type!=JSON_ARRAY || (pages<page && (page>1 || ps->child))) {
+            // Not a page of the listing (perhaps cached by an older magog):
+            // the end of it is unknown, so none of it counts
+            Str why = concat(perm, listingurl(perm, page), ": not a listing");
+            Library none = {};
+            none.errs = push(perm, lib.errs, why);
+            return none;
+        }
+        for (Json *p = ps->child; p; p = p->next) {
             Game g = {};
             g.id      = jsonint(jsonget(p, "id"), 0);
             g.title   = keep(perm, trim(jsonstr(jsonget(p, "title"))));
@@ -579,8 +588,13 @@ static void loaddetails(App *app, Arena *perm, Arena scratch, Library *lib, i64 
         if (c.err.data) {
             lib->errs = push(perm, lib->errs, clone(perm, c.err));
         }
-        if (src.data) {
-            JsonDoc doc = jsonparse(&tmp, src);
+        JsonDoc doc = src.data ? jsonparse(&tmp, src) : JsonDoc{};
+        if (src.data && doc.root->type!=JSON_OBJECT) {
+            // Not a game's details (perhaps cached by an older magog)
+            Str url = detailsurl(perm, g->id);
+            lib->errs = push(perm, lib->errs, concat(perm, url, ": not a game's details"));
+        }
+        if (doc.root && doc.root->type==JSON_OBJECT) {
             addproduct(perm, lib, (i32)i, doc.root, g->title, g->slug);
         } else {
             g->nodetails = 1;

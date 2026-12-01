@@ -622,8 +622,9 @@ struct Cached {
     b32 fresh;  // just fetched
 };
 
-// A GOG API response, from the cache when younger than maxage (always
-// with CACHE_ONLY, never asking GOG), else from GOG, else a stale copy.
+// A GOG API response, a JSON object, from the cache when younger than
+// maxage (always with CACHE_ONLY, never asking GOG), else from GOG, else
+// a stale copy.
 // Callable from any thread: it prints nothing.
 static Cached cachedget(App *app, Arena *perm, Str url, i64 maxage, Cancel *c)
 {
@@ -641,11 +642,18 @@ static Cached cachedget(App *app, Arena *perm, Str url, i64 maxage, Cancel *c)
 
     HttpResp h = gogget(app, perm, url, API_MAX, c);
     if (!h.err.data && h.status==200) {
-        savefile(app, *perm, path, h.body);
-        r.body  = h.body;
-        r.mtime = now;
-        r.fresh = 1;
-        return r;
+        // Every API magog reads answers with an object: anything else (an
+        // error page, a cut-off body) is a failure, and never cached
+        Arena   t   = *perm;
+        JsonDoc doc = jsonparse(&t, h.body);
+        if (doc.root->type == JSON_OBJECT) {
+            savefile(app, *perm, path, h.body);
+            r.body  = h.body;
+            r.mtime = now;
+            r.fresh = 1;
+            return r;
+        }
+        h.err = "not a JSON object";
     }
 
     r.status = h.err.data ? 0 : h.status;

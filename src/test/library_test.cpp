@@ -361,3 +361,66 @@ static void test_nameonly(Test *t)
     resolve(app, &a, tmp, &g, 0, 0);
     expect(t, "nameonly gone settled", istr(&a, app->requests - before), "0");
 }
+
+static Str joinerrs(Arena *a, Slice<Str> errs)
+{
+    Buf b(a);
+    for (iz i = 0; i < errs.len; i++) {
+        if (i) putbyte(&b, '|');
+        print(&b, errs[i]);
+    }
+    return finish(&b);
+}
+
+// Bodies that aren't GOG's JSON objects (an error page, a cut-off or
+// foreign body): a listing page ends nothing and fails the listing
+// whole; a game's details count as missing; and neither is cached when
+// it arrives (review #49, #50)
+static void test_badbodies(Test *t)
+{
+    Arena  a   = t->perm;
+    App   *app = newapp(&a);
+    Arena *m   = &app->os->mem;
+    Str    p1  = cachepath(app, m, listingurl(m, 1));
+    Str    p2  = cachepath(app, m, listingurl(m, 2));
+    Str    one = R"({"id":10,"slug":"fallout","title":"Fallout"})";
+
+    vput(app->os, p1, concat(&a, concat(&a, R"({"totalPages":2,"products":[)", one), "]}"));
+    vput(app->os, p2, "<html>Service temporarily unavailable</html>");
+    Library lib = fixbuild(app, &a);
+    expect(t, "bad page ok", istr(&a, lib.ok), "0");
+    expect(t, "bad page games", istr(&a, lib.games.len), "0");
+    expect(t, "bad page err", joinerrs(&a, lib.errs),
+           concat(&a, listingurl(&a, 2), ": not a listing"));
+
+    vput(app->os, p1, concat(&a, concat(&a, R"({"products":[)", one), "]}"));
+    lib = fixbuild(app, &a);
+    expect(t, "no total ok", istr(&a, lib.ok), "0");
+
+    vput(app->os, p1, R"({"totalPages":0,"products":[]})");
+    lib = fixbuild(app, &a);
+    expect(t, "empty listing", istr(&a, lib.ok && !lib.games.len && !lib.errs.len), "1");
+
+    vput(app->os, p1, concat(&a, concat(&a, R"({"totalPages":1,"products":[)", one), "]}"));
+    Str bodies[] = {"<html>Bad gateway</html>", "[]", R"({"downloads":[["Eng)"};
+    for (iz i = 0; i < countof(bodies); i++) {
+        fixdetails(app, 10, bodies[i]);
+        lib = fixbuild(app, &a);
+        Str name = concat(&a, "bad details ", bodies[i]);
+        expect(t, name, istr(&a, lib.ok && lib.games.len==1 && lib.games[0].nodetails &&
+                                 lib.missing==1 && !lib.named), "1");
+        expect(t, concat(&a, name, " err"), joinerrs(&a, lib.errs),
+               concat(&a, detailsurl(&a, 10), ": not a game's details"));
+    }
+
+    // Fetched: refused and never cached, so the next sync asks again
+    app->token.access  = "test";
+    app->token.expires = I64MAX;
+    Str url = detailsurl(&a, 20);
+    vroute(app->os, "GET", url, 200, "<html>Maintenance</html>");
+    Cached c = cachedget(app, &a, url, 0, 0);
+    expect(t, "fetched bad body", c.body.data ? Str("body") : Str("none"), "none");
+    expect(t, "fetched bad err", c.err, concat(&a, url, ": not a JSON object"));
+    Str path = cachepath(app, &a, url);
+    expect(t, "fetched bad cached", istr(&a, os_stat(app->os, a, path).exists), "0");
+}
