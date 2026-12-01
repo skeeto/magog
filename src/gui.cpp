@@ -713,6 +713,24 @@ static void startbuild(Gui *g)
 
 static void startsyncgui(Gui *, b32);
 
+// Bring the Gui's VerifyLog up to date: only what verify.log gained
+// since, unless it was replaced. It gets a record for every file placed
+// or verified. Returns 0 if there is no memory for it.
+static b32 verupdate(Gui *g)
+{
+    if (!g->vermem) {
+        g->vermem = os_reserve(g->os, reservesize((iz)1<<30));
+        if (!g->vermem) return 0;
+        g->verarena = newarena(g->vermem);
+    }
+    if (!readverified(g->app, &g->verarena, g->frame, &g->verlog)) {
+        g->verarena = newarena(g->vermem);
+        g->verlog   = {};
+        readverified(g->app, &g->verarena, g->frame, &g->verlog);
+    }
+    return 1;
+}
+
 static void viewupdate(Gui *g)
 {
     g->hasview   = 0;
@@ -727,19 +745,9 @@ static void viewupdate(Gui *g)
         g->viewmem = os_reserve(g->os, (iz)256<<20);
         if (!g->viewmem) return;
     }
-    if (!g->vermem) {
-        g->vermem = os_reserve(g->os, reservesize((iz)1<<30));
-        if (!g->vermem) return;
-        g->verarena = newarena(g->vermem);
+    if (!verupdate(g)) {
+        return;
     }
-    // Only what verify.log gained since the last view, unless it was
-    // replaced: it gets a record for every file placed or verified
-    if (!readverified(g->app, &g->verarena, g->frame, &g->verlog)) {
-        g->verarena = newarena(g->vermem);
-        g->verlog   = {};
-        readverified(g->app, &g->verarena, g->frame, &g->verlog);
-    }
-
     Arena  a  = newarena(g->viewmem);  // the last view's memory, again
     Marks *mk = alloc<Marks>(&a);
     mk->ignored  = ignoremarks(&g->config, &a);
@@ -784,9 +792,9 @@ static void startqueue(Gui *g)
     fs->err     = 0;  // no console: refusals show as notes instead
     fs->faults  = loadfaults(app, &g->perm, fs->root);
     app->faults = fs->faults;
-    if (!g->compacted) {
+    if (!g->compacted && verupdate(g)) {
         g->compacted = 1;
-        compactverified(app);  // engine.lock is held, nothing appends yet
+        compactverified(app, &g->verlog);  // engine.lock held, nothing appended yet
     }
     QueueTask *q = newqueue(app, g->engine, fs, &g->perm);
     if (!q) {

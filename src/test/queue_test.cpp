@@ -528,21 +528,32 @@ static Str vrecord(Arena *a, Str rel, i64 t)
 }
 
 // verify.log compacted to each file's latest record, verbatim and in
-// order, only once enough of it is superseded.
+// order, only once enough of it is superseded, from what the reader
+// already counted.
+static Str compacted(App *app, VerifyLog *v, Arena *perm, Arena scr)
+{
+    if (!readverified(app, perm, scr, v)) return "stale";
+    return istr(perm, compactverified(app, v));
+}
+
 static void test_compactverified(Test *t)
 {
     Arena  a    = t->perm;
     App   *app  = newapp(&a);
     Str    path = concat(&a, app->datadir, "/verify.log");
+    Arena  perm = carve(&a, 1<<20);
+    Arena  scr  = carve(&a, VERIFY_ROOM);
 
-    expect(t, "compact missing", istr(&a, compactverified(app)), "0");
+    VerifyLog v = {};
+    expect(t, "compact missing", compacted(app, &v, &perm, scr), "0");
 
     Buf few(&a);
     for (i32 i = 0; i < 10; i++) {
         print(&few, vrecord(&a, "a/x.exe", i));
     }
     vput(app->os, path, finish(&few));
-    expect(t, "compact few", istr(&a, compactverified(app)), "0");
+    expect(t, "compact few", compacted(app, &v, &perm, scr), "0");
+    expect(t, "compact few counted", istr(&a, v.dropped), "9");
     expect(t, "compact few kept", istr(&a, os_read(app->os, &a, path, 1<<20).len), istr(&a, few.len));
 
     // Three passes over 1,000 files, junk among them, a record whose
@@ -565,12 +576,13 @@ static void test_compactverified(Test *t)
     Str text = finish(&log);
     vput(app->os, path, text);
 
-    VerifyLog v    = {};
-    Arena     perm = carve(&a, 1<<20);
-    Arena     scr  = carve(&a, VERIFY_ROOM);
-    expect(t, "compact before read", istr(&a, readverified(app, &perm, scr, &v)), "1");
+    perm = carve(&a, 1<<20);
+    v    = {};
+    VerifyLog other = {};  // another reader, before the rewrite
+    Arena     operm = carve(&a, 1<<20);
+    expect(t, "compact other", istr(&a, readverified(app, &operm, scr, &other)), "1");
+    expect(t, "compact dropped", compacted(app, &v, &perm, scr), "2016");  // 2000 + 15 + g7
 
-    expect(t, "compact dropped", istr(&a, compactverified(app)), "2016");  // 2000 + 15 + g7
     // The last pass, less g7 (superseded by its upper-case record), then
     // that record and the unfinished line
     Str got  = os_read(app->os, &a, path, 1<<22);
@@ -581,16 +593,38 @@ static void test_compactverified(Test *t)
     exp = concat(&a, concat(&a, exp, upper), "{\"t\":4,\"root\"");
     expect(t, "compact text", got==exp ? Str("same") : got, "same");
 
-    expect(t, "compact reader", istr(&a, readverified(app, &perm, scr, &v)), "0");
-    perm = carve(&a, 1<<20);
-    v    = {};
-    expect(t, "compact reread", istr(&a, readverified(app, &perm, scr, &v)), "1");
+    // The compacting reader is up to date with the new log; another
+    // reads it again
+    expect(t, "compact current", istr(&a, readverified(app, &perm, scr, &v)), "1");
+    expect(t, "compact lines", istr(&a, v.lines), "1000");
     Verified *f = upsert(&v.map, verifykey(&a, "F:/gog", "g7/setup.exe", 10, 5), 0);
     expect(t, "compact latest", f ? istr(&a, f->t) : Str("none"), "3");
     f = upsert(&v.map, verifykey(&a, "F:/gog", "g999/setup.exe", 10, 5), 0);
     expect(t, "compact latest other", f ? istr(&a, f->t) : Str("none"), "2");
+    expect(t, "compact other stale", istr(&a, readverified(app, &operm, scr, &other)), "0");
+    expect(t, "compact again", compacted(app, &v, &perm, scr), "0");
 
-    expect(t, "compact again", istr(&a, compactverified(app)), "0");
+    // Appended to after the rewrite, then compacted again: the records
+    // kept the first time moved, and are found where they now are
+    Buf more(&a, 1<<20);
+    print(&more, got);
+    print(&more, "\n");  // the unfinished line ends, unreadable
+    Buf want2(&a, 1<<20);
+    for (i32 pass = 4; pass < 7; pass++) {
+        for (i32 i = 500; i < 1000; i++) {
+            Arena s   = a;
+            Str   rel = concat(&s, concat(&s, "g", istr(&s, i)), "/setup.exe");
+            Str   rec = vrecord(&s, rel, pass);
+            print(&more, rec);
+            if (pass == 6) print(&want2, rec);
+        }
+    }
+    vput(app->os, path, finish(&more));
+    expect(t, "compact second", compacted(app, &v, &perm, scr), "1501");  // 1500 + 1
+    Str got2 = os_read(app->os, &a, path, 1<<22);
+    iz  half = find(exp, vrecord(&a, "g500/setup.exe", 2));
+    Str exp2 = concat(&a, concat(&a, takehead(exp, half), upper), finish(&want2));
+    expect(t, "compact second text", got2==exp2 ? Str("same") : got2, "same");
     expect(t, "compact regions", istr(&a, app->regions), "0");
 }
 

@@ -110,6 +110,7 @@ struct ViewFilter {
 struct Verified {
     Str md5;
     i64 t;    // when (ms)
+    i64 at;   // where its record starts in verify.log (compactverified)
 };
 
 // What the view knows beyond the library and the scan.

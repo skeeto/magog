@@ -24,6 +24,8 @@ struct Session {
     LibConfig *lc;
     Str        root;
     iz         lock;  // engine.lock, or -1
+    VerifyLog  verlog;
+    Arena      verscratch;
 };
 
 static void complain(App *app, Str a, Str b = {}, Str c = {})
@@ -120,7 +122,11 @@ static Session *opensession(App *app, Arena *perm, Opts *o, i32 flags)
             s->lock = -1;
             return 0;
         }
-        compactverified(app);  // the only writer, before it appends
+        // Read verify.log once, and compact it if it is mostly
+        // superseded: the lock holder is the only writer, before it appends
+        s->verscratch = carve(perm, VERIFY_ROOM);
+        readverified(app, perm, s->verscratch, &s->verlog);
+        compactverified(app, &s->verlog);
     }
 
     i32 counts[POOL_COUNT] = {};
@@ -184,7 +190,14 @@ static Session *opensession(App *app, Arena *perm, Opts *o, i32 flags)
         Marks *mk = alloc<Marks>(perm);
         mk->owned    = queuemarks(s->q, perm);
         mk->ignored  = ignoremarks(&s->cfg, perm);
-        mk->verified = loadverified(app, perm);
+        if (!s->verscratch.beg) {
+            s->verscratch = carve(perm, VERIFY_ROOM);
+        }
+        if (!readverified(app, perm, s->verscratch, &s->verlog)) {
+            s->verlog = {};  // replaced since: its old map is garbage
+            readverified(app, perm, s->verscratch, &s->verlog);
+        }
+        mk->verified = s->verlog.map;
         s->flt   = optfilter(perm, o);
         s->marks = mk;
         s->view  = computeview(perm, &s->lib->lib, &s->scan->scan, &s->flt, mk);

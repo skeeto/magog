@@ -2007,8 +2007,10 @@ static Map<b32> *ignoremarks(Config *c, Arena *perm)
 // appended since (readverified).
 struct VerifyLog {
     Map<Verified> *map;
-    FileId         id;      // the file read, to notice a replacement
-    i64            offset;  // bytes read: whole lines only
+    FileId         id;       // the file read, to notice a replacement
+    i64            offset;   // bytes read: whole lines only
+    i64            lines;    // lines read
+    i64            dropped;  //   of which superseded or unreadable
 };
 
 enum : iz {
@@ -2046,11 +2048,14 @@ static b32 readverified(App *app, Arena *perm, Arena scratch, VerifyLog *v)
             }
             used = piece.len;  // one absurdly long line: skipped
         }
+        i64 base = v->offset;
         v->offset += used;
         for (Str rest = takehead(piece, used); rest.len;) {
             Cut c = cut(rest, '\n');
             rest  = c.tail;
-            Arena   lt = t;
+            v->lines++;
+            v->dropped++;  // until it proves to be a new file's
+            Arena lt = t;
             if (!fits(&lt, 64*c.head.len + ((iz)1<<13))) {  // its Json nodes
                 continue;
             }
@@ -2071,10 +2076,12 @@ static b32 readverified(App *app, Arena *perm, Arena scratch, VerifyLog *v)
             if (!f) {
                 f      = upsert(&v->map, clone(perm, key), perm);
                 f->md5 = clone(perm, md5);  // decoded in scratch if escaped
+                v->dropped--;
             } else {
                 copybytes(f->md5.data, md5.data, 32);
             }
-            f->t = jsonint(jsonget(d.root, "t"), 0);
+            f->t  = jsonint(jsonget(d.root, "t"), 0);
+            f->at = base + (c.head.data - piece.data);
         }
     }
     // Replaced while read (compactverified, in another process): pieces
@@ -2085,87 +2092,94 @@ static b32 readverified(App *app, Arena *perm, Arena scratch, VerifyLog *v)
     return 1;
 }
 
-// The key of a verify.log record, or a null string if it is unreadable.
-// Its parse goes in scratch, the key in perm.
-static Str verifylinekey(Arena *perm, Arena scratch, Str line)
-{
-    if (!fits(&scratch, 64*line.len + ((iz)1<<13))) {
-        return {};
-    }
-    JsonDoc d = jsonparse(&scratch, line);
-    if (!d.ok || d.root->type!=JSON_OBJECT) {
-        return {};
-    }
-    Str root  = jsonstr(jsonget(d.root, "root"));
-    Str rel   = jsonstr(jsonget(d.root, "path"));
-    Str md5   = jsonstr(jsonget(d.root, "md5"));
-    i64 size  = jsonint(jsonget(d.root, "size"), -1);
-    i64 mtime = jsonint(jsonget(d.root, "mtime"), 0);
-    if (!root.len || !rel.len || md5.len!=32 || size<0) {
-        return {};
-    }
-    return verifykey(perm, root, rel, size, mtime);
-}
-
 enum : iz {
     COMPACT_MIN = 1000,  // superseded or unreadable lines worth a rewrite
 };
 
+// Each record's start, set as a bit per byte of the log.
+static void markkept(Map<Verified> *m, u8 *bits)
+{
+    if (m) {
+        bits[m->val.at>>3] |= (u8)(1 << (m->val.at&7));
+        for (i32 i = 0; i < 4; i++) {
+            markkept(m->child[i], bits);
+        }
+    }
+}
+
+// Where an old record start moved: the pairs are in order of old.
+static i64 movedto(Slice<i64> olds, Slice<i64> news, i64 at)
+{
+    iz lo = 0;
+    iz hi = olds.len;
+    while (hi-lo > 1) {
+        iz mid = lo + (hi-lo)/2;
+        if (olds[mid] <= at) lo = mid; else hi = mid;
+    }
+    return news[lo];
+}
+
+static void moverecords(Map<Verified> *m, Slice<i64> olds, Slice<i64> news)
+{
+    if (m) {
+        m->val.at = movedto(olds, news, m->val.at);
+        for (i32 i = 0; i < 4; i++) {
+            moverecords(m->child[i], olds, news);
+        }
+    }
+}
+
 // Rewrite verify.log with only each file's latest record, in log order,
 // when at least half its lines, and COMPACT_MIN, are superseded or
-// unreadable. Records are kept verbatim. Only for the holder of
-// engine.lock, the only writer, before it appends: the log is replaced
+// unreadable. v must be up to date (readverified), which counted them,
+// so a log left as it is costs no read. The records kept are copied as
+// they are, and v stays up to date with the new log. Only for the holder
+// of engine.lock, the only writer, before it appends: the log is replaced
 // atomically, so readers see the old file or the new. Returns the lines
 // dropped, 0 if left as it was, or -1 if the rewrite failed.
-static iz compactverified(App *app)
+static iz compactverified(App *app, VerifyLog *v)
 {
+    if (v->dropped<COMPACT_MIN || v->dropped*2<v->lines) {
+        return 0;
+    }
     Os     *os = app->os;
     Region *r  = reserve(app, reservesize((iz)1<<30));
     if (!r) {
         return -1;
     }
     Arena a    = newarena(r);
-    Arena line = carve(&a, (iz)1<<20);
     Str   path = concat(&a, app->datadir, "/verify.log");
     Str   src  = os_read(os, &a, path, r->cap/4);
+    iz    n    = -1;
+    if (src.data && src.len>=v->offset && sameid(os_fileid(os, a, path), v->id)) {
+        u8 *bits = alloc<u8>(&a, (iz)(v->offset/8 + 1));
+        markkept(v->map, bits);
 
-    // Each line's key, and the last line of each key
-    Slice<Str> keys  = {};
-    Map<iz>   *last  = 0;
-    iz         drop  = 0;
-    iz         lines = 0;
-    for (Str rest = src; rest.len; lines++) {
-        Cut c = cut(rest, '\n');
-        rest  = c.tail;
-        Str k = c.ok ? verifylinekey(&a, line, c.head) : c.head;  // unfinished: kept
-        keys  = push(&a, keys, k);
-        if (!c.ok) {
-            continue;
-        } else if (!k.data) {
-            drop++;
-        } else {
-            iz *at = upsert(&last, k, 0);
-            drop += at ? 1 : 0;
-            *(at ? at : upsert(&last, k, &a)) = lines;
-        }
-    }
-
-    iz n = 0;
-    if (src.data && drop>=COMPACT_MIN && drop*2>=lines) {
+        Slice<i64> olds = {alloc<i64>(&a, (iz)v->lines), 0, (iz)v->lines};
+        Slice<i64> news = {alloc<i64>(&a, (iz)v->lines), 0, (iz)v->lines};
         Buf out(&a, src.len);
-        iz  i = 0;
-        for (Str rest = src; rest.len; i++) {
-            Cut c = cut(rest, '\n');
-            rest  = c.tail;
-            Str k = keys[i];
-            if (!c.ok) {
-                print(&out, c.head);
-            } else if (k.data && *upsert(&last, k, 0)==i) {
+        Str read = takehead(src, (iz)v->offset);
+        for (Str rest = read; rest.len;) {
+            Cut c  = cut(rest, '\n');
+            rest   = c.tail;
+            i64 at = c.head.data - read.data;
+            if (bits[at>>3] & (1 << (at&7))) {
+                olds.data[olds.len++] = at;
+                news.data[news.len++] = out.len;
                 print(&out, c.head);
                 putbyte(&out, '\n');
             }
         }
-        n = verifyrewrite(app, a, finish(&out)) ? drop : -1;
+        i64 kept = out.len;
+        print(&out, cuthead(src, (iz)v->offset));  // a line being written
+        if (verifyrewrite(app, a, finish(&out))) {
+            moverecords(v->map, olds, news);
+            n          = (iz)v->dropped;
+            v->id      = os_fileid(os, a, path);
+            v->offset  = kept;
+            v->lines  -= v->dropped;
+            v->dropped = 0;
+        }
     }
     unreserve(app, r);
     return n;
