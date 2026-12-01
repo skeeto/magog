@@ -124,65 +124,70 @@ static FileId parseid(Str s)
     return r;
 }
 
-static Str renderrec(Arena *a, Rec *r)
+static void putrec(JsonOut *w, Rec *r)
 {
-    Buf     b(a);
-    JsonOut w = {&b};
-    putobject(&w);
-    putintkey(&w, "item", r->item);
-    putintkey(&w, "member", r->index);
-    putintkey(&w, "game", r->game);
-    putstrkey(&w, "file", r->file);
-    putstrkey(&w, "url", r->url);
-    putintkey(&w, "bytes", r->bytes);
-    if (r->md5.len)       putstrkey(&w, "md5", r->md5);
-    putid(&w, "part", r->part);
-    putid(&w, "statefile", r->statefile);
-    putid(&w, "staged", r->staged);
-    if (r->mtime)         putintkey(&w, "mtime", r->mtime);
+    putobject(w);
+    putintkey(w, "item", r->item);
+    putintkey(w, "member", r->index);
+    putintkey(w, "game", r->game);
+    putstrkey(w, "file", r->file);
+    putstrkey(w, "url", r->url);
+    putintkey(w, "bytes", r->bytes);
+    if (r->md5.len)       putstrkey(w, "md5", r->md5);
+    putid(w, "part", r->part);
+    putid(w, "statefile", r->statefile);
+    putid(w, "staged", r->staged);
+    if (r->mtime)         putintkey(w, "mtime", r->mtime);
     if (r->dirs.len) {
-        putkey(&w, "dirs");
-        putarray(&w);
+        putkey(w, "dirs");
+        putarray(w);
         for (iz i = 0; i < r->dirs.len; i++) {
-            putstr(&w, r->dirs[i]);
+            putstr(w, r->dirs[i]);
         }
-        putend(&w);
-        putkey(&w, "dirids");
-        putarray(&w);
+        putend(w);
+        putkey(w, "dirids");
+        putarray(w);
         for (iz i = 0; i < r->dirs.len; i++) {
             alignas(16) byte mem[64];
             Arena a  = {mem, mem+countof(mem)};
             FileId d = i<r->dirids.len ? r->dirids[i] : FileId{};
-            putstr(&w, d.ok ? idstr(&a, d) : Str{""});
+            putstr(w, d.ok ? idstr(&a, d) : Str{""});
         }
-        putend(&w);
+        putend(w);
     }
-    if (r->validator.len) putstrkey(&w, "validator", r->validator);
-    if (r->host.len)      putstrkey(&w, "host", r->host);
-    if (r->candmd5.len)   putstrkey(&w, "candmd5", r->candmd5);
-    if (r->chunkmd5s.len) putstrkey(&w, "chunkmd5s", r->chunkmd5s);
-    if (r->gotmd5.len)    putstrkey(&w, "gotmd5", r->gotmd5);
-    if (r->fetched)       putintkey(&w, "fetched", r->fetched);
+    if (r->validator.len) putstrkey(w, "validator", r->validator);
+    if (r->host.len)      putstrkey(w, "host", r->host);
+    if (r->candmd5.len)   putstrkey(w, "candmd5", r->candmd5);
+    if (r->chunkmd5s.len) putstrkey(w, "chunkmd5s", r->chunkmd5s);
+    if (r->gotmd5.len)    putstrkey(w, "gotmd5", r->gotmd5);
+    if (r->fetched)       putintkey(w, "fetched", r->fetched);
     if (r->resolves[0]) {
-        putkey(&w, "resolves");
-        putarray(&w);
+        putkey(w, "resolves");
+        putarray(w);
         for (i32 i = 0; i<3 && r->resolves[i]; i++) {
-            putint(&w, r->resolves[i]);
+            putint(w, r->resolves[i]);
         }
-        putend(&w);
+        putend(w);
     }
-    if (r->heldtill)      putintkey(&w, "heldtill", r->heldtill);
-    if (r->tries)         putintkey(&w, "tries", r->tries);
-    if (r->rounds)        putintkey(&w, "rounds", r->rounds);
+    if (r->heldtill)      putintkey(w, "heldtill", r->heldtill);
+    if (r->tries)         putintkey(w, "tries", r->tries);
+    if (r->rounds)        putintkey(w, "rounds", r->rounds);
     if (r->restarted) {
-        putkey(&w, "restarted");
-        putbool(&w, 1);
+        putkey(w, "restarted");
+        putbool(w, 1);
     }
     if (r->adopted) {
-        putkey(&w, "adopted");
-        putbool(&w, 1);
+        putkey(w, "adopted");
+        putbool(w, 1);
     }
-    putend(&w);
+    putend(w);
+}
+
+static Str renderrec(Arena *a, Rec *r)
+{
+    Buf     b(a);
+    JsonOut w = {&b};
+    putrec(&w, r);
     return finish(&b);
 }
 

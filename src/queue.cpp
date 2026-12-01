@@ -21,7 +21,8 @@ enum : i32 {
 };
 
 enum : i64 {
-    QUEUE_VERSION = 1,  // of queue.json: a newer one isn't read
+    QUEUE_VERSION = 1,     // of queue.json: a newer one isn't read
+    QUEUE_SAVE    = 5000,  // ms: the most an outcome's change waits to be saved
 };
 
 enum : iz {
@@ -89,7 +90,9 @@ struct QueueTask {
     i32           xferlimit;  // downloads at once
     i32           netfails;   // network failures in a row
     i64           netuntil;   // held on the network until (ms)
-    b32           dirty;      // queue.json to save
+    b32           dirty;      // queue.json to save, now
+    b32           owed;       // to save within QUEUE_SAVE: outcomes only
+    i64           savedat;    // ms: queue.json last saved
     b32           awake;      // keeping the computer awake
     b32           quitting;
     Str           err;        // queue.json could not be saved
@@ -302,7 +305,7 @@ static Str renderqueue(Arena *a, QueueTask *q)
     for (iz i = 0; i < q->items.len; i++) {
         Item *it = q->items.data + i;
         if (!it->gone) {
-            putraw(&w, renderitem(a, it, 1));
+            putitem(&w, it, 1);
         }
     }
     putend(&w);
@@ -329,8 +332,10 @@ static b32 queuesave(QueueTask *q)
     Str   path    = queuepath(q->app, &scratch);
     Str   text    = renderqueue(&scratch, q);
     b32   ok      = savefile(q->app, scratch, path, text);
-    q->dirty = !ok;
-    q->err   = ok ? Str{} : Str{"could not save queue.json"};
+    q->dirty   = !ok;
+    q->owed    = 0;
+    q->savedat = os_time(q->app->os);
+    q->err     = ok ? Str{} : Str{"could not save queue.json"};
     return ok;
 }
 
@@ -1263,7 +1268,7 @@ static void queuedone(Task *t, JobDone *d)
         Item *it = q->items.data + i;
         if (it->job == d->id) {
             it->job  = 0;
-            q->dirty = 1;
+            q->owed  = 1;
             switch (d->kind) {
             case JOB_CHECK:     return checkdone(q, it, d);
             case JOB_ADOPT:     return adoptdone(q, it, d);
@@ -1279,7 +1284,7 @@ static void queuedone(Task *t, JobDone *d)
             }
             m->job   = 0;
             m->done  = 0;
-            q->dirty = 1;
+            q->owed  = 1;
             switch (d->kind) {
             case JOB_FETCH:    return fetchdone(q, it, m, d);
             case JOB_READBACK: return readbackdone(q, it, m, d);
@@ -1339,6 +1344,10 @@ static u64 qstart(QueueTask *q, Item *it, Member *m, i32 kind, i64 n0)
         return 0;  // after the sweep: it may remove an empty !Temp
     } else if (poolfull(q->e, poolof(kind))) {
         return 0;  // before the work below, which a full pool would waste
+    } else if (kind==JOB_FINALIZE && q->owed) {
+        // Once its plan is saved, reconcile takes the members' states
+        // from queue.json: they must be the ones the plan was made from
+        queuesave(q);
     }
     Arena   scratch = qscratch(q);
     JobSpec s       = {};
@@ -1509,7 +1518,7 @@ static void sweepdone(QueueTask *q, JobDone *d)
         }
     }
     q->sweepfolder  = {};
-    q->dirty        = 1;
+    q->owed         = 1;
 }
 
 // Removing: wait for its jobs, discard its files, then drop it.
@@ -1624,9 +1633,9 @@ static void queuefeed(QueueTask *q)
         }
     }
     q->items.len = n;
-    if (q->dirty) {
-        queuesave(q);
-    }
+    if (q->dirty || (q->owed && now-q->savedat>=QUEUE_SAVE)) {
+        queuesave(q);  // outcomes' changes at most every QUEUE_SAVE:
+    }                  //   sidecars and reconcile cover a crash between
     compact(q);
 
     i32 limit = q->xferlimit<1 ? 1 : q->xferlimit>XFER_MAX ? XFER_MAX : q->xferlimit;
@@ -1736,6 +1745,12 @@ static i64 bytesleft(Slice<Item> items)
 }
 
 // When something held may start again (ms), or 0 if nothing waits.
+// When queue.json is due to be saved for outcomes' changes (ms), or 0.
+static i64 queuesaveat(QueueTask *q)
+{
+    return q->owed ? q->savedat+QUEUE_SAVE : 0;
+}
+
 static i64 queuewake(QueueTask *q, b32 sweeps)
 {
     i64 r = 0;
@@ -2010,7 +2025,7 @@ static QueueTask *newqueue(App *app, Engine *e, Fs *fs, Arena *perm)
 // After the engine quit, with every outcome applied: save, and let go.
 static b32 endqueue(QueueTask *q)
 {
-    b32 ok = !q->dirty || queuesave(q);
+    b32 ok = !(q->dirty || q->owed) || queuesave(q);
     if (q->awake) {
         os_keepawake(q->app->os, 0);
         q->awake = 0;

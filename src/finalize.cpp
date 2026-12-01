@@ -96,69 +96,74 @@ struct Item {
     i32            unheld;    // its state before a Galaxy hold
 };
 
+static void putitem(JsonOut *w, Item *it, b32 withrecs)
+{
+    putobject(w);
+    putintkey(w, "id", it->id);
+    putstrkey(w, "state", itemstates[it->state]);
+    if (it->why.len) putstrkey(w, "why", it->why);
+    putintkey(w, "game", it->game);
+    putstrkey(w, "title", it->title);
+    putstrkey(w, "folder", it->folder);
+    putstrkey(w, "slug", it->slug);
+    putstrkey(w, "set", it->setkey);
+    if (it->heldtill) putintkey(w, "heldtill", it->heldtill);
+    putintkey(w, "added", it->added);
+    if (it->paused) {
+        putkey(w, "paused");
+        putbool(w, 1);
+    }
+    if (it->planned) {
+        putkey(w, "planned");
+        putbool(w, 1);
+    }
+    if (it->removing) {
+        putkey(w, "removing");
+        putbool(w, 1);
+    }
+    putkey(w, "members");
+    putarray(w);
+    for (iz i = 0; i < it->members.len; i++) {
+        Member *m = it->members.data + i;
+        putobject(w);
+        putstrkey(w, "state", memberstates[m->state]);
+        putstrkey(w, "file", m->rec.file);
+        putstrkey(w, "url", m->rec.url);
+        putintkey(w, "bytes", m->rec.bytes);
+        if (m->rec.md5.len) putstrkey(w, "md5", m->rec.md5);
+        if (m->check) {
+            putkey(w, "check");
+            putbool(w, 1);
+        }
+        if (m->adopt) {
+            putkey(w, "adopt");
+            putbool(w, 1);
+        }
+        if (m->changed) {
+            putkey(w, "changed");
+            putbool(w, 1);
+        }
+        if (m->discard) {
+            putkey(w, "discard");
+            putbool(w, 1);
+        }
+        if (m->note.len) putstrkey(w, "note", m->note);
+        if (m->kept > 0) putintkey(w, "kept", m->kept);
+        if (withrecs) {
+            putkey(w, "rec");
+            putrec(w, &m->rec);
+        }
+        putend(w);
+    }
+    putend(w);
+    putend(w);
+}
+
 static Str renderitem(Arena *a, Item *it, b32 withrecs)
 {
     Buf     b(a);
     JsonOut w = {&b};
-    putobject(&w);
-    putintkey(&w, "id", it->id);
-    putstrkey(&w, "state", itemstates[it->state]);
-    if (it->why.len) putstrkey(&w, "why", it->why);
-    putintkey(&w, "game", it->game);
-    putstrkey(&w, "title", it->title);
-    putstrkey(&w, "folder", it->folder);
-    putstrkey(&w, "slug", it->slug);
-    putstrkey(&w, "set", it->setkey);
-    if (it->heldtill) putintkey(&w, "heldtill", it->heldtill);
-    putintkey(&w, "added", it->added);
-    if (it->paused) {
-        putkey(&w, "paused");
-        putbool(&w, 1);
-    }
-    if (it->planned) {
-        putkey(&w, "planned");
-        putbool(&w, 1);
-    }
-    if (it->removing) {
-        putkey(&w, "removing");
-        putbool(&w, 1);
-    }
-    putkey(&w, "members");
-    putarray(&w);
-    for (iz i = 0; i < it->members.len; i++) {
-        Member *m = it->members.data + i;
-        putobject(&w);
-        putstrkey(&w, "state", memberstates[m->state]);
-        putstrkey(&w, "file", m->rec.file);
-        putstrkey(&w, "url", m->rec.url);
-        putintkey(&w, "bytes", m->rec.bytes);
-        if (m->rec.md5.len) putstrkey(&w, "md5", m->rec.md5);
-        if (m->check) {
-            putkey(&w, "check");
-            putbool(&w, 1);
-        }
-        if (m->adopt) {
-            putkey(&w, "adopt");
-            putbool(&w, 1);
-        }
-        if (m->changed) {
-            putkey(&w, "changed");
-            putbool(&w, 1);
-        }
-        if (m->discard) {
-            putkey(&w, "discard");
-            putbool(&w, 1);
-        }
-        if (m->note.len) putstrkey(&w, "note", m->note);
-        if (m->kept > 0) putintkey(&w, "kept", m->kept);
-        if (withrecs) {
-            putkey(&w, "rec");
-            putraw(&w, renderrec(a, &m->rec));
-        }
-        putend(&w);
-    }
-    putend(&w);
-    putend(&w);
+    putitem(&w, it, withrecs);
     return finish(&b);
 }
 
@@ -1012,7 +1017,7 @@ static void fzend(Finalizer *f, JobOut *o, i32 status, Str err, Str verified)
     JsonOut w = {&b};
     putobject(&w);
     putkey(&w, "item");
-    putraw(&w, renderitem(a, &f->it, 1));
+    putitem(&w, &f->it, 1);
     if (verified.len) {
         putkey(&w, "verified");
         putraw(&w, verified);

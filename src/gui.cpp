@@ -1517,6 +1517,10 @@ static void gui_frame(Gui *g)
         i64 ms = at - os_time(g->os);
         schedat(s, s->now + (ms>0 ? ms : 0)*1000, DUE_APP);  // held: may start
     }
+    if (i64 at = g->q && !g->quit ? queuesaveat(g->q) : 0) {
+        i64 ms = at - os_time(g->os);
+        schedat(s, s->now + (ms>0 ? ms : 0)*1000, DUE_APP);  // queue.json
+    }
     if (g->lock < 0) {
         schedat(s, g->lockretry, DUE_APP);
     }
