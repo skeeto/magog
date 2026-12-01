@@ -1412,9 +1412,12 @@ static TrashInfo os_trashinfo(Os *, Arena scratch, Str path)
     if (stat(p, &st) || statvfs(p, &fs)) {
         return r;
     }
+    // As for a file in the folder: trashdir finds the volume's top from
+    // the file's parent, so a folder that is a mount point is its own top
+    Str probe = concat(&scratch, path, path[path.len-1]=='/' ? Str{"x"} : Str{"/x"});
     r.volsize = (i64)fs.f_blocks * (i64)fs.f_frsize;
     r.nolimit = 1;
-    r.ok      = !(fs.f_flag & ST_RDONLY) && trashdir(&scratch, path, st.st_dev, 0).ok;
+    r.ok      = !(fs.f_flag & ST_RDONLY) && trashdir(&scratch, probe, st.st_dev, 0).ok;
     return r;
 }
 

@@ -1148,10 +1148,19 @@ extern "C" int w32gui_opendir(void *p, unsigned short const *title,
     return 1;
 }
 
+// Opened as a folder: as a plain file name, "open" would rather run a
+// program beside it of the same name and an executable extension (a
+// "Game" folder next to "Game.bat"), or one found on the PATH.
 extern "C" int w32gui_reveal(unsigned short const *dir)
 {
-    HINSTANCE r = ShellExecuteW(0, L"open", (wchar_t const *)dir, 0, 0, SW_SHOWNORMAL);
-    return (INT_PTR)r > 32;
+    SHELLEXECUTEINFOW e = {};
+    e.cbSize  = sizeof(e);
+    e.fMask   = SEE_MASK_CLASSNAME;
+    e.lpClass = L"Folder";
+    e.lpVerb  = L"open";
+    e.lpFile  = (wchar_t const *)dir;
+    e.nShow   = SW_SHOWNORMAL;
+    return ShellExecuteExW(&e);
 }
 
 extern "C" int w32gui_findother(unsigned short const *cls)
