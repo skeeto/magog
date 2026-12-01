@@ -129,6 +129,27 @@ static Str fsscenario(App *app, Arena *a, Fs *fs)
 
 static void test_fsops(Test *t)
 {
+    // Thousands of game folders marked in one run: past the first carve,
+    // the marks go on in a region of their own, none lost
+    {
+        Arena  a   = t->perm;
+        App   *app = newapp(&a);
+        Fs    *fs  = fixfs(app, &a);
+        i32    n   = 20000;
+        for (i32 i = 0; i < n; i++) {
+            Arena s = a;
+            fsnewdir(fs, concat(&s, "Some_Fairly_Long_Game_Slug_Number_", istr(&s, i)));
+        }
+        i32 found = 0;
+        for (i32 i = 0; i < n; i++) {
+            Arena s = a;
+            Str   k = concat(&s, "some_fairly_long_game_slug_number_", istr(&s, i));
+            found += upsert(&fs->sh->newdirs, k, 0) ? 1 : 0;
+        }
+        expect(t, "fs many marks", istr(&a, found), istr(&a, n));
+        expect(t, "fs many marks region", fs->sh->mem.region ? Str("grown") : Str("carve"), "grown");
+    }
+
     // Read-only: every operation refused, nothing changed, all logged
     {
         Arena  a   = t->perm;

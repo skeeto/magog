@@ -395,7 +395,7 @@ static iz workersize(i32 pool)
     switch (pool) {
     case POOL_NET:  return (iz)48<<20;
     case POOL_XFER: return (iz)40<<20;  // a chunk, a resolve, scratch
-    case POOL_BULK: return (iz)40<<20;
+    case POOL_BULK: return (iz)48<<20;  // xbegin's 32 MiB, two read-ahead pieces
     }
     return (iz)64<<20;
 }

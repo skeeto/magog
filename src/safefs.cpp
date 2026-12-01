@@ -112,7 +112,8 @@ enum : iz {
 
 // What the copies of one Fs share and change, under app->fslock.
 struct FsShared {
-    Arena     mem;
+    Os       *os;
+    Arena     mem;       // a carve, then a region of its own (fsmark)
     Map<b32> *newdirs;   // game folders magog may create (folded names)
     Map<b32> *created;   // directories magog created, which alone may be
                          //   removed (folded relative paths)
@@ -516,6 +517,7 @@ static Fs *libfs(App *app, Arena *perm, LibConfig *c)
     Fs *fs = alloc<Fs>(perm);
     fs->app      = app;
     fs->sh       = alloc<FsShared>(perm);
+    fs->sh->os   = app->os;
     fs->sh->mem  = carve(perm, 1<<20);
     fs->err      = app->err;
     fs->root     = c->root;
@@ -578,6 +580,17 @@ static b32 fsend(Fs *fs, Arena a, i32 op, FsAct *act, b32 ok)
 // and a cleared mark is never added.
 static void fsmark(FsShared *sh, Map<b32> **m, Str rel, b32 on)
 {
+    // Marks are never freed, and a large first mirror makes thousands:
+    // past the first carve, a region that grows, reserved once and kept
+    // for the run, as the FsShared is
+    iz need = rel.len + (iz)sizeof(Map<b32>) + 64;
+    if (!sh->mem.region && !fits(&sh->mem, need)) {
+        iz      cap = sizeof(void *)==8 ? (iz)1<<30 : (iz)64<<20;
+        Region *r   = os_reserve(sh->os, cap);
+        if (r) {
+            sh->mem = newarena(r);  // the old marks stay where they are
+        }
+    }
     byte *mark = sh->mem.beg;
     Str   key  = foldcase(&sh->mem, rel);
     b32  *v    = upsert(m, key, 0);
