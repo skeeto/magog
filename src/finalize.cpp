@@ -965,7 +965,7 @@ static i32 fzrun(Finalizer *f, Step *s, Str *err)
 
 // Whether GOG still offers each member as recorded: changed ones are
 // marked. 0 if it couldn't be asked.
-static b32 fzrecheck(Finalizer *f, i32 *changed, Str *err)
+static b32 fzrecheck(Finalizer *f, i32 *changed, Str *err, i32 *fail)
 {
     for (iz i = 0; i < f->it.members.len; i++) {
         Member *m = f->it.members.data + i;
@@ -974,9 +974,17 @@ static b32 fzrecheck(Finalizer *f, i32 *changed, Str *err)
         }
         Arena t       = f->tmp;
         Arena scratch = carve(&t, (iz)10<<20);
-        Cdn   c       = cdnresolve(f->app, &t, scratch, m->rec.url, m->rec.file, &f->w->cancel);
+        i32   fault   = faultstatus(f->fs.faults, "recheck");
+        Cdn   c       = {};
+        if (fault) {
+            c = cdnfail(c, fault<0 ? 0 : fault, fault<0 ? HTTP_ECONNECT : HTTP_OK,
+                        "the fault plan failed the recheck");
+        } else {
+            c = cdnresolve(f->app, &t, scratch, m->rec.url, m->rec.file, &f->w->cancel);
+        }
         if (!c.ok) {
-            *err = clone(f->perm, c.err);
+            *err  = clone(f->perm, c.err);
+            *fail = c.fail;
             return 0;
         }
         Str md5  = m->state==M_STAGED ? m->rec.gotmd5 : m->rec.md5;
@@ -1044,8 +1052,12 @@ static void jobfinalize(Worker *w, Arena *a, JobSpec *j, JobOut *o)
     }
     if (!p.ok) {
         i32 changed = 0;
-        if (!fzrecheck(f, &changed, &err)) {
-            return fzend(f, o, OUT_FAILED, err, {});
+        i32 fail    = 0;
+        if (!fzrecheck(f, &changed, &err, &fail)) {
+            // The network, or GOG asking to wait: try again later rather
+            // than leave a finished download failed until someone retries
+            b32 passing = fail==FAIL_RETRY || fail==FAIL_HOLD;
+            return fzend(f, o, passing ? OUT_HELD : OUT_FAILED, err, {});
         } else if (changed) {
             return fzend(f, o, OUT_RECHECK, "GOG changed files of this set since they were fetched", {});
         }

@@ -893,6 +893,7 @@ static i32 cmdadopt(App *app, Arena scratch, Opts *o)
         q->paused = 1;  // only the looks run
         if (!queueadoptlook(q, &s->view, sets)) {
             complain(app, "nothing of Galaxy's to look at in ", o->args[0]);
+            q->paused = was;
             closesession(s, scratch);
             return 1;
         }
@@ -900,7 +901,10 @@ static i32 cmdadopt(App *app, Arena scratch, Opts *o)
             queuefeed(q);
             enginepump(s->e, 100);
         }
+        // A save while it looked (after the load-time reconcile, say)
+        // wrote the pause: save again with the queue as it was
         q->paused = was;
+        q->dirty  = 1;
         i32 r = 0, can = 0;
         for (iz i = 0; i < q->looks.len; i++) {
             AdoptLook *l = q->looks.data + i;

@@ -630,6 +630,22 @@ static void test_compactverified(Test *t)
 
 static void test_queue(Test *t)
 {
+    // Finalize's recheck can't reach GOG: held, then placed once it can,
+    // not left failed until someone retries (review #81)
+    {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        Str body  = xbytes(&a, 1<<20, 9);
+        qfile(w, Q_BETA, "1", "beta", "setup_beta.exe", body);
+        qrestart(w, "503@recheck:1");
+        qview(w);
+        queueadd(w->q, &w->view, qsets(w, Q_BETA), 0);
+        qrun(w, 300);
+        expect(t, "queue recheck held", qstates(w), "1:done(placed)");
+        expect(t, "queue recheck file", qsame(w->os, &a, "/lib/beta/setup_beta.exe", body), "same");
+        qstop(w);
+    }
+
     // One file name in one folder from three sets (here versions): the
     // same file is fetched once, and another at that name blocks
     {

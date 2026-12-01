@@ -1139,6 +1139,13 @@ static void finalizedone(QueueTask *q, Item *it, JobDone *d)
     case OUT_BLOCKED:
         block(q, it, d->out.err);
         break;
+    case OUT_HELD:
+        // The recheck could not reach GOG: finalized again after a while
+        it->unheld   = it->state==I_HELD ? it->unheld : it->state;
+        it->state    = I_HELD;
+        it->heldtill = os_time(q->app->os) + NET_PROBE;
+        it->why      = clone(&q->mem, d->out.err);
+        break;
     default:
         it->state = I_FAILED;
         it->why   = clone(&q->mem, d->out.err.len ? d->out.err : Str{"placing it failed"});
