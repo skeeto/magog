@@ -515,6 +515,85 @@ static void test_verifylog(Test *t)
     expect(t, "verifylog reread y", vlookup(&a, &v, "b/y.exe"), "c@3");
 }
 
+// A verify.log record for a file, as verifyrecord writes them.
+static Str vrecord(Arena *a, Str rel, i64 t)
+{
+    Buf b(a);
+    print(&b, "{\"t\":");
+    print(&b, t);
+    print(&b, ",\"root\":\"F:/gog\",\"path\":\"");
+    print(&b, rel);
+    print(&b, "\",\"size\":10,\"mtime\":5,\"md5\":\"0123456789abcdef0123456789abcdef\"}\n");
+    return finish(&b);
+}
+
+// verify.log compacted to each file's latest record, verbatim and in
+// order, only once enough of it is superseded.
+static void test_compactverified(Test *t)
+{
+    Arena  a    = t->perm;
+    App   *app  = newapp(&a);
+    Str    path = concat(&a, app->datadir, "/verify.log");
+
+    expect(t, "compact missing", istr(&a, compactverified(app)), "0");
+
+    Buf few(&a);
+    for (i32 i = 0; i < 10; i++) {
+        print(&few, vrecord(&a, "a/x.exe", i));
+    }
+    vput(app->os, path, finish(&few));
+    expect(t, "compact few", istr(&a, compactverified(app)), "0");
+    expect(t, "compact few kept", istr(&a, os_read(app->os, &a, path, 1<<20).len), istr(&a, few.len));
+
+    // Three passes over 1,000 files, junk among them, a record whose
+    // name differs only in case, and a last line still being written
+    Buf log(&a, 1<<20);
+    Buf want(&a, 1<<20);
+    for (i32 pass = 0; pass < 3; pass++) {
+        for (i32 i = 0; i < 1000; i++) {
+            Arena s   = a;
+            Str   rel = concat(&s, concat(&s, "g", istr(&s, i)), "/setup.exe");
+            Str   rec = vrecord(&s, rel, pass);
+            print(&log, rec);
+            if (pass == 2) print(&want, rec);
+            if (i%200 == 0) print(&log, "not json\n");
+        }
+    }
+    Str upper = vrecord(&a, "G7/SETUP.EXE", 3);
+    print(&log, upper);
+    print(&log, "{\"t\":4,\"root\"");
+    Str text = finish(&log);
+    vput(app->os, path, text);
+
+    VerifyLog v    = {};
+    Arena     perm = carve(&a, 1<<20);
+    Arena     scr  = carve(&a, VERIFY_ROOM);
+    expect(t, "compact before read", istr(&a, readverified(app, &perm, scr, &v)), "1");
+
+    expect(t, "compact dropped", istr(&a, compactverified(app)), "2016");  // 2000 + 15 + g7
+    // The last pass, less g7 (superseded by its upper-case record), then
+    // that record and the unfinished line
+    Str got  = os_read(app->os, &a, path, 1<<22);
+    Str last = finish(&want);
+    Str g7   = vrecord(&a, "g7/setup.exe", 2);
+    iz  at   = find(last, g7);
+    Str exp  = concat(&a, takehead(last, at), cuthead(last, at+g7.len));
+    exp = concat(&a, concat(&a, exp, upper), "{\"t\":4,\"root\"");
+    expect(t, "compact text", got==exp ? Str("same") : got, "same");
+
+    expect(t, "compact reader", istr(&a, readverified(app, &perm, scr, &v)), "0");
+    perm = carve(&a, 1<<20);
+    v    = {};
+    expect(t, "compact reread", istr(&a, readverified(app, &perm, scr, &v)), "1");
+    Verified *f = upsert(&v.map, verifykey(&a, "F:/gog", "g7/setup.exe", 10, 5), 0);
+    expect(t, "compact latest", f ? istr(&a, f->t) : Str("none"), "3");
+    f = upsert(&v.map, verifykey(&a, "F:/gog", "g999/setup.exe", 10, 5), 0);
+    expect(t, "compact latest other", f ? istr(&a, f->t) : Str("none"), "2");
+
+    expect(t, "compact again", istr(&a, compactverified(app)), "0");
+    expect(t, "compact regions", istr(&a, app->regions), "0");
+}
+
 static void test_queue(Test *t)
 {
     // Beta is missing: queued, fetched, read back, placed, recorded
@@ -1319,4 +1398,5 @@ static void test_queue(Test *t)
     }
     test_adopt(t);
     test_verifylog(t);
+    test_compactverified(t);
 }

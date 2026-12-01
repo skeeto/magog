@@ -85,6 +85,13 @@ static b32 verifylog(App *app, Arena scratch, Str record)
     return ok;
 }
 
+// Replace verify.log with a compacted copy (compactverified), atomically.
+static b32 verifyrewrite(App *app, Arena scratch, Str text)
+{
+    Str path = concat(&scratch, app->datadir, "/verify.log");
+    return indatadir(app, path) && os_write(app->os, scratch, path, text);
+}
+
 static b32 makedatadir(App *app, Arena scratch)
 {
     return app->datadir.len && os_mkdirs(app->os, scratch, app->datadir);

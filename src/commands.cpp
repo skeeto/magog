@@ -120,6 +120,7 @@ static Session *opensession(App *app, Arena *perm, Opts *o, i32 flags)
             s->lock = -1;
             return 0;
         }
+        compactverified(app);  // the only writer, before it appends
     }
 
     i32 counts[POOL_COUNT] = {};

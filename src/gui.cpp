@@ -140,6 +140,7 @@ struct Gui {
     i64        buildgen;
     i64        scangen;
     b32        building;
+    b32        compacted;  // verify.log, once per run
     b32        scanning;
     Str        builderr;
     SyncTask  *sync;
@@ -783,6 +784,10 @@ static void startqueue(Gui *g)
     fs->err     = 0;  // no console: refusals show as notes instead
     fs->faults  = loadfaults(app, &g->perm, fs->root);
     app->faults = fs->faults;
+    if (!g->compacted) {
+        g->compacted = 1;
+        compactverified(app);  // engine.lock is held, nothing appends yet
+    }
     QueueTask *q = newqueue(app, g->engine, fs, &g->perm);
     if (!q) {
         g->qerr = "Could not start the download queue.";

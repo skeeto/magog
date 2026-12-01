@@ -2077,7 +2077,98 @@ static b32 readverified(App *app, Arena *perm, Arena scratch, VerifyLog *v)
             f->t = jsonint(jsonget(d.root, "t"), 0);
         }
     }
+    // Replaced while read (compactverified, in another process): pieces
+    // of two files may have been read, so read the new one from the start
+    if (!sameid(os_fileid(os, scratch, path), id)) {
+        return 0;
+    }
     return 1;
+}
+
+// The key of a verify.log record, or a null string if it is unreadable.
+// Its parse goes in scratch, the key in perm.
+static Str verifylinekey(Arena *perm, Arena scratch, Str line)
+{
+    if (!fits(&scratch, 64*line.len + ((iz)1<<13))) {
+        return {};
+    }
+    JsonDoc d = jsonparse(&scratch, line);
+    if (!d.ok || d.root->type!=JSON_OBJECT) {
+        return {};
+    }
+    Str root  = jsonstr(jsonget(d.root, "root"));
+    Str rel   = jsonstr(jsonget(d.root, "path"));
+    Str md5   = jsonstr(jsonget(d.root, "md5"));
+    i64 size  = jsonint(jsonget(d.root, "size"), -1);
+    i64 mtime = jsonint(jsonget(d.root, "mtime"), 0);
+    if (!root.len || !rel.len || md5.len!=32 || size<0) {
+        return {};
+    }
+    return verifykey(perm, root, rel, size, mtime);
+}
+
+enum : iz {
+    COMPACT_MIN = 1000,  // superseded or unreadable lines worth a rewrite
+};
+
+// Rewrite verify.log with only each file's latest record, in log order,
+// when at least half its lines, and COMPACT_MIN, are superseded or
+// unreadable. Records are kept verbatim. Only for the holder of
+// engine.lock, the only writer, before it appends: the log is replaced
+// atomically, so readers see the old file or the new. Returns the lines
+// dropped, 0 if left as it was, or -1 if the rewrite failed.
+static iz compactverified(App *app)
+{
+    Os     *os = app->os;
+    Region *r  = reserve(app, reservesize((iz)1<<30));
+    if (!r) {
+        return -1;
+    }
+    Arena a    = newarena(r);
+    Arena line = carve(&a, (iz)1<<20);
+    Str   path = concat(&a, app->datadir, "/verify.log");
+    Str   src  = os_read(os, &a, path, r->cap/4);
+
+    // Each line's key, and the last line of each key
+    Slice<Str> keys  = {};
+    Map<iz>   *last  = 0;
+    iz         drop  = 0;
+    iz         lines = 0;
+    for (Str rest = src; rest.len; lines++) {
+        Cut c = cut(rest, '\n');
+        rest  = c.tail;
+        Str k = c.ok ? verifylinekey(&a, line, c.head) : c.head;  // unfinished: kept
+        keys  = push(&a, keys, k);
+        if (!c.ok) {
+            continue;
+        } else if (!k.data) {
+            drop++;
+        } else {
+            iz *at = upsert(&last, k, 0);
+            drop += at ? 1 : 0;
+            *(at ? at : upsert(&last, k, &a)) = lines;
+        }
+    }
+
+    iz n = 0;
+    if (src.data && drop>=COMPACT_MIN && drop*2>=lines) {
+        Buf out(&a, src.len);
+        iz  i = 0;
+        for (Str rest = src; rest.len; i++) {
+            Cut c = cut(rest, '\n');
+            rest  = c.tail;
+            Str k = keys[i];
+            if (!c.ok) {
+                print(&out, c.head);
+            } else if (k.data && *upsert(&last, k, 0)==i) {
+                print(&out, c.head);
+                putbyte(&out, '\n');
+            }
+        }
+        n = verifyrewrite(app, a, finish(&out)) ? drop : -1;
+    }
+    unreserve(app, r);
+    return n;
 }
 
 // Every file's latest Verify, from verify.log, read whole.
