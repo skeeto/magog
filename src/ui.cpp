@@ -652,6 +652,8 @@ static void pumptrash(Gui *g)
     }
     if (!g->trashdlg && t->stage<TR_READY) {
         t->cancel = 1;  // ends at the plan, or now if stuck on a full pool
+    } else if (!g->trashdlg && t->stage==TR_RUN) {
+        t->cancel = 1;  // closed however (Esc, its X): stops after this file
     }
     trashstep(t);
     if (t->stage==TR_READY && (!g->trashdlg || t->cancel)) {
@@ -2446,10 +2448,13 @@ static Str memberword(Item *it, Member *m)
 }
 
 // An item's buttons, at the line's end.
+// Keyed on the item, not the line: a Cancel menu left open stays with
+// its item when lines above it go away.
 static void itembuttons(Gui *g, Item *it, i32 group)
 {
     QueueTask *q = g->q;
     Arena      a = g->frame;
+    ImGui::PushID((char *)&it->id, (char *)(&it->id + 1));
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(px(g, 4), px(g, 1)));
     if (group==G_ACTIVE || group==G_QUEUED || group==G_HELD || group==G_STAGED) {
         if (!it->removing && ImGui::SmallButton(ICON_PAUSE "##pause")) {
@@ -2500,6 +2505,7 @@ static void itembuttons(Gui *g, Item *it, i32 group)
         }
     }
     ImGui::PopStyleVar();
+    ImGui::PopID();
 }
 
 enum : i32 {
@@ -2634,7 +2640,8 @@ static f32 leavingline(Gui *g, Leaving *l, i32 id)
     return 1;
 }
 
-static void xline(Gui *g, Item *it, Member *m, i32 group, i32 id)
+// A line of the transfers panel; buttons on the first line of its item.
+static void xline(Gui *g, Item *it, Member *m, i32 group, i32 id, b32 buttons)
 {
     Arena a = g->frame;
     ImGui::TableNextRow();
@@ -2722,10 +2729,10 @@ static void xline(Gui *g, Item *it, Member *m, i32 group, i32 id)
     }
 
     ImGui::TableSetColumnIndex(XC_ACTIONS);
-    if (!m || m==it->members.data) {
+    ImGui::PopID();  // the buttons are keyed on the item instead
+    if (buttons) {
         itembuttons(g, it, group);
     }
-    ImGui::PopID();
 }
 
 // A verify's line, running or finished.
@@ -2953,12 +2960,16 @@ static void uixfers(Gui *g)
                         continue;
                     }
                     if (grp==G_ACTIVE && it->members.len>1) {
+                        // Kept members have no line: the buttons go on
+                        // the first line drawn, whichever member it is
+                        b32 first = 1;
                         for (iz k = 0; k < it->members.len; k++) {
                             if (it->members[k].state == M_KEEP) continue;
-                            xline(g, it, it->members.data+k, grp, id++);
+                            xline(g, it, it->members.data+k, grp, id++, first);
+                            first = 0;
                         }
                     } else {
-                        xline(g, it, grp==G_ACTIVE ? it->members.data : 0, grp, id++);
+                        xline(g, it, grp==G_ACTIVE ? it->members.data : 0, grp, id++, 1);
                     }
                 }
                 for (i32 j = 0; grp==G_ACTIVE && j < g->nleaving; j++) {
@@ -3057,9 +3068,16 @@ static void uistatus(Gui *g)
 // Dialogs
 
 // With fit, it fits its contents again every frame, as they change.
+// One asked for while another popup holds this level (the quit dialog,
+// from the window's close button, over Settings) waits for it to close:
+// opening it would evict the other, whose BeginPopupModal would then
+// clear its flag and evict this one in turn, every frame, neither shown.
 static b32 beginmodal(Gui *g, char *name, b32 *open, f32 width, b32 fit = 0)
 {
     if (*open && !ImGui::IsPopupOpen(name)) {
+        if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
+            return 0;  // *open stays: it opens once the other closes
+        }
         ImGui::OpenPopup(name);
     }
     ImGuiViewport *vp = ImGui::GetMainViewport();
@@ -3427,10 +3445,7 @@ static void uitrash(Gui *g)
         return;
     }
     if (!open) {
-        g->trashdlg = 0;  // Esc, or closed: stop where it is
-        if (t && t->stage==TR_RUN) {
-            t->cancel = 1;
-        }
+        g->trashdlg = 0;  // Esc, or closed: pumptrash stops a run
         ImGui::EndPopup();
         return;
     }
