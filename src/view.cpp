@@ -315,26 +315,6 @@ static b32 kindwanted(ViewFilter *flt, Library *lib, LibFile *f)
     return f->os<=OS_OTHER && flt->os[f->os];
 }
 
-// The language a game's files are wanted in when none of its files is
-// in the filter's: its first, in listing order. Null if the filter
-// matches one of its languages, or takes them all.
-static Str fallbacklang(ViewFilter *flt, Library *lib, Game *g)
-{
-    if (!flt->langs.len) {
-        return {};
-    }
-    Str first = {};
-    for (i32 k = 0; k < g->nfile; k++) {
-        LibFile *f = &lib->files[g->file+k];
-        if (f->kind==KIND_EXTRA || !f->lang.len) continue;
-        if (member(flt->langs, f->lang)) {
-            return {};
-        }
-        first = first.len ? first : f->lang;
-    }
-    return first;
-}
-
 // An extra passes when its name gives no language, or one of the
 // filter's (or the game's fallback).
 static b32 extralangwanted(ViewFilter *flt, Str fallback, LibFile *f)
@@ -430,7 +410,7 @@ static View computeview(Arena *perm, Library *lib, Scan *scan, ViewFilter *flt,
     // Wanted files, and their categories before sets are considered
     for (iz gi = 0; gi < lib->games.len; gi++) {
         Game *g        = &lib->games[gi];
-        Str   fallback = fallbacklang(flt, lib, g);
+        Str   fallback = fallbacklang(flt->langs, lib, g);
         if (g->hidden && !flt->hidden) continue;
         for (i32 k = 0; k < g->nfile; k++) {
             i32        fi = g->file + k;

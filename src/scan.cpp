@@ -392,10 +392,11 @@ static Scan scanfolder(Os *os, Arena *perm, Arena scratch, Library *lib, Filter 
         }
 
         gs->complete = 1;
+        Str fallback = fallbacklang(flt->langs, lib, g);
         for (i32 k = 0; k < g->nfile; k++) {
             LibFile   *d  = &lib->files[g->file+k];
             FileState *fs = r.files + g->file + k;
-            fs->wanted  = wanted(flt, d);
+            fs->wanted  = wanted(flt, fallback, d);
             gs->nwanted += fs->wanted;
             fs->status  = FILE_UNKNOWN;
             if (d->resolved) {

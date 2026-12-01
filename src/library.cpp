@@ -139,13 +139,38 @@ static b32 member(Slice<Str> set, Str s)
     return 0;
 }
 
-static b32 wanted(Filter *f, LibFile *d)
+// The language a game's files are wanted in when none of its files is
+// in langs: its first, in listing order. Null if langs matches one of
+// its languages, or takes them all. Sync, scan and the view share it,
+// so that what the view wants is also what gets resolved.
+static Str fallbacklang(Slice<Str> langs, Library *lib, Game *g)
+{
+    if (!langs.len) {
+        return {};
+    }
+    Str first = {};
+    for (i32 k = 0; k < g->nfile; k++) {
+        LibFile *f = &lib->files[g->file+k];
+        if (f->kind==KIND_EXTRA || !f->lang.len) continue;
+        if (member(langs, f->lang)) {
+            return {};
+        }
+        first = first.len ? first : f->lang;
+    }
+    return first;
+}
+
+// Whether the filter wants this file, given its game's fallback.
+static b32 wanted(Filter *f, Str fallback, LibFile *d)
 {
     if (d->kind == KIND_EXTRA) {
         return !f->noextras;
+    } else if (f->oses.len && !member(f->oses, d->osname)) {
+        return 0;
+    } else if (!f->langs.len || !d->lang.len) {
+        return 1;
     }
-    return (!f->oses.len  || member(f->oses,  d->osname)) &&
-           (!f->langs.len || member(f->langs, d->lang));
+    return fallback.len ? d->lang==fallback : member(f->langs, d->lang);
 }
 
 

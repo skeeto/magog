@@ -744,6 +744,27 @@ static void test_syncrefetch(Test *t)
     expect(t, "refetch first error", istr(&a, s->firsterr.len > 0), "1");
 }
 
+// A game whose installers are in none of the filter's languages: the
+// view falls back to its first, and so does the sync, which resolves
+// them rather than leaving them "Unresolved" for good (review #47)
+static void test_synclang(Test *t)
+{
+    Arena a   = t->perm;
+    App  *app = syncapp(&a);
+    syncroutes(app, &a, 0, 0);
+    vroute(app->os, "GET", detailsurl(&a, 2), 200,
+        R"({"downloads":[["Deutsch",{"windows":[{"manualUrl":"/downloads/beta/en1installer0","name":"Beta","version":"2.0","size":"2 MB"}]}],)"
+        R"(["Fran\u00e7ais",{"windows":[{"manualUrl":"/downloads/beta/fr1installer0","name":"Beta","version":"2.0","size":"2 MB"}]}]],)"
+        R"("extras":[],"dlcs":[]})");
+    i32 status = -1;
+    runsync(app, &a, &status);
+    expect(t, "synclang status", istr(&a, status), "0");
+    Resolved de = loadresolved(app, &a, "/downloads/beta/en1installer0", "2.0", "2 MB");
+    expect(t, "synclang fallback", istr(&a, de.ok && de.bytes==888), "1");
+    Resolved fr = loadresolved(app, &a, "/downloads/beta/fr1installer0", "2.0", "2 MB");
+    expect(t, "synclang not the second", istr(&a, fr.ok), "0");
+}
+
 // A DLC given since the last sync: neither the listing nor its game's
 // flag says so, but the owned products do, so its game's details are
 // refetched at once, and its files resolved.

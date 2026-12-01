@@ -425,11 +425,18 @@ static void syncplan(SyncTask *s)
     i64     *mtime = s->built->recmtime;
     s->jobs = alloc<SyncJob>(s->perm, lib->files.len);
 
+    // Each game's fallback language, as the view takes it
+    Str *fb = alloc<Str>(s->perm, lib->games.len);
+    for (iz gi = 0; gi < lib->games.len; gi++) {
+        fb[gi] = fallbacklang(s->filter->langs, lib, &lib->games[gi]);
+    }
+
     // The oldest thirtieth of the records not refetched anyway
     Slice<i64 *> cand = {};
     for (iz i = 0; i < lib->files.len; i++) {
         LibFile *f = &lib->files[i];
-        if (wanted(s->filter, f) && f->resolved && !f->nameonly && !s->force && !s->marked[f->game]) {
+        if (wanted(s->filter, fb[f->game], f) && f->resolved && !f->nameonly &&
+            !s->force && !s->marked[f->game]) {
             i64 *pair = alloc<i64>(s->perm, 2);
             pair[0] = mtime[i];
             pair[1] = i;
@@ -446,7 +453,7 @@ static void syncplan(SyncTask *s)
         // A marked game's files all, whatever the filter, so its mark
         // can be cleared
         LibFile *f = &lib->files[i];
-        if (!wanted(s->filter, f) && !s->marked[f->game]) {
+        if (!wanted(s->filter, fb[f->game], f) && !s->marked[f->game]) {
             // -f tries a refused one again: it may have been passing
             if (s->names && !f->resolved && (!f->gone || s->force)) {
                 SyncJob *j = s->jobs + s->njobs++;

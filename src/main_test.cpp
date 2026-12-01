@@ -1287,6 +1287,7 @@ int main()
     test_engine(&t);
     test_token(&t);
     test_sync(&t);
+    test_synclang(&t);
     test_syncdlc(&t);
     test_syncrefetch(&t);
     test_sched(&t);
