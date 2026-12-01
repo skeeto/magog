@@ -86,12 +86,12 @@ struct Item {
     i64            added;     // ms
     b32            paused;    // stopped by the user, kept
     b32            planned;   // a finalize plan was saved
+    b32            removing;  // to discard, then drop
     Slice<Member>  members;
     // The coordinator's, never saved
     u64            job;       // its check, reconcile or finalize job
     i32            jobkind;
     b32            reconcile; // to reconcile before anything else
-    b32            removing;  // to discard, then drop
     b32            gone;      // removed: dropped at the next pump
     i32            unheld;    // its state before a Galaxy hold
 };
@@ -117,6 +117,10 @@ static Str renderitem(Arena *a, Item *it, b32 withrecs)
     }
     if (it->planned) {
         putkey(&w, "planned");
+        putbool(&w, 1);
+    }
+    if (it->removing) {
+        putkey(&w, "removing");
         putbool(&w, 1);
     }
     putkey(&w, "members");
@@ -181,6 +185,7 @@ static Item readitem(Arena *perm, Json *j, b32 *ok)
     it.added    = jsonint(jsonget(j, "added"), 0);
     it.paused   = jsonbool(jsonget(j, "paused"), 0);
     it.planned  = jsonbool(jsonget(j, "planned"), 0);
+    it.removing = jsonbool(jsonget(j, "removing"), 0);
     *ok = it.id>0 && it.state>=0 && safename(it.folder) && safename(it.slug);
     Json *ms = jsonget(j, "members");
     for (iz i = 0; i < jsonlen(ms); i++) {

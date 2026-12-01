@@ -1517,6 +1517,7 @@ static void feedremove(QueueTask *q, Item *it)
         it->removing = 0;  // the disk says its plan began: finish it
         it->why      = "its placing had begun, so it finishes instead";
         q->changes++;
+        q->dirty = 1;
         return;
     }
     // The folders it made stay (a discard keeps them) for a sweep, once
@@ -1862,6 +1863,7 @@ static Str queueremove(QueueTask *q, i64 id)
     }
     it->removing = 1;
     q->changes++;
+    q->dirty = 1;  // a quit before it ends still removes it
     stopitem(q, it, STOP_USER);
     return {};
 }

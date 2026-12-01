@@ -1023,6 +1023,36 @@ static void test_queue(Test *t)
         qstop(w);
     }
 
+    // A quit while removing: the removal is saved, and the next run
+    // finishes it rather than downloading the item again (review #73).
+    // (0: right away; 1: its discard queued, not yet run)
+    for (i32 feeds = 0; feeds < 2; feeds++) {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        Str body  = xbytes(&a, 31<<20, 4);
+        qfile(w, Q_BETA, "1", "beta", "setup_beta.exe", body);
+        qrestart(w, {});
+        qview(w);
+        queueadd(w->q, &w->view, qsets(w, Q_BETA), 0);
+        for (i32 i = 0; i < 40 && !w->q->items[0].members[0].rec.part.ok; i++) {
+            queuefeed(w->q);
+            enginepump(w->e, 0);
+        }
+        expect(t, "queue quit removing", queueremove(w->q, 1).data ? Str("refused") : Str("ok"), "ok");
+        for (i32 i = 0; i < feeds; i++) {
+            queuefeed(w->q);
+        }
+        qstop(w);
+        if (w->app->actlogok) {
+            os_fclose(w->os, w->app->actlog);  // as the process exits
+        }
+        qrestart(w, {});
+        qrun(w, 300);
+        expect(t, "queue quit removed", qstates(w), "");
+        expect(t, "queue quit removed folder", os_stat(w->os, a, "/lib/beta").exists ? Str("left") : Str("gone"), "gone");
+        qstop(w);
+    }
+
     // After a restart, removal is accepted before and during the
     // reconcile, and waits for it before discarding
     // (2: the old process still holds actions.log, so nothing can be
