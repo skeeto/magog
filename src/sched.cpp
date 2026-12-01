@@ -107,6 +107,7 @@ struct Sched {
     i64 pace;       // minimum frame interval: the refresh period
     i64 lastframe;  // start of the last frame
     i64 deadline;   // earliest requested wake, I64MAX if none
+    i64 appat;      // earliest DUE_APP request: kept while minimized
     i32 duewhy;     // DUE_* source of deadline
     i32 owed;       // settle frames owed
     i32 changing;   // frames in a row whose hash differed from the last
@@ -140,6 +141,7 @@ static Sched newsched(i64 now, i64 pace)
     s.pace      = pace;
     s.lastframe = now - pace;  // the first frame need not wait
     s.deadline  = I64MAX;
+    s.appat     = I64MAX;
     s.owed     = SETTLE_INPUT;  // the first frames
     s.force    = 1;
     return s;
@@ -186,6 +188,9 @@ static void schedat(Sched *s, i64 t, i32 why)
         s->deadline = t;
         s->duewhy   = why;
     }
+    if (why==DUE_APP && t<s->appat) {
+        s->appat = t;
+    }
 }
 
 static void schedminimize(Sched *s, b32 minimized)
@@ -200,7 +205,12 @@ static void schedminimize(Sched *s, b32 minimized)
 static i64 schedtimeout(Sched *s)
 {
     if (s->minimized) {
-        return -1;  // still woken to drain the mailbox
+        // Woken to drain the mailbox, and for the app's own timers
+        if (s->appat == I64MAX) {
+            return -1;
+        }
+        i64 t = s->appat - s->now;
+        return t>0 ? t : 0;
     }
     if (s->owed || s->busy || s->force) {
         i64 t = s->lastframe + s->pace - s->now;
@@ -241,6 +251,17 @@ static b32 scheddue(Sched *s)
            s->now >= s->lastframe + s->pace;
 }
 
+// Minimized, with a DUE_APP request come due: the caller runs its timed
+// work with no frame, then asks again for what it still waits on.
+static b32 schedtimer(Sched *s)
+{
+    if (!s->minimized || s->appat>s->now) {
+        return 0;
+    }
+    s->appat = I64MAX;
+    return 1;
+}
+
 // Begin a frame, consuming the requests made so far. Returns 0 if a
 // frame is already running, which then owes another.
 static b32 schedbegin(Sched *s)
@@ -252,6 +273,7 @@ static b32 schedbegin(Sched *s)
     s->inframe   = 1;
     s->lastframe = s->now;
     s->deadline  = I64MAX;
+    s->appat     = I64MAX;
     s->duewhy    = DUE_NONE;
     return 1;
 }

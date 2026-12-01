@@ -20,6 +20,7 @@ struct Sim {
     iz    stale;
     i64   atduring;     // every frame declares this deadline until it passes
     b32   dirtyduring;  // the next frame (once) makes new work
+    i64   timerevery;   // a timed run (minimized) asks again this much later
 };
 
 static Sim newsim(Arena *a, i64 pace)
@@ -89,6 +90,15 @@ static void simrun(Sim *m, i64 until)
             return;
         }
         m->s.now += t;
+        if (schedtimer(&m->s)) {
+            putbyte(&m->trace, 'T');
+            putbyte(&m->trace, '@');
+            print(&m->trace, m->s.now/1000);
+            putbyte(&m->trace, ' ');
+            if (m->timerevery) {
+                schedat(&m->s, m->s.now + m->timerevery, DUE_APP);
+            }
+        }
         if (scheddue(&m->s)) {
             simframe(m);
         }
@@ -281,6 +291,27 @@ static void test_sched(Test *t)
         schedminimize(&m.s, 0);
         simrun(&m, 3000000);
         expect(t, "sched.restored", simtrace(&m), "FP@2000 F@2016 F@2033 | wait");
+    }
+
+    // Minimized, the app's own timers still run, with no frame, and ask
+    // again; other deadlines (the clock, a caret) wake nothing
+    {
+        Sim m = newsim(&a, PACE60);
+        simrun(&m, 1000000);
+        simtrace(&m);
+        schedminimize(&m.s, 1);
+        schedat(&m.s, 1200000, DUE_CLOCK);
+        schedat(&m.s, 1500000, DUE_APP);
+        m.timerevery = 1000000;
+        simrun(&m, 4000000);
+        expect(t, "sched.minimized timer", simtrace(&m), "T@1500 T@2500 T@3500 | t=4500");
+        m.timerevery = 0;
+        simrun(&m, 6000000);
+        expect(t, "sched.minimized timer once", simtrace(&m), "T@4500 | wait");
+        m.s.now = 6000000;
+        schedminimize(&m.s, 0);
+        simrun(&m, 7000000);
+        expect(t, "sched.minimized timer restored", simtrace(&m), "FP@6000 F@6016 | wait");
     }
 
     // The staleness probe runs once, 250 ms after going idle; it is

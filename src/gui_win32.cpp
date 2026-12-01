@@ -1230,6 +1230,9 @@ static void hooktick(void *p)
 {
     Gui *g = (Gui *)p;
     g->sched.now = os_ticks(g->os);
+    if (schedtimer(&g->sched)) {
+        gui_timer(g);
+    }
     if (scheddue(&g->sched)) {
         gui_frame(g);
     }

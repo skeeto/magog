@@ -1449,41 +1449,15 @@ static void pumpalias(Gui *g)
     }
 }
 
-static void gui_frame(Gui *g)
+// Work on timers, at the top of every frame, and also while minimized,
+// when no frame runs (gui_timer).
+static void guitimers(Gui *g)
 {
     Sched *s = &g->sched;
-    s->now = os_ticks(g->os);
-    if (!schedbegin(s)) {
-        return;
-    }
-    g->frame.beg = g->framebase;
-    ImGuiIO &io = ImGui::GetIO();
-    if (s->now-g->lastkey >= CARET_STOP) {
-        io.ConfigInputTextCursorBlink = 0;
-    }
-
-    // The progress tick: what a sync or a download shows changes only here
     pumpqueue(g);
     pumpscan(g);
     pumptrash(g);
     pumpalias(g);
-    i64 period = g->focused ? TICK_FOCUSED : TICK_UNFOCUSED;
-    b32 ticked = syncing(g) || transferring(g);
-    if (ticked && s->now-g->lasttick>=period) {
-        if (syncing(g)) {
-            g->shown.on    = 1;
-            g->shown.stage = g->sync->stage;
-            g->shown.done  = g->sync->nresolved + g->sync->nnamed;
-            g->shown.total = g->sync->nwanted + g->sync->nnames;
-        }
-        if (transferring(g)) {
-            tickqueue(g, s->now);
-        }
-        g->lasttick = s->now;
-    }
-    if (!transferring(g) && g->totalrate.len) {
-        resetrates(g);
-    }
     if (g->lock<0 && s->now>=g->lockretry) {
         g->lock      = enginelock(g->app, g->frame);
         g->lockretry = s->now + LOCK_RETRY;
@@ -1494,25 +1468,12 @@ static void gui_frame(Gui *g)
         os_guiclipwatch(g->os, 0);
         g->signerr = "Stopped watching the clipboard after 10 minutes.";
     }
-    if (g->viewdirty) {
-        viewupdate(g);
-    }
+}
 
-    os_guinewframe(g->os);
-    os_guikeyrepeat(g->os, &io.KeyRepeatDelay, &io.KeyRepeatRate);
-    ImGui::NewFrame();
-    uiframe(g);
-    ImGui::Render();
-    if (g->engine && !g->quit) {
-        iconsask(&g->icons, g->engine, &g->task.t);
-    }
-
-    u32 busy = uiscan();
-    busy |= g->nleaving ? (u32)BUSY_APP : 0;
-    uideadlines(g, s);
-    if (syncing(g) || transferring(g)) {
-        schedat(s, g->lasttick + period, DUE_STREAM);
-    }
+// What those timers wait for, asked after every frame and timed run.
+static void guideadlines(Gui *g)
+{
+    Sched *s = &g->sched;
     if (i64 at = g->q && !g->quit ? queuewake(g->q, 1) : 0) {
         i64 ms = at - os_time(g->os);
         schedat(s, s->now + (ms>0 ? ms : 0)*1000, DUE_APP);  // held: may start
@@ -1535,6 +1496,68 @@ static void gui_frame(Gui *g)
     if (g->watching) {
         schedat(s, g->watchuntil, DUE_APP);
     }
+}
+
+// Minimized, a timer came due: its work runs, with nothing drawn.
+static void gui_timer(Gui *g)
+{
+    g->frame.beg = g->framebase;  // never inside a frame
+    guitimers(g);
+    guideadlines(g);
+}
+
+static void gui_frame(Gui *g)
+{
+    Sched *s = &g->sched;
+    s->now = os_ticks(g->os);
+    if (!schedbegin(s)) {
+        return;
+    }
+    g->frame.beg = g->framebase;
+    ImGuiIO &io = ImGui::GetIO();
+    if (s->now-g->lastkey >= CARET_STOP) {
+        io.ConfigInputTextCursorBlink = 0;
+    }
+
+    // The progress tick: what a sync or a download shows changes only here
+    guitimers(g);
+    i64 period = g->focused ? TICK_FOCUSED : TICK_UNFOCUSED;
+    b32 ticked = syncing(g) || transferring(g);
+    if (ticked && s->now-g->lasttick>=period) {
+        if (syncing(g)) {
+            g->shown.on    = 1;
+            g->shown.stage = g->sync->stage;
+            g->shown.done  = g->sync->nresolved + g->sync->nnamed;
+            g->shown.total = g->sync->nwanted + g->sync->nnames;
+        }
+        if (transferring(g)) {
+            tickqueue(g, s->now);
+        }
+        g->lasttick = s->now;
+    }
+    if (!transferring(g) && g->totalrate.len) {
+        resetrates(g);
+    }
+    if (g->viewdirty) {
+        viewupdate(g);
+    }
+
+    os_guinewframe(g->os);
+    os_guikeyrepeat(g->os, &io.KeyRepeatDelay, &io.KeyRepeatRate);
+    ImGui::NewFrame();
+    uiframe(g);
+    ImGui::Render();
+    if (g->engine && !g->quit) {
+        iconsask(&g->icons, g->engine, &g->task.t);
+    }
+
+    u32 busy = uiscan();
+    busy |= g->nleaving ? (u32)BUSY_APP : 0;
+    uideadlines(g, s);
+    if (syncing(g) || transferring(g)) {
+        schedat(s, g->lasttick + period, DUE_STREAM);
+    }
+    guideadlines(g);
     u64   hash = drawhash(ImGui::GetDrawData());
     Frame f    = schedend(s, hash, busy);
     if (f.keyup) {
@@ -1566,6 +1589,9 @@ static void gui_run(Gui *g)
             break;
         }
         s->now = os_ticks(g->os);
+        if (schedtimer(s)) {
+            gui_timer(g);
+        }
         if (scheddue(s)) {
             gui_frame(g);
         }
