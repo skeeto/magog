@@ -1053,6 +1053,42 @@ static void test_queue(Test *t)
         qstop(w);
     }
 
+    // A finished item stops its set being queued again only while its
+    // files are still in place, and only in its own library (review #74)
+    {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        Str body  = xbytes(&a, 2<<20, 7);
+        qfile(w, Q_BETA, "1", "beta", "setup_beta.exe", body);
+        qrestart(w, {});
+        qview(w);
+        queueadd(w->q, &w->view, qsets(w, Q_BETA), 0);
+        qrun(w, 300);
+        expect(t, "queue redo done", qstates(w), "1:done(placed)");
+        AddSum s = queueadd(w->q, &w->view, qsets(w, Q_BETA), 0);
+        expect(t, "queue redo stale view", istr(&a, s.items), "0");
+        expect(t, "queue redo gone", istr(&a, os_remove(w->os, a, "/lib/beta/setup_beta.exe", {})), "1");
+        qview(w);
+        s = queueadd(w->q, &w->view, qsets(w, Q_BETA), 0);
+        expect(t, "queue redo removed", istr(&a, s.items), "1");
+        qrun(w, 300);
+        expect(t, "queue redo again", qstates(w), "1:done(placed) 2:done(placed)");
+        expect(t, "queue redo file", qsame(w->os, &a, "/lib/beta/setup_beta.exe", body), "same");
+        qstop(w);
+
+        // Another library's queue, all finished: none of it loads here
+        Str path = queuepath(w->app, &a);
+        Str text = os_read(w->os, &a, path, 1<<20);
+        iz  at   = find(text, "\"root\":\"/lib\"");
+        expect(t, "queue redo root", istr(&a, at>=0), "1");
+        Str moved = concat(&a, concat(&a, Str{text.data, at}, "\"root\":\"/lib2\""),
+                           Str{text.data+at+13, text.len-at-13});
+        vput(w->os, path, moved);
+        qrestart(w, {});
+        expect(t, "queue redo foreign", qstates(w), "");
+        qstop(w);
+    }
+
     // After a restart, removal is accepted before and during the
     // reconcile, and waits for it before discarding
     // (2: the old process still holds actions.log, so nothing can be

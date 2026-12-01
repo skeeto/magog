@@ -460,7 +460,8 @@ static Str queueload(QueueTask *q)
                 addleftover(q, f, dr, id);
             }
         }
-        for (Json *j = items->child; j; j = j->next) {
+        // Another library's finished items mean nothing here
+        for (Json *j = foreign ? 0 : items->child; j; j = j->next) {
             b32  ok = 0;
             Item it = readitem(&scratch, j, &ok);
             if (!ok) {
@@ -713,19 +714,26 @@ static Item *finditem(QueueTask *q, QueueIndex *x, i64 game, Str setkey, b32 don
     return at ? q->items.data + *at - 1 : 0;
 }
 
-// Whether a finished item already placed exactly these files: then a
-// view showing them missing is older than that.
-static b32 sameasdone(Item *done, Item *it)
+// Whether a finished item already placed exactly these files, and they
+// are still there: then a view showing them missing is older than that.
+static b32 sameasdone(Fs *fs, Arena scratch, Item *done, Item *it)
 {
+    Os *os = fs->app->os;
     for (iz k = 0; k < it->members.len; k++) {
         Rec *r     = &it->members[k].rec;
         b32  found = 0;
-        for (iz j = 0; j < done->members.len; j++) {
+        for (iz j = 0; !found && j < done->members.len; j++) {
             Rec *d = &done->members[j].rec;
-            found |= equalfold(d->file, r->file) && d->bytes==r->bytes &&
+            found  = equalfold(d->file, r->file) && d->bytes==r->bytes &&
                      equalfold(d->md5, r->md5);
         }
         if (!found) return 0;
+        Arena  t   = scratch;
+        Str    rel = concat(&t, concat(&t, done->folder, "/"), r->file);
+        FileId at  = os_fileid(os, t, rootpath(&t, fs, rel));
+        if (!at.ok || at.isdir || at.reparse || at.size!=r->bytes) {
+            return 0;  // removed or changed since
+        }
     }
     return 1;
 }
@@ -808,7 +816,7 @@ static AddSum addsets(QueueTask *q, View *v, Slice<i32> sets, b32 anyfile, b32 a
             continue;
         }
         Item *done = finditem(q, &x, g->id, s->key, 1);
-        if (done && sameasdone(done, &it)) {
+        if (done && sameasdone(q->fs, scratch, done, &it)) {
             r.queued++;
             continue;
         }

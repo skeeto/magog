@@ -2032,7 +2032,7 @@ static ConfirmPlan *planconfirm(Gui *g, Arena *a, Arena scratch, Slice<i32> sets
             p->lines = push(a, p->lines, concat(a, it.title, concat(a,
                             " \xe2\x80\xba ", concat(a, it.setkey, "  resume"))));
             continue;
-        } else if (have || (done && sameasdone(done, &it)) ||
+        } else if (have || (done && sameasdone(g->fs, t, done, &it)) ||
                    !dropqueued(g->q, &x, &t, &it, planned)) {
             p->sum.queued++;  // queueadd skips it
             continue;
