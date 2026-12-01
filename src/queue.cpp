@@ -4,7 +4,8 @@
 // library folder, as items (finalize.cpp), in queue.json. Only the
 // coordinator writes queue.json; each member's durable record is its
 // sidecar, written only by the job that owns the member at the time, and
-// on loading the sidecar wins. Item ids are never reused.
+// on loading the sidecar wins, except over a kept or placed member, which
+// no job owns any more. Item ids are never reused.
 //
 // A pump, queuefeed, starts jobs while the pools have room and saves the
 // queue when it changed. Outcomes arrive in queuedone, which applies them
@@ -367,7 +368,7 @@ static b32 queuedinto(App *app, Arena scratch, Str folder)
     return 0;
 }
 
-// Load queue.json, each member's sidecar winning over what it lists.
+// Load queue.json, each unfinished member's sidecar winning over it.
 // Every unfinished item is reconciled before anything else runs. Null,
 // or why it could not be loaded.
 // Whether path is folder or inside it.
@@ -471,7 +472,10 @@ static Str queueload(QueueTask *q)
                 Str     side = os_read(os, &scratch, path, 1<<22);
                 b32     rok  = 0;
                 Rec     r    = side.data ? parserec(&scratch, side, &rok) : Rec{};
-                if (rok && r.item==it.id && r.index==k) {
+                // No job writes a kept or placed member's record: queue.json
+                // has the only current copy, and a sidecar is older
+                b32 done = m->state==M_KEEP || m->state==M_PLACED;
+                if (rok && r.item==it.id && r.index==k && !done) {
                     // The job only raises these, the coordinator (retry)
                     // only lowers them, and saves them in queue.json
                     r.game   = it.game;

@@ -913,6 +913,20 @@ static void test_queue(Test *t)
             expect(t, "queue galaxy kept", qstates(w), "1:done(keep)");
             expect(t, "queue galaxy no fetch", istr(&a, r.fetched - before), "0");
             expect(t, "queue galaxy same id", sameid(os_fileid(w->os, a, fin), part) ? Str("same") : Str("other"), "same");
+
+            // A sidecar left from before the check (reconcile saved it
+            // with staged cleared) never replaces what only the queue
+            // recorded about a kept member (review #134)
+            Rec stale    = r;
+            stale.staged = {};
+            stale.mtime  = 0;
+            stale.gotmd5 = {};
+            saverec(w->app, a, &stale);
+            qrestart(w, {});
+            Rec now = w->q->items[0].members[0].rec;
+            expect(t, "queue galaxy kept staged", sameid(now.staged, r.staged) ? Str("same") : Str("lost"), "same");
+            expect(t, "queue galaxy kept mtime", istr(&a, now.mtime==r.mtime && r.mtime), "1");
+            expect(t, "queue galaxy kept md5", now.gotmd5==r.gotmd5 && r.gotmd5.len ? Str("same") : Str("lost"), "same");
         } else {
             expect(t, "queue galaxy refetched", qstates(w), "1:done(placed)");
             expect(t, "queue galaxy fetched", istr(&a, r.fetched - before), "4");
