@@ -630,6 +630,35 @@ static void test_compactverified(Test *t)
 
 static void test_queue(Test *t)
 {
+    // One file name in one folder from three sets (here versions): the
+    // same file is fetched once, and another at that name blocks
+    {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        fixdetails(w->app, 2, R"({"downloads":[)"
+            R"(["English",{"windows":[{"manualUrl":"/downloads/beta/en1installer0","name":"Beta","version":"1","size":"1 MB"}]}],)"
+            R"(["German",{"windows":[{"manualUrl":"/downloads/beta/de1installer0","name":"Beta","version":"2","size":"1 MB"}]}],)"
+            R"(["French",{"windows":[{"manualUrl":"/downloads/beta/fr1installer0","name":"Beta","version":"3","size":"1 MB"}]}]],)"
+            R"("extras":[],"dlcs":[]})");
+        Str body  = xbytes(&a, 1<<20, 7);
+        Str other = xbytes(&a, 1<<20, 8);
+        qfile(w, Q_BETA, "1", "beta", "setup_beta.exe", body);
+        qfile(w, "/downloads/beta/de1installer0", "2", "beta", "setup_beta.exe", body);
+        qfile(w, "/downloads/beta/fr1installer0", "3", "beta", "setup_beta.exe", other);
+        qrestart(w, {});
+        qview(w);
+        AddSum en = queueadd(w->q, &w->view, qsets(w, Q_BETA), 1);
+        expect(t, "queue samename en", addstr(&a, en), "1 items 1 files 1048576 bytes 0 checks 0 queued 0 resumed");
+        AddSum de = queueadd(w->q, &w->view, qsets(w, "/downloads/beta/de1installer0"), 1);
+        expect(t, "queue samename de", addstr(&a, de), "0 items 0 files 0 bytes 0 checks 1 queued 0 resumed");
+        AddSum fr = queueadd(w->q, &w->view, qsets(w, "/downloads/beta/fr1installer0"), 1);
+        expect(t, "queue samename fr", concat(&a, addstr(&a, fr), istr(&a, fr.blocked)),
+               "1 items 0 files 0 bytes 0 checks 0 queued 0 resumed1");
+        expect(t, "queue samename states", qstates(w),
+               "1:queued(todo) 2:blocked(todo) why=setup_beta.exe is queued at another size or checksum");
+        qstop(w);
+    }
+
     // Beta is missing: queued, fetched, read back, placed, recorded
     {
         Arena   a = t->perm;

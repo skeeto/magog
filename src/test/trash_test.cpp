@@ -48,6 +48,12 @@ static Slice<TrashFile> tfiles(Arena *a, TrashFile *fs, iz n)
     return r;
 }
 
+// trashplan with scratch past what the arguments allocated in a.
+static TrashPlan tplan(Arena *a, Slice<TrashFile> files, TrashInfo bin, Str root, b32 del, b32 onlycopy)
+{
+    return trashplan(*a, files, bin, root, del, onlycopy);
+}
+
 static void test_trashplan(Test *t)
 {
     Arena a = t->perm;
@@ -59,7 +65,7 @@ static void test_trashplan(Test *t)
             tfile("g/b.exe", OLD_SUPERSEDED, 50, 1, 2),
             tfile("g/c.exe", OLD_ARCHIVED,   20, 1, 3),
         };
-        TrashPlan p = trashplan(tfiles(&a, fs, countof(fs)), tbin(100, 40, 0), "/lib", 0, 0);
+        TrashPlan p = tplan(&a, tfiles(&a, fs, countof(fs)), tbin(100, 40, 0), "/lib", 0, 0);
         expect(t, "plan fits", tstatus(&a, &p), "RBR");
         expect(t, "plan fits counts",
                istr(&a, p.nrecycle==2 && p.binbytes==50 && p.binfreed==50 &&
@@ -72,24 +78,24 @@ static void test_trashplan(Test *t)
     // Exactly what's free fits
     {
         TrashFile fs[] = {tfile("g/a.exe", OLD_SUPERSEDED, 60, 1, 1)};
-        TrashPlan p = trashplan(tfiles(&a, fs, 1), tbin(100, 40, 0), "/lib", 0, 0);
+        TrashPlan p = tplan(&a, tfiles(&a, fs, 1), tbin(100, 40, 0), "/lib", 0, 0);
         expect(t, "plan exact", tstatus(&a, &p), "R");
     }
 
     // A bin that deletes at once, or of unknown size, takes nothing
     {
         TrashFile fs[] = {tfile("g/a.exe", OLD_SUPERSEDED, 1, 1, 1)};
-        TrashPlan p = trashplan(tfiles(&a, fs, 1), tbin(100, 0, 1), "/lib", 0, 0);
+        TrashPlan p = tplan(&a, tfiles(&a, fs, 1), tbin(100, 0, 1), "/lib", 0, 0);
         expect(t, "plan nuke", tstatus(&a, &p), "N");
         expect(t, "plan nuke why", p.binwhy, "the Recycle Bin on this drive deletes at once");
         TrashFile gs[] = {tfile("g/a.exe", OLD_SUPERSEDED, 1, 1, 1)};
-        p = trashplan(tfiles(&a, gs, 1), tbin(-1, -1, 0), "/lib", 0, 0);
+        p = tplan(&a, tfiles(&a, gs, 1), tbin(-1, -1, 0), "/lib", 0, 0);
         expect(t, "plan unknown", tstatus(&a, &p), "N");
         expect(t, "plan unknown why", istr(&a, p.binwhy.len > 0), "1");
         TrashFile hs[] = {tfile("g/a.exe", OLD_SUPERSEDED, 1, 1, 1)};
         TrashInfo none = {};
         none.capacity = 100;
-        p = trashplan(tfiles(&a, hs, 1), none, "/lib", 0, 0);
+        p = tplan(&a, tfiles(&a, hs, 1), none, "/lib", 0, 0);
         expect(t, "plan unidentified", tstatus(&a, &p), "N");
     }
 
@@ -99,7 +105,7 @@ static void test_trashplan(Test *t)
             tfile("g/a.exe", OLD_SUPERSEDED, 30, 1, 1),
             tfile("g/b.exe", OLD_ONLYCOPY,   30, 1, 2),
         };
-        TrashPlan p = trashplan(tfiles(&a, fs, 2), tbin(-1, -1, 1), "/lib", 1, 0);
+        TrashPlan p = tplan(&a, tfiles(&a, fs, 2), tbin(-1, -1, 1), "/lib", 1, 0);
         expect(t, "plan delete", tstatus(&a, &p), "DC");
         expect(t, "plan delete counts",
                istr(&a, p.ndelete==1 && p.delfreed==30 && p.nrefused==1 && !p.binwhy.data), "1");
@@ -112,16 +118,16 @@ static void test_trashplan(Test *t)
             tfile("g/b.exe", OLD_SUPERSEDED, 1, 1, 2),
         };
         fs[1].id.sparse = 1;
-        TrashPlan p = trashplan(tfiles(&a, fs, 2), tbin(100, 0, 0), "/lib", 0, 0);
+        TrashPlan p = tplan(&a, tfiles(&a, fs, 2), tbin(100, 0, 0), "/lib", 0, 0);
         expect(t, "plan consent", tstatus(&a, &p), "CS");
         TrashFile gs[] = {
             tfile("g/a.exe", OLD_ONLYCOPY,   1, 1, 1),
             tfile("g/b.exe", OLD_SUPERSEDED, 1, 1, 2),
         };
         gs[1].sparse = 1;  // as the scan saw it
-        p = trashplan(tfiles(&a, gs, 2), tbin(100, 0, 0), "/lib", 0, 1);
+        p = tplan(&a, tfiles(&a, gs, 2), tbin(100, 0, 0), "/lib", 0, 1);
         expect(t, "plan onlycopy", tstatus(&a, &p), "RS");
-        p = trashplan(p.files, tbin(100, 0, 0), "/lib", 0, 0);
+        p = tplan(&a, p.files, tbin(100, 0, 0), "/lib", 0, 0);
         expect(t, "plan again", tstatus(&a, &p), "CS");
     }
 
@@ -135,7 +141,7 @@ static void test_trashplan(Test *t)
         fs[0].preset = TF_MAYBE;
         fs[1].preset = TF_NOTOLD;
         fs[2].preset = TF_GONE;
-        TrashPlan p = trashplan(tfiles(&a, fs, 3), tbin(100, 0, 0), "/lib", 1, 1);
+        TrashPlan p = tplan(&a, tfiles(&a, fs, 3), tbin(100, 0, 0), "/lib", 1, 1);
         expect(t, "plan refusals", tstatus(&a, &p), "MOG");
         expect(t, "plan refusals counts", istr(&a, p.nrefused==3 && !p.ndelete), "1");
     }
@@ -151,7 +157,7 @@ static void test_trashplan(Test *t)
             tfile(ok, OLD_SUPERSEDED, 1, 1, 1),
             tfile(no, OLD_SUPERSEDED, 1, 1, 2),
         };
-        TrashPlan p = trashplan(tfiles(&a, fs, 2), tbin(100, 0, 0), "/lib", 0, 0);
+        TrashPlan p = tplan(&a, tfiles(&a, fs, 2), tbin(100, 0, 0), "/lib", 0, 0);
         expect(t, "plan toolong", tstatus(&a, &p), "RL");
 
         // A trash folder (macOS, Linux): no size or path limit
@@ -162,7 +168,7 @@ static void test_trashplan(Test *t)
             tfile(no,        OLD_SUPERSEDED, (i64)1<<40, 1, 1),
             tfile("g/b.exe", OLD_SUPERSEDED, 1,          1, 2),
         };
-        p = trashplan(tfiles(&a, gs, 2), bin, "/lib", 0, 0);
+        p = tplan(&a, tfiles(&a, gs, 2), bin, "/lib", 0, 0);
         expect(t, "plan nolimit", tstatus(&a, &p), "RR");
         expect(t, "plan nolimit why", istr(&a, !p.binwhy.data), "1");
     }
@@ -175,7 +181,7 @@ static void test_trashplan(Test *t)
             tfile("h/old/2020-01-01/b-1.bin", OLD_ARCHIVED, 20, 2, 6),
             tfile("h/old/2021-01-01/b-1.bin", OLD_ARCHIVED, 20, 2, 6),
         };
-        TrashPlan p = trashplan(tfiles(&a, fs, 3), tbin(1000, 0, 0), "/lib", 0, 0);
+        TrashPlan p = tplan(&a, tfiles(&a, fs, 3), tbin(1000, 0, 0), "/lib", 0, 0);
         expect(t, "plan links", tstatus(&a, &p), "RRR");
         expect(t, "plan links bin", istr(&a, p.binbytes), "50");
         expect(t, "plan links freed", istr(&a, p.binfreed), "20");

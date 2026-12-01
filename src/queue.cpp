@@ -358,8 +358,7 @@ static b32 queuedinto(App *app, Arena scratch, Str folder)
         return 1;
     }
     Json *items = jsonget(d.root, "items");
-    for (iz i = 0; i < jsonlen(items); i++) {
-        Json *it = jsonat(items, i);
+    for (Json *it = items->child; it; it = it->next) {
         if (jsonstr(jsonget(it, "state")) != itemstates[I_DONE] &&
                 equalfold(jsonstr(jsonget(it, "folder")), folder)) {
             return 1;
@@ -441,9 +440,9 @@ static Str queueload(QueueTask *q)
         Json *items = jsonget(d.root, "items");
         Str   root  = jsonstr(jsonget(d.root, "root"));
         b32   any   = 0;
-        for (iz i = 0; i < jsonlen(items); i++) {
-            Str st = jsonstr(jsonget(jsonat(items, i), "state"));
-            any |= st != itemstates[I_DONE];
+        // Siblings, not jsonat: indexing each would be quadratic
+        for (Json *j = items->child; j; j = j->next) {
+            any |= jsonstr(jsonget(j, "state")) != itemstates[I_DONE];
         }
         b32 foreign = root.len && !equalfold(root, q->fs->root);
         if (any && foreign) {
@@ -452,17 +451,17 @@ static Str queueload(QueueTask *q)
         q->next   = jsonint(jsonget(d.root, "next"), 1);
         q->paused = jsonbool(jsonget(d.root, "paused"), 0);
         Json *lo  = jsonget(d.root, "leftover");
-        for (iz i = 0; !foreign && i < jsonlen(lo); i++) {  // never another library's
-            Str f  = jsonstr(jsonget(jsonat(lo, i), "folder"));
-            Str dr = jsonstr(jsonget(jsonat(lo, i), "dir"));
+        for (Json *l = foreign ? 0 : lo->child; l; l = l->next) {  // never another library's
+            Str f  = jsonstr(jsonget(l, "folder"));
+            Str dr = jsonstr(jsonget(l, "dir"));
             if (safename(f) && indir(dr, f)) {
-                FileId id = parseid(jsonstr(jsonget(jsonat(lo, i), "id")));
+                FileId id = parseid(jsonstr(jsonget(l, "id")));
                 addleftover(q, f, dr, id);
             }
         }
-        for (iz i = 0; i < jsonlen(items); i++) {
+        for (Json *j = items->child; j; j = j->next) {
             b32  ok = 0;
-            Item it = readitem(&scratch, jsonat(items, i), &ok);
+            Item it = readitem(&scratch, j, &ok);
             if (!ok) {
                 return "queue.json lists an item magog can't read";
             }
@@ -624,17 +623,90 @@ static Item planitem(Arena *perm, Fs *fs, View *v, i32 si, b32 anyfile, b32 adop
     return r;
 }
 
-// The unfinished item, if any, already holding a game's set.
-static Item *finditem(QueueTask *q, i64 game, Str setkey, b32 done)
+// Where a batch of sets meets the queue: items by game and set key, for
+// finditem, and unfinished items by folder, for dropqueued, so each set
+// costs its own members rather than the whole queue. Items are named by
+// position, as the batch appends to the arrays holding them. In a region
+// of its own, which the batch grows.
+struct ItemRef {
+    ItemRef *next;
+    iz       at;       // in q->items, or in the batch's planned items
+    b32      planned;
+};
+
+struct QueueIndex {
+    Region          *r;
+    Arena            a;
+    Map<iz>         *sets;     // setref -> the first such item's index + 1
+    Map<ItemRef *>  *folders;  // folded folder -> unfinished items there
+};
+
+static Str setref(Arena *a, i64 game, Str setkey, b32 done)
 {
-    for (iz i = 0; i < q->items.len; i++) {
-        Item *it = q->items.data + i;
-        if (!it->gone && it->game==game && it->setkey==setkey &&
-                (it->state==I_DONE) == done) {
-            return it;
+    Buf b(a, 24 + setkey.len);
+    putbyte(&b, done ? 'd' : 'q');
+    print(&b, game);
+    putbyte(&b, ':');
+    print(&b, setkey);
+    return finish(&b);
+}
+
+// Index an item, queued (in q->items at at) or planned in this batch.
+static void indexitem(QueueIndex *x, Item *it, iz at, b32 planned)
+{
+    if (it->gone) {
+        return;
+    }
+    b32 done = it->state == I_DONE;
+    if (!planned) {
+        byte *mark = x->a.beg;
+        Str   key  = setref(&x->a, it->game, it->setkey, done);
+        if (upsert(&x->sets, key, 0)) {
+            x->a.beg = mark;  // an earlier item comes first
+        } else {
+            *upsert(&x->sets, key, &x->a) = at + 1;
         }
     }
-    return 0;
+    if (!done) {
+        ItemRef **head = upsert(&x->folders, foldcase(&x->a, it->folder), &x->a);
+        ItemRef  *r    = alloc<ItemRef>(&x->a);
+        r->next    = *head;
+        r->at      = at;
+        r->planned = planned;
+        *head      = r;
+    }
+}
+
+// An index of the queue as it is. Null-region (and empty) if no memory:
+// then every lookup misses and dropqueued keeps every member.
+static QueueIndex newqindex(QueueTask *q)
+{
+    QueueIndex x = {};
+    x.r = reserve(q->app, reservesize(QUEUE_RESERVE));
+    if (x.r) {
+        x.a = newarena(x.r);
+        for (iz i = 0; i < q->items.len; i++) {
+            indexitem(&x, q->items.data+i, i, 0);
+        }
+    }
+    return x;
+}
+
+static void endqindex(QueueTask *q, QueueIndex *x)
+{
+    unreserve(q->app, x->r);
+    *x = {};
+}
+
+// The first unfinished (or done) item of this set.
+static Item *finditem(QueueTask *q, QueueIndex *x, i64 game, Str setkey, b32 done)
+{
+    if (!x->r) {
+        return 0;
+    }
+    Arena t  = x->a;
+    iz   *at = upsert(&x->sets, setref(&t, game, setkey, done), 0);
+    return at ? q->items.data + *at - 1 : 0;
 }
 
 // Whether a finished item already placed exactly these files: then a
@@ -658,14 +730,16 @@ static b32 sameasdone(Item *done, Item *it)
 // The same name queued in this folder by another item: the same file is
 // fetched once, and another at that name blocks. Drops a planned item's
 // members another item already fetches; 0 if it has none left to fetch.
-static b32 dropqueued(QueueTask *q, Arena *a, Item *it, Slice<Item> more)
+static b32 dropqueued(QueueTask *q, QueueIndex *x, Arena *a, Item *it, Slice<Item> more)
 {
     Slice<Member> keep = {};
     for (iz k = 0; k < it->members.len; k++) {
         Member *m   = it->members.data + k;
         b32     dup = 0;
-        for (iz j = 0; j < q->items.len+more.len; j++) {
-            Item *o = j<q->items.len ? q->items.data+j : more.data+j-q->items.len;
+        Arena     t    = *a;
+        ItemRef **refs = x->r ? upsert(&x->folders, foldcase(&t, it->folder), 0) : 0;
+        for (ItemRef *ref = refs ? *refs : 0; ref; ref = ref->next) {
+            Item *o = ref->planned ? more.data+ref->at : q->items.data+ref->at;
             if (o->gone || o->state==I_DONE || !equalfold(o->folder, it->folder)) {
                 continue;
             }
@@ -700,6 +774,7 @@ static AddSum addsets(QueueTask *q, View *v, Slice<i32> sets, b32 anyfile, b32 a
     AddSum r   = {};
     i64    now = os_time(q->app->os);
     iz     at  = q->items.len;
+    QueueIndex x = newqindex(q);
     for (iz i = 0; i < sets.len; i++) {
         Arena    scratch = qscratch(q);
         FileSet *s       = &v->lib->sets[sets[i]];
@@ -713,7 +788,7 @@ static AddSum addsets(QueueTask *q, View *v, Slice<i32> sets, b32 anyfile, b32 a
         if (!it.members.len) {
             continue;
         }
-        Item *have = finditem(q, g->id, s->key, 0);
+        Item *have = finditem(q, &x, g->id, s->key, 0);
         if (have && have->removing) {
             r.removing++;  // its partial is still being discarded
             continue;
@@ -728,13 +803,13 @@ static AddSum addsets(QueueTask *q, View *v, Slice<i32> sets, b32 anyfile, b32 a
             }
             continue;
         }
-        Item *done = finditem(q, g->id, s->key, 1);
+        Item *done = finditem(q, &x, g->id, s->key, 1);
         if (done && sameasdone(done, &it)) {
             r.queued++;
             continue;
         }
 
-        if (!dropqueued(q, &scratch, &it, {})) {
+        if (!dropqueued(q, &x, &scratch, &it, {})) {
             r.queued++;
             continue;
         }
@@ -758,7 +833,9 @@ static AddSum addsets(QueueTask *q, View *v, Slice<i32> sets, b32 anyfile, b32 a
             fsnewdir(q->fs, it.folder);
         }
         q->items = push(&q->mem, q->items, copyitem(&q->mem, it));
+        indexitem(&x, &q->items[q->items.len-1], q->items.len-1, 0);
     }
+    endqindex(q, &x);
     if (q->items.len>at || r.resumed) {
         if (!queuesave(q)) {
             q->items.len = at;  // never started, never saved
@@ -1031,11 +1108,11 @@ static void finalizedone(QueueTask *q, Item *it, JobDone *d)
         leave(q, it);
         JsonDoc doc = jsonparse(&scratch, d->out.data);
         Json   *vs  = jsonget(doc.root, "verified");
-        for (iz i = 0; i < jsonlen(vs); i++) {
+        for (Json *e = vs->child; e; e = e->next) {
             Arena   t = scratch;
             Buf     b(&t);
             JsonOut w = {&b};
-            putjson(&w, jsonat(vs, i));
+            putjson(&w, e);
             verifylog(q->app, t, finish(&b));
         }
     } break;
@@ -1232,6 +1309,8 @@ static u64 qstart(QueueTask *q, Item *it, Member *m, i32 kind, i64 n0)
 {
     if (q->sweep && equalfold(q->sweepfolder, it->folder)) {
         return 0;  // after the sweep: it may remove an empty !Temp
+    } else if (poolfull(q->e, poolof(kind))) {
+        return 0;  // before the work below, which a full pool would waste
     }
     Arena   scratch = qscratch(q);
     JobSpec s       = {};

@@ -555,6 +555,18 @@ static u64 enqueue(Engine *e, Task *t, i32 pool, JobSpec spec)
     return spec.id;
 }
 
+// Whether enqueue on this pool would fail now: its queue is full, or the
+// engine is quitting. Only workers take from a queue, so a pool seen
+// with room keeps it until its caller enqueues.
+static b32 poolfull(Engine *e, i32 pool)
+{
+    Pool *p = e->pools + pool;
+    os_lock(&p->lock);
+    b32 r = p->quit || p->len==QUEUE_LEN;
+    os_unlock(&p->lock);
+    return r;
+}
+
 // Stop a job: one still queued never runs, and is settled at once; a
 // running one has its request cancelled and its sleep cut short, and
 // reports "stopped" if that ended it. Returns 0 if no such job is queued

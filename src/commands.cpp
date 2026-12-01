@@ -677,11 +677,12 @@ static i32 cmdplan(App *app, Arena scratch, Opts *o)
                 print(out, m->rec.file);
                 print(out, "  ");
                 printsize(out, m->rec.bytes);
-                FileState *fs = 0;
-                for (iz fi = 0; fi < v->lib->files.len; fi++) {
-                    LibFile *f = &v->lib->files[fi];
-                    if (f->game==v->lib->sets[sets[i]].game && f->resolved &&
-                            equalfold(f->filename, m->rec.file)) {
+                FileState *fs  = 0;  // the set's own files, as planconfirm
+                FileSet   *set = &v->lib->sets[sets[i]];
+                for (i32 j = 0; j < set->nmember; j++) {
+                    i32      fi = v->lib->members[set->member+j];
+                    LibFile *f  = &v->lib->files[fi];
+                    if (f->resolved && equalfold(f->filename, m->rec.file)) {
                         fs = v->scan->files + fi;
                     }
                 }

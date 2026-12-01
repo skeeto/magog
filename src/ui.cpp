@@ -2012,6 +2012,7 @@ static ConfirmPlan *planconfirm(Gui *g, Arena *a, Arena scratch, Slice<i32> sets
     i64          now    = os_time(g->os);
     i32          added  = 0;  // new items: queueadd numbers only these
     Slice<Item>  planned = {};  // queueadd sees each before the next
+    QueueIndex   x       = newqindex(g->q);
     for (iz i = 0; i < sets.len; i++) {
         Arena t     = scratch;
         u8   *prior = p->sum.longest.data;
@@ -2021,8 +2022,8 @@ static ConfirmPlan *planconfirm(Gui *g, Arena *a, Arena scratch, Slice<i32> sets
         }
         FileSet *s = &lib->sets[sets[i]];
         i64      id = lib->games[s->game].id;
-        Item    *have = finditem(g->q, id, s->key, 0);
-        Item    *done = finditem(g->q, id, s->key, 1);
+        Item    *have = finditem(g->q, &x, id, s->key, 0);
+        Item    *done = finditem(g->q, &x, id, s->key, 1);
         if (!it.members.len) {
             continue;
         } else if (have && have->paused && !have->removing) {
@@ -2032,13 +2033,14 @@ static ConfirmPlan *planconfirm(Gui *g, Arena *a, Arena scratch, Slice<i32> sets
                             " \xe2\x80\xba ", concat(a, it.setkey, "  resume"))));
             continue;
         } else if (have || (done && sameasdone(done, &it)) ||
-                   !dropqueued(g->q, &t, &it, planned)) {
+                   !dropqueued(g->q, &x, &t, &it, planned)) {
             p->sum.queued++;  // queueadd skips it
             continue;
         }
         p->items++;
         added++;
         planned = push(a, planned, plannedcopy(a, &it));
+        indexitem(&x, &planned[planned.len-1], planned.len-1, 1);
         if (it.state == I_BLOCKED) {
             // Queued, but waiting on the user: nothing fetched for now
             p->sum.blocked++;
@@ -2078,6 +2080,7 @@ static ConfirmPlan *planconfirm(Gui *g, Arena *a, Arena scratch, Slice<i32> sets
             p->lines = push(a, p->lines, clone(a, finish(&l)));
         }
     }
+    endqindex(g->q, &x);
     return p;
 }
 

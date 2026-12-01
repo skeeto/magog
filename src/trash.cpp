@@ -81,26 +81,45 @@ struct TrashPlan {
     Str binwhy;      // why the bin takes nothing, or null
 };
 
+// The files of one identity in a plan: hard links to one file.
+struct LinkGroup {
+    LinkGroup *next;
+    i64        size;
+    i32        links;  // the file's, as stat'd
+    i32        n;      // of them in the set
+};
+
 // Bytes freed on disk by removing these files: a file with other hard
-// links outside the set frees nothing.
-static i64 freedbytes(Slice<TrashFile> fs, b32 (*in)(TrashFile *, void *), void *ctx)
+// links outside the set frees nothing. Linear: files are grouped by
+// identity in scratch.
+static i64 freedbytes(Arena scratch, Slice<TrashFile> fs, b32 (*in)(TrashFile *, void *), void *ctx)
 {
-    i64 freed = 0;
+    i64              freed  = 0;
+    Map<LinkGroup *> *byid  = 0;
+    LinkGroup        *groups = 0;
     for (iz i = 0; i < fs.len; i++) {
         TrashFile *f = fs.data + i;
-        if (!in(f, ctx)) continue;
-        i32 n = 0;
-        b32 first = 1;
-        for (iz k = 0; k < fs.len; k++) {
-            TrashFile *o = fs.data + k;
-            if (in(o, ctx) && sameid(o->id, f->id)) {
-                n++;
-                first &= k >= i;
-            }
+        if (!in(f, ctx)) {
+            continue;
+        } else if (!f->id.ok) {
+            freed += 0>=f->id.links ? f->id.size : 0;  // matches nothing
+            continue;
         }
-        if (first && n>=f->id.links) {
-            freed += f->id.size;
+        u64 raw[2] = {f->id.volume, f->id.index};
+        Str key    = {(u8 *)raw, (iz)sizeof(raw)};
+        LinkGroup **g = upsert(&byid, key, 0);
+        if (!g) {
+            g  = upsert(&byid, clone(&scratch, key), &scratch);
+            *g = alloc<LinkGroup>(&scratch);
+            (*g)->next  = groups;
+            (*g)->size  = f->id.size;
+            (*g)->links = f->id.links;
+            groups = *g;
         }
+        (*g)->n++;
+    }
+    for (LinkGroup *g = groups; g; g = g->next) {
+        freed += g->n>=g->links ? g->size : 0;
     }
     return freed;
 }
@@ -115,7 +134,7 @@ static b32 indelete(TrashFile *f, void *)
 // to a refusal (TF_NOTOLD, TF_MAYBE, TF_GONE) or TF_RECYCLE. Pure but
 // for each status: the bin as read, the root for path lengths. Planning
 // again (other consent) starts over from the presets.
-static TrashPlan trashplan(Slice<TrashFile> files, TrashInfo bin, Str root, b32 del, b32 onlycopy)
+static TrashPlan trashplan(Arena scratch, Slice<TrashFile> files, TrashInfo bin, Str root, b32 del, b32 onlycopy)
 {
     TrashPlan p = {};
     p.files = files;
@@ -164,8 +183,8 @@ static TrashPlan trashplan(Slice<TrashFile> files, TrashInfo bin, Str root, b32 
             p.nrefused++;
         }
     }
-    p.binfreed = freedbytes(files, inrecycle, 0);
-    p.delfreed = freedbytes(files, indelete, 0);
+    p.binfreed = freedbytes(scratch, files, inrecycle, 0);
+    p.delfreed = freedbytes(scratch, files, indelete, 0);
     return p;
 }
 
@@ -365,7 +384,7 @@ static void trashstats(TrashTask *t, JobOut *o)
     bin.nuke     = o->status>>1 & 1;
     bin.nolimit  = o->status>>2 & 1;
     bin.maxpath  = o->status >> 3;
-    t->plan = trashplan(fs, bin, t->fs->root, t->del, t->onlycopy);
+    t->plan = trashplan(*t->perm, fs, bin, t->fs->root, t->del, t->onlycopy);
 }
 
 static void trashfeed(TrashTask *t)
@@ -574,7 +593,7 @@ static void trashconsent(TrashTask *t, b32 onlycopy)
 {
     if (t->stage==TR_READY && onlycopy!=t->onlycopy) {
         t->onlycopy = onlycopy;
-        t->plan = trashplan(t->plan.files, t->plan.bin, t->fs->root, t->del, onlycopy);
+        t->plan = trashplan(*t->perm, t->plan.files, t->plan.bin, t->fs->root, t->del, onlycopy);
     }
 }
 
