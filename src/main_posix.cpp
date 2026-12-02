@@ -830,7 +830,13 @@ static Dirent *os_list(Os *os, Arena *a, Str path)
     }
 
     Dirent *head = 0;
-    for (struct dirent *e; (e = readdir(dir));) {
+    for (;;) {
+        errno = 0;
+        struct dirent *e = readdir(dir);
+        if (!e) {
+            head = errno ? 0 : head;  // cut short is no listing
+            break;
+        }
         Str name = fromcstr(e->d_name);
         if (name == "." || name == "..") {
             continue;
@@ -1879,8 +1885,25 @@ static void os_keepawake(Os *os, b32 on)
 // async-signal-safe calls, everything prepared ahead.
 static b32 launch(char const *prog, char **argv)
 {
+    // Closed by a successful exec, written to by a failed one: whether
+    // the program started, without waiting for it
+    i32 p[2];
+    #ifdef __APPLE__
+    if (pipe(p)) {
+        return 0;
+    }
+    fcntl(p[0], F_SETFD, FD_CLOEXEC);
+    fcntl(p[1], F_SETFD, FD_CLOEXEC);
+    #else
+    if (pipe2(p, O_CLOEXEC)) {
+        return 0;
+    }
+    #endif
+
     pid_t pid = fork();
     if (pid < 0) {
+        close(p[0]);
+        close(p[1]);
         return 0;
     } else if (!pid) {
         setsid();
@@ -1888,6 +1911,7 @@ static b32 launch(char const *prog, char **argv)
         if (gpid) {
             _exit(gpid<0 ? 127 : 0);
         }
+        close(p[0]);
         i32 null = open("/dev/null", O_RDWR|O_CLOEXEC);  // dup2 clears it
         if (null >= 0) {
             dup2(null, 0);
@@ -1902,11 +1926,18 @@ static b32 launch(char const *prog, char **argv)
         sigemptyset(&none);
         sigprocmask(SIG_SETMASK, &none, 0);
         execvp(prog, argv);
+        u8 failed = 1;
+        (void)!write(p[1], &failed, 1);
         _exit(127);
     }
+    close(p[1]);
     i32 status = 0;
     while (waitpid(pid, &status, 0)<0 && errno==EINTR) {}
-    return WIFEXITED(status) && !WEXITSTATUS(status);
+    u8 failed = 0;
+    iz got    = 0;
+    while ((got = read(p[0], &failed, 1))<0 && errno==EINTR) {}
+    close(p[0]);
+    return WIFEXITED(status) && !WEXITSTATUS(status) && got==0;
 }
 
 static b32 os_openurl(Os *, Arena scratch, Str url)

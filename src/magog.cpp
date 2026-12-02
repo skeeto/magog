@@ -235,7 +235,8 @@ static Str        os_readat(Os *, Arena *, Str path, i64 off, iz len);
 static b32        os_write(Os *, Arena, Str path, Str data);
 // Create a directory and all its parents. Only for the data directory.
 static b32        os_mkdirs(Os *, Arena, Str path);
-// List a directory, excluding "." and "..". Null when empty or missing.
+// List a directory, excluding "." and "..". Null when empty, missing,
+// or not listed to the end.
 static Dirent    *os_list(Os *, Arena *, Str path);
 // Whether a directory lists with no entries, stopping at the first.
 // False when it has some, or can't be listed.

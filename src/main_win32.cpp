@@ -746,8 +746,9 @@ static Dirent *os_list(Os *, Arena *a, Str path)
         d->next    = head;
         head = d;
     } while (FindNextFileW(h, &fd));
+    b32 ok = GetLastError() == 18;  // ERROR_NO_MORE_FILES: else cut short
     FindClose(h);
-    return head;
+    return ok ? head : 0;
 }
 
 static b32 os_isempty(Os *, Arena scratch, Str path)
@@ -1129,8 +1130,10 @@ static b32 os_hardlink(Os *os, Arena scratch, Str existing, Str link)
     if (!src || !dst) {
         return 0;
     }
+    // Data access, so the share mode counts: an attributes-only open
+    // takes no part in sharing checks, and would deny nothing
     uz h = CreateFileW(
-        src, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, 0, OPEN_EXISTING,
+        src, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING,
         FILE_FLAG_OPEN_REPARSE_POINT, 0
     );
     if (h == INVALID_HANDLE_VALUE) {
@@ -1936,10 +1939,16 @@ static b32 os_running(Os *, Arena scratch, Str exe)
 
 static i32 interrupted;  // atomic: set by the console's control handler
 
-static b32 __stdcall ctrlhandler(u32)
+static b32 __stdcall ctrlhandler(u32 type)
 {
     __atomic_store_n(&interrupted, 1, __ATOMIC_RELEASE);
-    return 1;  // handled: the program stops on its own, cleanly
+    if (type > 1) {
+        // Close, logoff, shutdown: Windows ends the process as soon as
+        // this returns, so it never does. The main thread's clean stop
+        // exits, or Windows does at its timeout.
+        Sleep(-1);  // INFINITE
+    }
+    return 1;  // Ctrl+C, Ctrl+Break: the program stops on its own, cleanly
 }
 
 static b32 os_interrupted(Os *)

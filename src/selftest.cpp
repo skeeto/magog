@@ -53,19 +53,22 @@ static FileId stcreate(Selftest *s, Arena a, Str rel, Str data)
 
 struct StMail {
     Mailbox *m;
+    i32     *done;  // atomic: producers finished
     i32      id;
     i32      count;
 };
 
 static void stproducer(void *arg)
 {
-    StMail *p = (StMail *)arg;
+    StMail *p    = (StMail *)arg;
+    i32    *done = p->done;
     for (i32 i = 0; i < p->count; i++) {
         u8 rec[8];
         copybytes(rec, &i, 4);
         copybytes(rec+4, &p->id, 4);
         mailpost(p->m, 1, (u64)p->id, {rec, 8}, 1);
     }
+    __atomic_fetch_add(done, 1, __ATOMIC_RELEASE);  // its last touch
 }
 
 static void stfiles(Selftest *s, Arena a)
@@ -449,10 +452,13 @@ static void stmisc(Selftest *s, Arena a, Str self)
     Mailbox *m = newmailbox(&a, 1<<10, 0, 0);
     StMail   p[4] = {};
     i32      want = 4 * 2000;
+    i32      done = 0;
+    i32      started = 0;
     b32      ok   = m != 0;
     for (i32 i = 0; ok && i < countof(p); i++) {
-        p[i] = {m, i, want/(i32)countof(p)};
+        p[i] = {m, &done, i, want/(i32)countof(p)};
         ok &= os_thread(os, stproducer, p+i);
+        started += ok;
     }
     i32 next[4] = {};
     i32 got     = 0;
@@ -474,6 +480,16 @@ static void stmisc(Selftest *s, Arena a, Str self)
         }
     }
     check(s, "mailbox across threads", ok && got==want);
+
+    // The mailbox and p are about to be reused: every producer must be
+    // finished with them, so drain until they are
+    for (i32 idle = 0; __atomic_load_n(&done, __ATOMIC_ACQUIRE) < started;) {
+        Mail mail = mailtake(m);
+        if (!mail.len && !mailwait(m, 50) && ++idle>200) {
+            print(s->app->err, "magog: selftest: mailbox producers never finished\n");
+            os_exit(os, 1);
+        }
+    }
 }
 
 struct StTask {
