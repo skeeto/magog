@@ -588,7 +588,7 @@ static Library listgames(App *app, Arena *perm, Arena scratch, i64 maxage)
         JsonDoc doc = jsonparse(&tmp, src);
         Json   *ps  = jsonget(doc.root, "products");
         pages = jsonint(jsonget(doc.root, "totalPages"), 0);
-        pages = pages>MAX_PAGES ? MAX_PAGES : pages;
+        pages = pages>MAX_PAGES ? (i64)MAX_PAGES : pages;
         if (ps->type!=JSON_ARRAY || (pages<page && (page>1 || ps->child))) {
             // Not a page of the listing (perhaps cached by an older magog):
             // the end of it is unknown, so none of it counts

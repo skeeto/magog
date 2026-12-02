@@ -768,7 +768,7 @@ static void syncdone(Task *t, JobDone *d)
             if (tag == 1) {
                 s->page1err = keep(s->perm, o->err);
                 i64 n       = o->ok ? o->n[1] : 1;
-                s->pages    = n<1 ? 1 : n>MAX_PAGES ? MAX_PAGES : n;
+                s->pages    = n<1 ? 1 : n>MAX_PAGES ? (i64)MAX_PAGES : n;
                 s->pageerr  = alloc<Str>(s->perm, s->pages+1);
                 s->nextpage = 2;
             } else if (tag>1 && tag<=s->pages) {
