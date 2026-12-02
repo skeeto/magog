@@ -546,26 +546,50 @@ static Str squash(Arena *a, Str s)
     return r;
 }
 
+// A squashed name's letter pairs, counted once for comparing with many.
+struct Pairs {
+    Str       name;
+    Map<i32> *count;
+};
+
+static Pairs newpairs(Arena *perm, Str name)
+{
+    Pairs r = {};
+    r.name = name;
+    for (iz i = 0; i+1 < name.len; i++) {
+        (*upsert(&r.count, Str{name.data+i, 2}, perm))++;
+    }
+    return r;
+}
+
 // How alike two squashed names are, 0 to 100: Dice's coefficient over
 // their letter pairs.
-static i32 likeness(Arena scratch, Str a, Str b)
+static i32 likeness(Arena scratch, Pairs p, Str b)
 {
+    Str a = p.name;
     if (a.len<2 || b.len<2) {
         return a.len && a==b ? 100 : 0;
     }
-    Map<i32> *pairs = 0;
-    for (iz i = 0; i+1 < a.len; i++) {
-        (*upsert(&pairs, Str{a.data+i, 2}, &scratch))++;
-    }
-    iz common = 0;
+    Map<i32> *used   = 0;
+    iz        common = 0;
     for (iz i = 0; i+1 < b.len; i++) {
-        i32 *n = upsert(&pairs, Str{b.data+i, 2}, 0);
-        if (n && *n) {
-            (*n)--;
-            common++;
+        Str  pair = {b.data+i, 2};
+        i32 *n    = upsert(&p.count, pair, 0);
+        if (n) {
+            i32 *u = upsert(&used, pair, &scratch);
+            if (*u < *n) {
+                (*u)++;
+                common++;
+            }
         }
     }
     return (i32)(200*common / (a.len - 1 + b.len - 1));
+}
+
+static i32 likeness(Arena scratch, Str a, Str b)
+{
+    Pairs p = newpairs(&scratch, a);  // before scratch is copied
+    return likeness(scratch, p, b);
 }
 
 struct Suggestion {
@@ -580,7 +604,7 @@ static Slice<Suggestion> suggestgames(Arena *perm, Library *lib, Scan *scan, Str
     Slice<Suggestion> r = {};
     r.data = alloc<Suggestion>(perm, max);
     r.cap  = max;
-    Str name = squash(perm, folder);
+    Pairs name = newpairs(perm, squash(perm, folder));  // once for all
     for (iz gi = 0; gi < lib->games.len; gi++) {
         if (scan->games[gi].folder) continue;
         Game *g     = &lib->games[gi];

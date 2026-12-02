@@ -186,6 +186,11 @@ struct Gui {
     VerifyLog  verlog;
     View       view;
     b32        hasview;
+    i64        viewgen;    // counts views, for what's kept from one
+    i64        suggen;     // the view sugs are for, 0 if none
+    i32        sugstray;   // the stray folder they're for
+    i32        nsugs;
+    Suggestion sugs[3];    // games a stray's menu suggests
     b32        viewdirty;
     ViewFilter filter;
     b32        filtered;   // changed: name what it now shows (a sync)
@@ -797,6 +802,7 @@ static void viewupdate(Gui *g)
     g->verified = mk->verified;
     g->view     = computeview(&a, &g->libsnap->lib, &g->scansnap->scan, &g->filter, mk);
     g->hasview  = 1;
+    g->viewgen++;
 
     // A filter that now shows files no sync has named, as macOS turned
     // on after syncs for Windows, syncs for their names

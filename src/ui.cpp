@@ -1578,7 +1578,18 @@ static void straymenu(Gui *g, Row *r)
         s.game = gu->game;
         ss = push(a, ss, s);
     } else {
-        ss = suggestgames(a, lib, v->scan, folder, 3);
+        // Once per menu and view: it compares the folder with every game
+        if (ImGui::IsWindowAppearing() || g->suggen!=g->viewgen ||
+                g->sugstray!=r->index) {
+            Slice<Suggestion> s = suggestgames(a, lib, v->scan, folder, countof(g->sugs));
+            g->suggen   = g->viewgen;
+            g->sugstray = r->index;
+            g->nsugs    = (i32)s.len;
+            for (iz i = 0; i < s.len; i++) {
+                g->sugs[i] = s[i];
+            }
+        }
+        ss = {g->sugs, g->nsugs, g->nsugs};
     }
     for (iz i = 0; i < ss.len; i++) {
         Game *gm = &lib->games[ss[i].game];
