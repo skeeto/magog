@@ -1904,29 +1904,36 @@ static Str os_getenv(Os *, Arena *a, Str name)
 
 // Fails closed: if the processes can't be listed, it is running. The
 // Galaxy gates rely on that.
-static b32 os_running(Os *, Arena scratch, Str exe)
+static i32 os_running(Os *, Arena scratch, Slice<Str> exes)
 {
-    Str16 want = towide(&scratch, exe);
-    uz    snap = INVALID_HANDLE_VALUE;
+    Str16 *want = alloc<Str16>(&scratch, exes.len);
+    for (iz i = 0; i < exes.len; i++) {
+        want[i] = towide(&scratch, exes[i]);
+    }
+    uz snap = INVALID_HANDLE_VALUE;
     for (i32 try_ = 0; try_<5 && snap==INVALID_HANDLE_VALUE; try_++) {
         // ERROR_BAD_LENGTH comes and goes while processes churn
         snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     }
     if (snap == INVALID_HANDLE_VALUE) {
-        return 1;
+        return 0;
     }
     ProcessEntry pe = {};
     pe.size = sizeof(pe);
-    b32 found = 0;
+    i32 found = -1;
     b32 ok    = Process32FirstW(snap, &pe);
     if (!ok) {
         CloseHandle(snap);
-        return 1;  // never empty: it lists this process at least
+        return 0;  // never empty: it lists this process at least
     }
-    for (; ok && !found; ok = Process32NextW(snap, &pe)) {
+    for (; ok && found<0; ok = Process32NextW(snap, &pe)) {
         i32 len = 0;
         for (; len<countof(pe.exe) && pe.exe[len]; len++) {}
-        found = CompareStringOrdinal(pe.exe, len, want.data, (i32)want.len, 1) == 2;
+        for (i32 i = 0; found<0 && i < (i32)exes.len; i++) {
+            if (CompareStringOrdinal(pe.exe, len, want[i].data, (i32)want[i].len, 1) == 2) {
+                found = i;
+            }
+        }
     }
     CloseHandle(snap);
     return found;

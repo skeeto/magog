@@ -309,12 +309,9 @@ enum : i64 {
 // The first of Galaxy's programs found running, or null.
 static Str galaxyrunning(Os *os, Arena scratch)
 {
-    for (i32 i = 0; i < countof(galaxyexes); i++) {
-        if (os_running(os, scratch, galaxyexes[i])) {
-            return galaxyexes[i];
-        }
-    }
-    return {};
+    Slice<Str> exes = {galaxyexes, countof(galaxyexes), countof(galaxyexes)};
+    i32        i    = os_running(os, scratch, exes);  // one look for all
+    return i<0 ? Str{} : galaxyexes[i];
 }
 
 // Whether a file in !Temp is magog's: a .magog- temporary, or one of

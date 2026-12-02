@@ -479,7 +479,8 @@ static void groupsets(Arena *perm, Arena scratch, Library *lib)
                 continue;
             }
             Slice<i32 *> parts = {};  // pairs of file and part
-            for (i32 j = k; j < n; j++) {
+            i32          end   = grp[k] ? n : k+1;  // a file alone: itself
+            for (i32 j = k; j < end; j++) {
                 if (j==k || (grp[k] && grp[j]==grp[k])) {
                     i32 *pair = alloc<i32>(&tmp, 2);
                     pair[0] = j;

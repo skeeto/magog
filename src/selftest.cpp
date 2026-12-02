@@ -445,8 +445,9 @@ static void stmisc(Selftest *s, Arena a, Str self)
     check(s, "ticks", dt>=15000 && dt<2000000);
     i64 off = os_utcoffset(os, os_time(os));
     check(s, "UTC offset", off>=-14*3600*1000 && off<=14*3600*1000 && off%(15*60*1000)==0);
-    check(s, "running finds this program", os_running(os, a, self));
-    check(s, "running finds no other", !os_running(os, a, "magog-no-such-program" MAGOG_EXE));
+    Str exes[] = {"magog-no-such-program" MAGOG_EXE, self};
+    check(s, "running finds this program", os_running(os, a, {exes, 2, 2}) == 1);
+    check(s, "running finds no other", os_running(os, a, {exes, 1, 1}) == -1);
 
     // Producers on threads, blocking for room in a small mailbox
     Mailbox *m = newmailbox(&a, 1<<10, 0, 0);

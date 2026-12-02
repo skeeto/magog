@@ -878,16 +878,18 @@ static Str os_getenv(Os *os, Arena *a, Str name)
     return {};
 }
 
-static b32 os_running(Os *os, Arena, Str exe)
+static i32 os_running(Os *os, Arena, Slice<Str> exes)
 {
     for (Cut c = {{}, os->running, 1}; c.ok;) {
         c = cut(c.tail, ',');
         Str name = trim(c.head);
-        if (name.len && equalfold(name, exe)) {
-            return 1;
+        for (i32 i = 0; name.len && i < exes.len; i++) {
+            if (equalfold(name, exes[i])) {
+                return i;
+            }
         }
     }
-    return 0;
+    return -1;
 }
 
 [[noreturn]] static void os_exit(Os *os, i32 code)

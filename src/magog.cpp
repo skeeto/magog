@@ -301,7 +301,9 @@ static Str        os_tempdir(Os *, Arena *);
 // An environment variable, or null if unset.
 static Str        os_getenv(Os *, Arena *, Str name);
 // Whether a process with this executable name runs, in any letter case.
-static b32        os_running(Os *, Arena, Str exe);  // 1 if unsure
+// Which of these programs is running, by index: the first one found,
+// -1 if none, or 0 if processes can't be listed (fails closed).
+static i32        os_running(Os *, Arena, Slice<Str> exes);
 // End the process at once: no flushing, nothing more written. Only for
 // the fault plan's "exit", which stands in for a crash.
 [[noreturn]] static void os_exit(Os *, i32 code);

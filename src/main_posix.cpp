@@ -1676,18 +1676,18 @@ static Str progname(Str path)
 
 // Fails closed: if the processes can't be listed, it is running. The
 // Galaxy gates rely on that.
-static b32 os_running(Os *, Arena scratch, Str exe)
+static i32 os_running(Os *, Arena scratch, Slice<Str> exes)
 {
     #ifdef __APPLE__
     i32 n = proc_listallpids(0, 0);
     if (n <= 0) {
-        return 1;
+        return 0;
     }
     n += 64;
     i32 *pids = alloc<i32>(&scratch, n);
     n = proc_listallpids(pids, n*(i32)sizeof(i32));
     if (n <= 0) {
-        return 1;
+        return 0;
     }
     char *buf = (char *)allocbytes(&scratch, PROC_PIDPATHINFO_MAXSIZE);
     for (i32 i = 0; i < n; i++) {
@@ -1695,25 +1695,28 @@ static b32 os_running(Os *, Arena scratch, Str exe)
         if (len<=0 && (len = proc_name(pids[i], buf, PROC_PIDPATHINFO_MAXSIZE))<=0) {
             continue;  // another user's, out of sight
         }
-        if (equalfold(progname({(u8 *)buf, len}), exe)) {
-            return 1;
+        Str name = progname({(u8 *)buf, len});
+        for (i32 k = 0; k < (i32)exes.len; k++) {
+            if (equalfold(name, exes[k])) {
+                return k;
+            }
         }
     }
-    return 0;
+    return -1;
     #else
     // argv[0] and comm, which is cut to 15 bytes
     DIR *proc = opendir("/proc");
     if (!proc) {
-        return 1;
+        return 0;
     }
-    b32 found = 0;
-    for (struct dirent *e; !found && (e = readdir(proc));) {
+    i32 found = -1;
+    for (struct dirent *e; found<0 && (e = readdir(proc));) {
         if (e->d_name[0]<'1' || e->d_name[0]>'9') {
             continue;
         }
         Arena t = scratch;
         Str   names[2] = {"cmdline", "comm"};
-        for (i32 k = 0; !found && k < 2; k++) {
+        for (i32 k = 0; found<0 && k < 2; k++) {
             Buf b(&t, 64);
             print(&b, "/proc/");
             print(&b, fromcstr(e->d_name));
@@ -1730,8 +1733,12 @@ static b32 os_running(Os *, Arena scratch, Str exe)
                 continue;
             }
             Str s = cut({buf, len}, k ? '\n' : 0).head;
-            found = equalfold(progname(s), exe) ||
-                    (k && s.len==15 && exe.len>15 && equalfold(s, takehead(exe, 15)));
+            for (i32 x = 0; found<0 && x < (i32)exes.len; x++) {
+                Str exe = exes[x];
+                b32 hit = equalfold(progname(s), exe) ||
+                          (k && s.len==15 && exe.len>15 && equalfold(s, takehead(exe, 15)));
+                found = hit ? x : found;
+            }
         }
     }
     closedir(proc);

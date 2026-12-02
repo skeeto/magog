@@ -134,17 +134,25 @@ static void test_fopenhold(Test *t)
     expect(t, "hold.remove.after", istr(&a, os_remove(os, a, p, id)), "1");
 }
 
+static i32 running1(Os *os, Arena a, Str exe)
+{
+    return os_running(os, a, {&exe, 1, 1});
+}
+
 static void test_osrunning(Test *t)
 {
     Arena a  = t->perm;
     Os   *os = newos(&a, (iz)1<<16);
-    expect(t, "running.none", istr(&a, os_running(os, a, "magog.exe")), "0");
+    expect(t, "running.none", istr(&a, running1(os, a, "magog.exe")), "-1");
     os->running = "magog.exe";
-    expect(t, "running.one", istr(&a, os_running(os, a, "MAGOG.EXE")), "1");
+    expect(t, "running.one", istr(&a, running1(os, a, "MAGOG.EXE")), "0");
     os->running = "GalaxyClient.exe, magog.exe,explorer.exe";
-    expect(t, "running.first", istr(&a, os_running(os, a, "galaxyclient.exe")), "1");
-    expect(t, "running.middle", istr(&a, os_running(os, a, "Magog.exe")), "1");
-    expect(t, "running.last", istr(&a, os_running(os, a, "explorer.exe")), "1");
-    expect(t, "running.other", istr(&a, os_running(os, a, "magog")), "0");
-    expect(t, "running.empty", istr(&a, os_running(os, a, "")), "0");
+    expect(t, "running.first", istr(&a, running1(os, a, "galaxyclient.exe")), "0");
+    expect(t, "running.middle", istr(&a, running1(os, a, "Magog.exe")), "0");
+    expect(t, "running.last", istr(&a, running1(os, a, "explorer.exe")), "0");
+    expect(t, "running.other", istr(&a, running1(os, a, "magog")), "-1");
+    expect(t, "running.empty", istr(&a, running1(os, a, "")), "-1");
+    Str many[] = {"nothing.exe", "explorer.exe", "MAGOG.exe"};
+    expect(t, "running.many", istr(&a, os_running(os, a, {many, 3, 3})), "2");
+    expect(t, "running.manynone", istr(&a, os_running(os, a, {many, 1, 1})), "-1");
 }
