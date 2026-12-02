@@ -351,6 +351,15 @@ struct Os {
     i64   qpf;       // performance counter ticks per second
     Str16 allow[2];  // the development guard's folders: temporary, data
     void *gui;       // the window (gui_win32.cpp), or null
+
+    // The last Recycle Bin query (os_trash), under its own lock
+    struct {
+        Lock      lock;
+        c16       root[272];  // the volume root (volroot)
+        iz        len;        // 0 if nothing is cached
+        i64       when;       // os_ticks of the query
+        TrashInfo info;
+    } bin;
 };
 
 static i32 chunk(iz len)
@@ -1215,9 +1224,7 @@ static Str16 plainpath(Arena *a, Str16 p)
     return r;
 }
 
-// The volume's mount point comes from the extended-length path, so any
-// length works, then loses its prefix for the calls that want a root.
-static TrashInfo os_trashinfo(Os *, Arena scratch, Str path)
+static TrashInfo nobininfo()
 {
     TrashInfo r = {};
     r.capacity = -1;
@@ -1225,25 +1232,39 @@ static TrashInfo os_trashinfo(Os *, Arena scratch, Str path)
     r.items    = -1;
     r.volsize  = -1;
     r.maxpath  = 260;  // MAX_PATH: the shell takes no longer path
-    Str16 p = widepath(&scratch, path);
-    if (!p.data) {
-        return r;
-    }
+    return r;
+}
 
-    // As C:\ or \\host\share\, with its trailing backslash
+// The root of the volume holding a path, as C:\ or \\host\share\ with
+// its trailing backslash, null-terminated; null data if unknown. The
+// mount point comes from the extended-length path, so any length works,
+// then loses its prefix for the calls that want a root.
+static Str16 volroot(Arena *perm, Str path)
+{
+    Str16 p = widepath(perm, path);
+    if (!p.data) {
+        return {};
+    }
     iz   cap = p.len + 2;
-    c16 *vol = alloc<c16>(&scratch, cap);
+    c16 *vol = alloc<c16>(perm, cap);
     if (!GetVolumePathNameW(p.data, vol, (u32)cap)) {
-        return r;
+        return {};
     }
     iz vlen = 0;
     for (; vlen<cap && vol[vlen]; vlen++) {}
     if (!vlen || vlen+1>=cap) {
-        return r;
+        return {};
     } else if (vol[vlen-1] != '\\') {
         vol[vlen++] = '\\';
     }
-    c16 *root = plainpath(&scratch, {vol, vlen}).data;
+    return plainpath(perm, {vol, vlen});
+}
+
+// Asks the shell, which enumerates the whole bin: its cost grows with
+// the number of items in it.
+static TrashInfo binquery(Arena scratch, c16 *root)
+{
+    TrashInfo r = nobininfo();
     r.ok   = 1;
     r.nuke = GetDriveTypeW(root) != DRIVE_FIXED;
 
@@ -1299,6 +1320,85 @@ static TrashInfo os_trashinfo(Os *, Arena scratch, Str path)
         r.capacity = limit;
     }
     return r;
+}
+
+static TrashInfo os_trashinfo(Os *, Arena scratch, Str path)
+{
+    Str16 root = volroot(&scratch, path);
+    return root.data ? binquery(scratch, root.data) : nobininfo();
+}
+
+// Whether the bin takes a file of this size: a TRASH_* code.
+static i32 binfits(TrashInfo t, i64 size)
+{
+    i64 used = t.used>0 ? t.used : 0;
+    if (t.nuke) {
+        return TRASH_NUKE;
+    } else if (t.capacity < 0) {
+        return TRASH_NOBIN;
+    } else if (size > t.capacity-used) {
+        return TRASH_TOOBIG;
+    }
+    return TRASH_OK;
+}
+
+static b32 samebin(Os *os, Str16 root)
+{
+    if (!root.len || root.len!=os->bin.len) {
+        return 0;
+    }
+    for (iz i = 0; i < root.len; i++) {
+        if (root.data[i] != os->bin.root[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// The bin's state for a recycle of this size. A query enumerates the
+// whole bin, so asking per file would make a batch cost files times
+// items: an answer is reused for a few seconds, with this run's own
+// recycles added (binadd), and one reused that refuses is asked again.
+static TrashInfo bininfo(Os *os, Arena scratch, Str16 root, i64 size)
+{
+    if (!root.data) {
+        return nobininfo();
+    }
+    i64 now = os_ticks(os);
+    os_lock(&os->bin.lock);
+    b32       hit = samebin(os, root) && now-os->bin.when<5000000;
+    TrashInfo r   = os->bin.info;
+    os_unlock(&os->bin.lock);
+    if (hit && binfits(r, size)==TRASH_OK) {
+        return r;
+    }
+
+    r = binquery(scratch, root.data);
+    os_lock(&os->bin.lock);
+    os->bin.len = 0;
+    if (root.len < countof(os->bin.root)) {
+        copybytes(os->bin.root, root.data, root.len*2);
+        os->bin.len  = root.len;
+        os->bin.when = now;
+        os->bin.info = r;
+    }
+    os_unlock(&os->bin.lock);
+    return r;
+}
+
+// Counts a recycle's outcome against the cached answer: one that went
+// anywhere but the bin forgets it.
+static void binadd(Os *os, Str16 root, i32 result, i64 size)
+{
+    os_lock(&os->bin.lock);
+    if (result != TRASH_OK) {
+        os->bin.len = 0;
+    } else if (samebin(os, root)) {
+        TrashInfo *t = &os->bin.info;
+        t->used  = t->used <0 ? t->used  : t->used+size;
+        t->items = t->items<0 ? t->items : t->items+1;
+    }
+    os_unlock(&os->bin.lock);
 }
 
 // The few COM interfaces recycling needs, as vtables in slot order
@@ -1590,17 +1690,10 @@ static i32 os_trash(Os *os, Arena scratch, Str path, FileId want, i32 flags)
         return TRASH_NOTFILE;
     }
 
+    Str16 root = {};
     if (!(flags & TRASHF_SINKONLY)) {
-        TrashInfo t    = os_trashinfo(os, scratch, path);
-        i64       used = t.used>0 ? t.used : 0;
-        i32       r    = TRASH_OK;
-        if (t.nuke) {
-            r = TRASH_NUKE;
-        } else if (t.capacity < 0) {
-            r = TRASH_NOBIN;
-        } else if (id.size > t.capacity-used) {
-            r = TRASH_TOOBIG;
-        }
+        root = volroot(&scratch, path);
+        i32 r = binfits(bininfo(os, scratch, root, id.size), id.size);
         if (r != TRASH_OK) {
             CloseHandle(h);
             return r;
@@ -1609,6 +1702,9 @@ static i32 os_trash(Os *os, Arena scratch, Str path, FileId want, i32 flags)
 
     i32 r = shelltrash(os, scratch, plain, w, id);
     CloseHandle(h);
+    if (root.data) {
+        binadd(os, root, r, id.size);
+    }
     return r;
 }
 
@@ -2358,6 +2454,7 @@ void mainCRTStartup()
     }
     Arena a = newarena(r);
     QueryPerformanceFrequency(&os.qpf);
+    os_lockinit(&os.bin.lock);
 
     // The development guard's folders, fixed for the run: nothing magog
     // is told can widen them
