@@ -291,8 +291,7 @@ static Map<OldRow> *oldrows(Arena *perm, View *v)
 {
     Map<OldRow> *m = 0;
     for (iz i = 0; i < v->old.len; i++) {
-        Arena t = *perm;
-        Str rel = foldcase(perm, oldrel(&t, v->scan, v->old.data+i));
+        Str rel = foldcase(perm, oldrel(perm, v->scan, v->old.data+i));
         *upsert(&m, rel, perm) = v->old[i];
     }
     return m;

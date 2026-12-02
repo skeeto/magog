@@ -1777,7 +1777,7 @@ static void jobdiscard(Worker *w, Arena *a, JobSpec *j, JobOut *o)
             Str d = x->rec.dirs[i];
             Arena td  = x->tmp;
             Str   abs = xabs(&td, x, d);
-            if (os_list(os, &td, abs)) {
+            if (os_stat(os, td, abs).exists && !os_isempty(os, td, abs)) {
                 break;  // not empty: neither is anything outside it
             }
             fsrmdir(&x->fs, x->tmp, d);

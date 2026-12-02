@@ -291,6 +291,7 @@ static TokenResult tokenrequest(App *app, Arena *perm, Str grant, Str value)
     HttpReq req = {};
     req.method   = "GET";
     req.url      = finish(&u);
+    perm->beg    = scratch.beg;  // the URL outlives the request
     HttpResp r = fetch(app->os, perm, req, 1<<16, 0);
     __atomic_fetch_add(&app->requests, 1, __ATOMIC_RELAXED);
     if (r.err.data) {

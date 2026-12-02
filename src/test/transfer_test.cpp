@@ -91,7 +91,7 @@ static Str const XCDN = "https://cdn.test/a/setup.exe?sig=1";
 static void xrestart(XWorld *w, Str faults)
 {
     if (w->e) {
-        enginequit(w->e, *w->a);
+        enginequit(w->e);
     }
     w->app = xapp(w->a, w->os);
     vmkdir(w->os, "/lib");
@@ -221,7 +221,7 @@ static Str xgets(XWorld *w)
 
 static void xdone(XWorld *w)
 {
-    enginequit(w->e, *w->a);
+    enginequit(w->e);
     w->e = 0;
 }
 

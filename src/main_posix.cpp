@@ -859,6 +859,33 @@ static Dirent *os_list(Os *os, Arena *a, Str path)
     return head;
 }
 
+static b32 os_isempty(Os *, Arena scratch, Str path)
+{
+    if (!path.len || hasnul(path)) {
+        return 0;
+    }
+    DIR *dir = opendir(cstr(&scratch, path));
+    if (!dir) {
+        return 0;
+    }
+    b32 empty = 1;
+    for (;;) {
+        errno = 0;
+        struct dirent *e = readdir(dir);
+        if (!e) {
+            empty &= !errno;
+            break;
+        }
+        Str name = fromcstr(e->d_name);
+        if (name!="." && name!="..") {
+            empty = 0;
+            break;
+        }
+    }
+    closedir(dir);
+    return empty;
+}
+
 // Whether the folder holding path has an entry whose name differs from
 // path's last component only in letter case, other than self (the source
 // of a case-only rename). Creating it would make two names that Windows

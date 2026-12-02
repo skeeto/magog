@@ -400,7 +400,7 @@ static iz workersize(i32 pool)
     return (iz)64<<20;
 }
 
-static void enginequit(Engine *e, Arena scratch);
+static void enginequit(Engine *e);
 
 // An engine with counts[pool] workers per pool, on threads unless
 // threads is clear (tests step them). Null if it can't be set up. It is
@@ -458,7 +458,7 @@ static Engine *newengine(App *app, i32 *counts, b32 threads)
         }
         if (!started) {
             // A pool short of workers might never run a job
-            enginequit(e, perm);
+            enginequit(e);
             return 0;
         }
     }
@@ -527,7 +527,7 @@ static u64 enqueue(Engine *e, Task *t, i32 pool, JobSpec spec)
     assert(p->nworkers > 0);
 
     os_lock(&p->lock);
-    if (p->quit || p->len==QUEUE_LEN) {
+    if (e->quitting || p->quit || p->len==QUEUE_LEN) {
         os_unlock(&p->lock);
         return 0;
     }
@@ -720,20 +720,25 @@ static void runtask(Engine *e, Task *t)
 // never run, running ones are stopped, and every outcome is delivered
 // (snapshots in them released by their tasks). Then free the workers'
 // memory. The engine can't be used again.
-static void enginequit(Engine *e, Arena scratch)
+static void enginequit(Engine *e)
 {
+    // Every pool refuses before any handler runs, and the stopped jobs
+    // are settled from their queue entries, which nothing reuses after
+    // quit, so no handler can queue more or overwrite them
     e->quitting = 1;
+    u8  settle[POOL_COUNT][QUEUE_LEN] = {};
+    i32 from[POOL_COUNT] = {};
     for (i32 pi = 0; pi < POOL_COUNT; pi++) {
-        Pool    *p      = e->pools + pi;
-        JobSpec *queued = alloc<JobSpec>(&scratch, QUEUE_LEN);
-        i32      n      = 0;
+        Pool *p = e->pools + pi;
         os_lock(&p->lock);
-        p->quit = 1;
+        p->quit  = 1;
+        from[pi] = p->head;
         for (i32 k = 0; k < p->len; k++) {
-            JobSpec *j = p->queue + (p->head+k)%QUEUE_LEN;
+            i32      at = (p->head+k) % QUEUE_LEN;
+            JobSpec *j  = p->queue + at;
             if (!j->dead) {
                 j->dead = 1;
-                queued[n++] = *j;
+                settle[pi][at] = 1;
             }
         }
         for (i32 i = 0; i < p->nworkers; i++) {
@@ -747,8 +752,13 @@ static void enginequit(Engine *e, Arena scratch)
             os_signal(&w->wake);
         }
         os_unlock(&p->lock);
-        for (i32 k = 0; k < n; k++) {
-            settlestopped(e, queued+k);
+    }
+    for (i32 pi = 0; pi < POOL_COUNT; pi++) {
+        for (i32 k = 0; k < QUEUE_LEN; k++) {
+            i32 at = (from[pi] + k) % QUEUE_LEN;  // in queue order
+            if (settle[pi][at]) {
+                settlestopped(e, e->pools[pi].queue+at);
+            }
         }
     }
 

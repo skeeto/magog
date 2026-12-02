@@ -37,13 +37,13 @@ static void complain(App *app, Str a, Str b = {}, Str c = {})
     putbyte(app->err, '\n');
 }
 
-static void closesession(Session *s, Arena scratch)
+static void closesession(Session *s)
 {
     if (s->e) {
         if (s->q) {
             s->q->quitting = 1;
         }
-        enginequit(s->e, scratch);
+        enginequit(s->e);
         if (s->q && !endqueue(s->q)) {
             complain(s->app, "could not save queue.json");
         }
@@ -138,7 +138,7 @@ static Session *opensession(App *app, Arena *perm, Opts *o, i32 flags)
     s->e = newengine(app, counts, 1);
     if (!s->e) {
         complain(app, "could not start the engine");
-        closesession(s, *perm);
+        closesession(s);
         return 0;
     }
     s->fs        = libfs(app, perm, s->lc);
@@ -147,7 +147,7 @@ static Session *opensession(App *app, Arena *perm, Opts *o, i32 flags)
     s->q = newqueue(app, s->e, s->fs, perm);
     if (!s->q) {
         complain(app, "could not start the queue");
-        closesession(s, *perm);
+        closesession(s);
         return 0;
     }
     s->q->xferlimit = o->jobsset ? (o->jobs<XFER_MAX ? o->jobs : XFER_MAX)
@@ -155,7 +155,7 @@ static Session *opensession(App *app, Arena *perm, Opts *o, i32 flags)
     Str err = queueload(s->q);
     if (err.data) {
         complain(app, err);
-        closesession(s, *perm);
+        closesession(s);
         return 0;
     }
 
@@ -167,7 +167,7 @@ static Session *opensession(App *app, Arena *perm, Opts *o, i32 flags)
         s->lib = lo.snap;
         if (!s->lib) {
             complain(app, lo.err);
-            closesession(s, *perm);
+            closesession(s);
             return 0;
         }
         JobSpec sc = {};
@@ -179,12 +179,12 @@ static Session *opensession(App *app, Arena *perm, Opts *o, i32 flags)
         s->scan = so.snap;
         if (!s->scan) {
             complain(app, so.err);
-            closesession(s, *perm);
+            closesession(s);
             return 0;
         }
         if (!os_stat(app->os, *perm, s->fs->root).isdir) {
             complain(app, s->fs->root, " is not available");
-            closesession(s, *perm);
+            closesession(s);
             return 0;
         }
         Marks *mk = alloc<Marks>(perm);
@@ -583,12 +583,12 @@ static i32 cmdfetch(App *app, Arena scratch, Opts *o)
     }
     if (!s->fs->writable) {
         complain(app, s->fs->root, " is read-only to magog; see: magog allow --root ", s->fs->root);
-        closesession(s, scratch);
+        closesession(s);
         return 1;
     }
     Picked p = pick(app, &scratch, &s->view, o->args);
     if (!p.ok) {
-        closesession(s, scratch);
+        closesession(s);
         return 1;
     }
     AddSum sum = addsums(queueadd(s->q, &s->view, p.sets, 0),
@@ -620,7 +620,7 @@ static i32 cmdfetch(App *app, Arena scratch, Opts *o)
     printskipped(out, sum);
     flush(out);
     i32 r = runqueue(s, scratch);
-    closesession(s, scratch);
+    closesession(s);
     return r;
 }
 
@@ -638,7 +638,7 @@ static i32 cmdplan(App *app, Arena scratch, Opts *o)
     }
     Picked p = pick(app, &scratch, &s->view, sels);
     if (!p.ok) {
-        closesession(s, scratch);
+        closesession(s);
         return 1;
     }
     Out   *out    = app->out;
@@ -735,7 +735,7 @@ static i32 cmdplan(App *app, Arena scratch, Opts *o)
         print(out, " is read-only to magog: nothing would change until magog allow\n");
     }
     printskipped(out, sum);
-    closesession(s, scratch);
+    closesession(s);
     return sum.toolong ? 1 : 0;
 }
 
@@ -799,7 +799,7 @@ static i32 cmdqueue(App *app, Arena scratch, Opts *o)
     } else if (sub == "resume") {
         if (!s->fs->writable) {
             complain(app, s->fs->root, " is read-only to magog; see: magog allow --root ", s->fs->root);
-            closesession(s, scratch);
+            closesession(s);
             return 1;
         }
         queuepause(q, 0);
@@ -853,7 +853,7 @@ static i32 cmdqueue(App *app, Arena scratch, Opts *o)
             queuefeed(q);
         }
     }
-    closesession(s, scratch);
+    closesession(s);
     return r;
 }
 
@@ -873,12 +873,12 @@ static i32 cmdadopt(App *app, Arena scratch, Opts *o)
     }
     if (o->yes && !s->fs->writable) {
         complain(app, s->fs->root, " is read-only to magog; see: magog allow --root ", s->fs->root);
-        closesession(s, scratch);
+        closesession(s);
         return 1;
     }
     Picked p = pick(app, &scratch, &s->view, o->args);
     if (!p.ok) {
-        closesession(s, scratch);
+        closesession(s);
         return 1;
     }
     Slice<i32> sets = p.sets;
@@ -894,7 +894,7 @@ static i32 cmdadopt(App *app, Arena scratch, Opts *o)
         if (!queueadoptlook(q, &s->view, sets)) {
             complain(app, "nothing of Galaxy's to look at in ", o->args[0]);
             q->paused = was;
-            closesession(s, scratch);
+            closesession(s);
             return 1;
         }
         while (!looksdone(q) && !os_interrupted(app->os)) {
@@ -938,7 +938,7 @@ static i32 cmdadopt(App *app, Arena scratch, Opts *o)
             print(out, " --yes\n");
         }
         flush(out);
-        closesession(s, scratch);
+        closesession(s);
         return r;
     }
 
@@ -963,7 +963,7 @@ static i32 cmdadopt(App *app, Arena scratch, Opts *o)
     printskipped(out, sum);
     flush(out);
     i32 r = sum.adopted ? runqueue(s, scratch) : 1;
-    closesession(s, scratch);
+    closesession(s);
     return r;
 }
 
@@ -1031,7 +1031,12 @@ static i32 cmdtrash(App *app, Arena scratch, Opts *o, b32 del)
     }
     if (t->stage != TR_READY) {
         complain(app, t->fail.data ? t->fail : Str("interrupted"));
-        closesession(s, scratch);
+        // Ended first, so their stopped jobs are dropped, not reported
+        if (t->sync && !t->sync->t.finished) {
+            syncfinish(t->sync, 1);
+        }
+        endtask(&t->t);
+        closesession(s);
         return 1;
     }
 
@@ -1089,7 +1094,7 @@ static i32 cmdtrash(App *app, Arena scratch, Opts *o, b32 del)
         print(out, verb);
         putbyte(out, '\n');
         trashcancel(t);
-        closesession(s, scratch);
+        closesession(s);
         return 1;
     } else if (!o->yes) {
         print(out, "nothing changed; to go ahead: magog ");
@@ -1100,12 +1105,12 @@ static i32 cmdtrash(App *app, Arena scratch, Opts *o, b32 del)
         }
         print(out, o->onlycopy ? Str(" --only-copy --yes\n") : Str(" --yes\n"));
         trashcancel(t);
-        closesession(s, scratch);
+        closesession(s);
         return r;
     } else if (!s->fs->writable) {
         complain(app, s->fs->root, " is read-only to magog; see: magog allow --root ", s->fs->root);
         trashcancel(t);
-        closesession(s, scratch);
+        closesession(s);
         return 1;
     }
 
@@ -1144,7 +1149,7 @@ static i32 cmdtrash(App *app, Arena scratch, Opts *o, b32 del)
     print(out, (i64)t->nfailed);
     print(out, " failed\n");
     r |= t->nfailed || t->nnuked;
-    closesession(s, scratch);
+    closesession(s);
     return r;
 }
 
@@ -1160,7 +1165,7 @@ static i32 cmdverify(App *app, Arena scratch, Opts *o)
     }
     Picked p = pick(app, &scratch, &s->view, o->args);
     if (!p.ok) {
-        closesession(s, scratch);
+        closesession(s);
         return 1;
     }
     QueueTask *q   = s->q;
@@ -1223,7 +1228,7 @@ static i32 cmdverify(App *app, Arena scratch, Opts *o)
             flush(out);
         }
     }
-    closesession(s, scratch);
+    closesession(s);
     return bad || shown<n;
 }
 
@@ -1242,7 +1247,7 @@ static i32 cmdallow(App *app, Arena scratch, Opts *o)
         print(out, ok ? Str("magog won't change ") : Str("could not save config.json for "));
         print(out, root);
         putbyte(out, '\n');
-        closesession(s, scratch);
+        closesession(s);
         return !ok;
     }
 
@@ -1255,7 +1260,7 @@ static i32 cmdallow(App *app, Arena scratch, Opts *o)
     release(lo.snap);
     if (ac.why.data) {
         complain(app, "won't allow changes to ", root, concat(&scratch, ", since ", ac.why));
-        closesession(s, scratch);
+        closesession(s);
         return 1;
     }
     i32 dirs = ac.dirs, games = ac.games;
@@ -1288,11 +1293,11 @@ static i32 cmdallow(App *app, Arena scratch, Opts *o)
     if (doubtful && !o->sure) {
         print(out, driveroot ? Str("That is a whole drive") : Str("That is few"));
         print(out, ": is it the right folder? If so, add --force.\n");
-        closesession(s, scratch);
+        closesession(s);
         return 1;
     } else if (!o->yes) {
         print(out, "To allow it, run this again with --yes.\n");
-        closesession(s, scratch);
+        closesession(s);
         return 0;
     }
     lc->rootid   = ac.rootid;
@@ -1300,7 +1305,7 @@ static i32 cmdallow(App *app, Arena scratch, Opts *o)
     for (iz i = 0; i < o->args.len; i++) {
         if (!safename(o->args[i])) {
             complain(app, "not a game folder's name: ", o->args[i]);
-            closesession(s, scratch);
+            closesession(s);
             return 1;
         }
     }
@@ -1311,7 +1316,7 @@ static i32 cmdallow(App *app, Arena scratch, Opts *o)
     }
     b32 ok = saveconfig(app, scratch, s->cfg);
     print(out, ok ? Str("Allowed.\n") : Str("Could not save config.json.\n"));
-    closesession(s, scratch);
+    closesession(s);
     return !ok;
 }
 
@@ -1421,7 +1426,7 @@ static i32 cmdalias(App *app, Arena scratch, Opts *o)
         if (!lc->aliases.len && !scan->strays.len) {
             print(out, "Every folder is a game's.\n");
         }
-        closesession(s, scratch);
+        closesession(s);
         return 0;
     }
 
@@ -1442,13 +1447,13 @@ static i32 cmdalias(App *app, Arena scratch, Opts *o)
     if (had && queuedinto(app, scratch, prior)) {
         complain(app, "downloads are queued into ", prior,
                  ": finish or remove them first (magog queue)");
-        closesession(s, scratch);
+        closesession(s);
         return 1;
     } else if (o->undo) {
         if (!had) {
             print(out, folder);
             print(out, " is no alias\n");
-            closesession(s, scratch);
+            closesession(s);
             return 1;
         }
     } else {
@@ -1474,7 +1479,7 @@ static i32 cmdalias(App *app, Arena scratch, Opts *o)
         }
         if (why.len) {
             complain(app, why);
-            closesession(s, scratch);
+            closesession(s);
             return 1;
         }
         Alias al = {};
@@ -1498,7 +1503,7 @@ static i32 cmdalias(App *app, Arena scratch, Opts *o)
         print(out, scan->games[gi].folder ? Str("'s other folder: scanned, never written to\n")
                                           : Str("'s folder: downloads go there\n"));
     }
-    closesession(s, scratch);
+    closesession(s);
     return !ok;
 }
 
@@ -1559,6 +1564,6 @@ static i32 cmdignore(App *app, Arena scratch, Opts *o)
         print(out, key);
         putbyte(out, '\n');
     }
-    closesession(s, scratch);
+    closesession(s);
     return !ok;
 }

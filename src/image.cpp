@@ -70,7 +70,7 @@ static Image decodepng(Arena *a, Str data)
         r.err = "PNG too large";
         return r;
     }
-    u8 *rgba = allocbytes(a, npix);
+    u8 *rgba = alloc<u8>(a, npix);  // an APNG's frame may not cover it
     u8 *work = h.worklen ? allocbytes(a, h.worklen) : 0;
     if (wuffsdecode(state, rgba, work, h.worklen)) {
         *a = save;
@@ -118,6 +118,8 @@ static u8 *resample(Arena *a, Image src, i32 size)
                 for (i32 c = 0; c < 3; c++) {
                     q[c] = (u8)((sum[c] + sum[3]/2) / sum[3]);
                 }
+            } else {
+                q[0] = q[1] = q[2] = 0;
             }
             q[3] = (u8)(wsum ? (sum[3] + wsum/2) / wsum : 0);
         }

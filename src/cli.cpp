@@ -173,10 +173,8 @@ static i32 cmdlogin(App *app, Arena scratch, Slice<Str> args)
             os_sleep(app->os, 250);
             u32 now = os_clipseq(app->os);
             if (now != seq) {
-                seq = now;
-                Arena tmp = scratch;
-                Str   txt = os_clipboard(app->os, &tmp);
-                code = logincode(&scratch, txt);
+                seq  = now;
+                code = logincode(&scratch, os_clipboard(app->os, &scratch));
             }
         }
     }
@@ -269,7 +267,7 @@ static i32 cmdsync(App *app, Arena scratch, Opts *o)
         }
         enginepump(e, 100);
     }
-    enginequit(e, scratch);  // what is still out ends the sync
+    enginequit(e);  // what is still out ends the sync
     if (s->stop) {
         if (!s->t.finished) {
             syncfinish(s, 1);  // nothing was out
@@ -586,7 +584,7 @@ static i32 cmdscan(App *app, Arena scratch, Opts *o, b32 status)
         print(app->err, "magog: ");
         print(app->err, lo.err);
         putbyte(app->err, '\n');
-        enginequit(e, scratch);
+        enginequit(e);
         return 1;
     }
     Library *lib = &lo.snap->lib;
@@ -609,7 +607,7 @@ static i32 cmdscan(App *app, Arena scratch, Opts *o, b32 status)
     if (sc.s[0].len+sc.s[1].len+sc.s[2].len+sc.s[3].len > JOB_BYTES) {
         print(app->err, "magog: the folder's path, aliases and filter are too long\n");
         release(lo.snap);
-        enginequit(e, scratch);
+        enginequit(e);
         return 1;
     }
     JobOut so = runone(e, &scratch, POOL_DISK, sc);
@@ -626,7 +624,7 @@ static i32 cmdscan(App *app, Arena scratch, Opts *o, b32 status)
     }
     release(so.snap);
     release(lo.snap);
-    enginequit(e, scratch);
+    enginequit(e);
     return r;
 }
 

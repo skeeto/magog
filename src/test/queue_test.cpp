@@ -74,7 +74,7 @@ static void qrestart(QWorld *w, Str faults)
 static void qstop(QWorld *w)
 {
     w->q->quitting = 1;
-    enginequit(w->e, *w->a);
+    enginequit(w->e);
     endqueue(w->q);
 }
 

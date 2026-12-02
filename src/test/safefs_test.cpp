@@ -91,7 +91,7 @@ static Str fixresolve(App *app, Arena *a, Str cdn, Str xml, b32 extra)
     j.version = "1";
     j.size    = "1 KB";
     j.extra   = extra;
-    resolve(app, a, *a, &j, 1, 0);
+    resolve(app, a, carve(a, (iz)16<<20), &j, 1, 0);
     app->os->routes = 0;
 
     Buf b(a);
@@ -168,7 +168,7 @@ static void test_resolvexml(Test *t)
     r->location = cdn;
     ResolveJob j = {};
     j.url = "/downloads/game/en1installer0";
-    resolve(app, &a, a, &j, 1, 0);
+    resolve(app, &a, carve(&a, (iz)16<<20), &j, 1, 0);
     expect(t, "xml 503", j.r.err, "checksum XML: HTTP status 503");
     expect(t, "xml 503 not ok", istr(&a, j.r.ok), "0");
     // Not cached as a full record, only its name for the name index

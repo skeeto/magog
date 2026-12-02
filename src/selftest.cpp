@@ -531,7 +531,7 @@ static void stengine(Selftest *s, Arena a)
     check(s, "engine runs jobs", x.ok >= 8);
 
     i64 t0 = os_ticks(s->os);
-    enginequit(e, a);
+    enginequit(e);
     i64 dt = os_ticks(s->os) - t0;
     check(s, "engine quits at once", dt < 2*1000*1000);
     i32 settled = 0;

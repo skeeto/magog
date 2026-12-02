@@ -750,6 +750,41 @@ static Dirent *os_list(Os *, Arena *a, Str path)
     return head;
 }
 
+static b32 os_isempty(Os *, Arena scratch, Str path)
+{
+    if (!path.len || hasnul(path)) {
+        return 0;
+    }
+    Str16 dir = widepath(&scratch, path);
+    if (!dir.data) {
+        return 0;
+    }
+    c16 *pat = alloc<c16>(&scratch, dir.len+3);
+    iz   len = dir.len;
+    copybytes(pat, dir.data, len*(iz)sizeof(c16));
+    if (!len || (pat[len-1]!='\\' && pat[len-1]!='/')) {
+        pat[len++] = '\\';
+    }
+    pat[len] = '*';
+
+    FindData fd = {};
+    uz h = FindFirstFileExW(pat, FindExInfoBasic, &fd, FindExSearchNameMatch, 0, 0);
+    if (h == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    b32 empty = 1;
+    do {
+        c16 *name = fd.name;
+        if (!(name[0]=='.' && (!name[1] || (name[1]=='.' && !name[2])))) {
+            empty = 0;
+            break;
+        }
+    } while (FindNextFileW(h, &fd));
+    empty &= GetLastError() == 18;  // ERROR_NO_MORE_FILES
+    FindClose(h);
+    return empty;
+}
+
 static Stat os_stat(Os *, Arena scratch, Str path)
 {
     Stat r = {};
@@ -2300,12 +2335,12 @@ void mainCRTStartup()
         os.std[fd] = GetStdHandle(-10 - fd);
     }
 
-    iz    cap = (iz)1<<30;
-    byte *mem = VirtualAlloc(0, cap, MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE);
-    if (!mem) {
+    // Committed as it grows, like every other region
+    Region *r = os_reserve(&os, (iz)1<<30);
+    if (!r) {
         os_oom();
     }
-    Arena a = {mem, mem+cap};
+    Arena a = newarena(r);
     QueryPerformanceFrequency(&os.qpf);
 
     // The development guard's folders, fixed for the run: nothing magog

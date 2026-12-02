@@ -234,6 +234,9 @@ static b32        os_write(Os *, Arena, Str path, Str data);
 static b32        os_mkdirs(Os *, Arena, Str path);
 // List a directory, excluding "." and "..". Null when empty or missing.
 static Dirent    *os_list(Os *, Arena *, Str path);
+// Whether a directory lists with no entries, stopping at the first.
+// False when it has some, or can't be listed.
+static b32        os_isempty(Os *, Arena, Str path);
 static Stat       os_stat(Os *, Arena, Str path);
 // The identity of a path itself, not following a final link.
 static FileId     os_fileid(Os *, Arena, Str path);

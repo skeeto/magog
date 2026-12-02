@@ -454,6 +454,11 @@ static Dirent *os_list(Os *os, Arena *a, Str path)
     return head;
 }
 
+static b32 os_isempty(Os *os, Arena scratch, Str path)
+{
+    return visdir(os, path) && !os_list(os, &scratch, path);
+}
+
 static Stat os_stat(Os *os, Arena, Str path)
 {
     Stat   r = {};

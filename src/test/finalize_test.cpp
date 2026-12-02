@@ -18,7 +18,7 @@ static i64 const F_OLD = (i64)18046 * 86400000 + 12*3600000;  // 2019-05-30 noon
 static void frestart(FWorld *w, Str faults)
 {
     if (w->e) {
-        enginequit(w->e, *w->a);
+        enginequit(w->e);
     }
     w->app = xapp(w->a, w->os);
     LibConfig c = {};
@@ -160,7 +160,7 @@ static void test_finalize(Test *t)
         m->kept   = 0;
         it        = parseitem(&a, renderitem(&a, &w->it, 0), &ok);
         expect(t, "item kept none", istr(&a, ok ? it.members[0].kept : -1), "0");
-        enginequit(w->e, a);
+        enginequit(w->e);
     }
 
     // A new file: placed, and the folders its fetch made removed
@@ -176,7 +176,7 @@ static void test_finalize(Test *t)
         JsonDoc vd = jsonparse(&a, w->data);
         Json   *v  = jsonat(jsonget(vd.root, "verified"), 0);
         expect(t, "final new verified", jsonstr(jsonget(v, "md5")), md5hex(&a, md5("new!")));
-        enginequit(w->e, a);
+        enginequit(w->e);
     }
 
     // Folders stay while another item of the game is queued
@@ -186,7 +186,7 @@ static void test_finalize(Test *t)
         fmember(w, "setup.exe", "new!", 1);
         expect(t, "final keepdirs", fjob(w, JOB_FINALIZE, 0), "done");
         expect(t, "final keepdirs tree", ftree(w), "!Temp/\n!Temp/alpha/\nsetup.exe 4\n");
-        enginequit(w->e, a);
+        enginequit(w->e);
     }
 
     // A same-name reissue: the old copy into old/<its date>/
@@ -201,7 +201,7 @@ static void test_finalize(Test *t)
                "old/\nold/2019-05-30/\nold/2019-05-30/setup.exe 3\nsetup.exe 4\n");
         expect(t, "final reissue old", fsame(os_fileid(w->os, a, "/lib/alpha/old/2019-05-30/setup.exe"), old), "same");
         expect(t, "final reissue new", fsame(os_fileid(w->os, a, "/lib/alpha/setup.exe"), id), "same");
-        enginequit(w->e, a);
+        enginequit(w->e);
     }
 
     // A set whose exe was reissued: its verified-identical part links
@@ -222,7 +222,7 @@ static void test_finalize(Test *t)
                "old/\nold/2019-05-30/\nold/2019-05-30/setup-1.bin 3 x2\n"
                "old/2019-05-30/setup.exe 3\nsetup-1.bin 3 x2\nsetup.exe 4\n");
         expect(t, "final set link", fsame(os_fileid(w->os, a, "/lib/alpha/old/2019-05-30/setup-1.bin"), bin), "same");
-        enginequit(w->e, a);
+        enginequit(w->e);
     }
 
     // A present part that differs is never kept
@@ -234,7 +234,7 @@ static void test_finalize(Test *t)
         k->check  = 1;
         expect(t, "final check differs", fjob(w, JOB_CHECK, 0), "checked");
         expect(t, "final check todo", memberstates[w->it.members[0].state], "todo");
-        enginequit(w->e, a);
+        enginequit(w->e);
     }
 
     // The same file already in place: the staged copy is dropped
@@ -246,7 +246,7 @@ static void test_finalize(Test *t)
         expect(t, "final duplicate", fjob(w, JOB_FINALIZE, 1), "done");
         expect(t, "final duplicate tree", ftree(w), "setup.exe 4\n");
         expect(t, "final duplicate kept", fsame(os_fileid(w->os, a, "/lib/alpha/setup.exe"), have), "same");
-        enginequit(w->e, a);
+        enginequit(w->e);
     }
 
     // A reissue beside a staged part identical to the one in place: that
@@ -263,7 +263,7 @@ static void test_finalize(Test *t)
                "old/\nold/2019-05-30/\nold/2019-05-30/setup-1.bin 3 x2\n"
                "old/2019-05-30/setup.exe 3\nsetup-1.bin 3 x2\nsetup.exe 4\n");
         expect(t, "final droplink id", fsame(os_fileid(w->os, a, "/lib/alpha/old/2019-05-30/setup-1.bin"), bin), "same");
-        enginequit(w->e, a);
+        enginequit(w->e);
     }
 
     // old/<date>/ taken already: -2
@@ -277,7 +277,7 @@ static void test_finalize(Test *t)
         expect(t, "final collision", fjob(w, JOB_FINALIZE, 1), "done");
         expect(t, "final collision tree", ftree(w),
                "old/\nold/2019-05-30/\nold/2019-05-30-2/\nold/2019-05-30-2/setup.exe 3\nsetup.exe 4\n");
-        enginequit(w->e, a);
+        enginequit(w->e);
     }
 
     // GOG changed a part since it was fetched: nothing is touched
@@ -293,7 +293,7 @@ static void test_finalize(Test *t)
         expect(t, "final recheck changed", w->it.members[0].changed ? Str("changed") : Str("same"), "changed");
         expect(t, "final recheck tree", ftree(w), before);
         expect(t, "final recheck calls", istr(&a, w->os->mutations), "0");
-        enginequit(w->e, a);
+        enginequit(w->e);
     }
 
     // A kept part changed after it was checked: blocked before any step
@@ -309,7 +309,7 @@ static void test_finalize(Test *t)
         fhave(w, "setup-1.bin", "bin", F_OLD + 5000);  // touched
         expect(t, "final kept changed", fjob(w, JOB_FINALIZE, 1), "blocked");
         expect(t, "final kept changed err", w->err, "setup-1.bin changed since it was checked");
-        enginequit(w->e, a);
+        enginequit(w->e);
     }
 
     // A crash before every step, then a run again: the same tree, the
@@ -345,7 +345,7 @@ static void test_finalize(Test *t)
         if (!crashed) {
             expect(t, "final crash steps", istr(&a, n-1), "7");
             expect(t, "final crash clean", ftree(w), clean);
-            enginequit(w->e, a);
+            enginequit(w->e);
             break;
         }
 
@@ -369,7 +369,7 @@ static void test_finalize(Test *t)
         expect(t, concat(&a, name, " offline"), istr(&a, w->os->requests - hits), "0");
         Arena cm = cleanmem;
         clean = clone(&cm, ftree(w));
-        enginequit(w->e, a);
+        enginequit(w->e);
     }
 
     // Verify: a file's MD5s, and how many chunks differ from its XML
@@ -395,6 +395,6 @@ static void test_finalize(Test *t)
         JsonDoc d = jsonparse(&a, o.data);
         expect(t, "verify md5", jsonstr(jsonget(d.root, "md5")), md5hex(&a, md5(flip)));
         expect(t, "verify path", jsonstr(jsonget(d.root, "path")), "alpha/setup.exe");
-        enginequit(w->e, a);
+        enginequit(w->e);
     }
 }

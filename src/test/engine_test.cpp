@@ -97,7 +97,7 @@ static void test_engine(Test *t)
         expect(t, "engine ran", istr(&a, y.n), "10");
         expect(t, "engine ok", istr(&a, y.ok), "10");
         expect(t, "engine pending", istr(&a, y.t.pending), "0");
-        enginequit(e, a);
+        enginequit(e);
         expect(t, "engine regions freed", istr(&a, app->regions), "0");
         // All but the engine's own, which is kept for the process
         expect(t, "engine os regions", istr(&a, os->regions), "1");
@@ -119,7 +119,7 @@ static void test_engine(Test *t)
         expect(t, "stop queued rest", istr(&a, y.n), "3");
         expect(t, "stop queued ok", istr(&a, y.ok), "2");
         expect(t, "stop finished", istr(&a, stopjob(e, id1, STOP_USER)), "0");
-        enginequit(e, a);
+        enginequit(e);
         expect(t, "stop queued regions", istr(&a, app->regions), "0");
     }
 
@@ -141,7 +141,7 @@ static void test_engine(Test *t)
         pumpall(e);
         expect(t, "stale stop ignored", istr(&a, y.ok), "2");
         expect(t, "stale stop slept", istr(&a, os->now-before), "1000");
-        enginequit(e, a);
+        enginequit(e);
     }
 
     {
@@ -174,7 +174,7 @@ static void test_engine(Test *t)
         os->hook  = 0;
         os->piece = 0;
         os->routes = 0;
-        enginequit(e, a);
+        enginequit(e);
     }
 
     {
@@ -196,7 +196,7 @@ static void test_engine(Test *t)
         expect(t, "stop sleep", istr(&a, y.stopped), "1");
         expect(t, "stop sleep early", istr(&a, os->now-before), "0");
         os->hook = 0;
-        enginequit(e, a);
+        enginequit(e);
     }
 
     {
@@ -214,7 +214,7 @@ static void test_engine(Test *t)
         }
         enginepump(e, 0);
         expect(t, "quit ran one", istr(&a, y.ok), "1");
-        enginequit(e, a);
+        enginequit(e);
         expect(t, "quit outcomes", istr(&a, y.n), "5");
         expect(t, "quit stopped", istr(&a, y.stopped), "4");
         expect(t, "quit regions", istr(&a, app->regions), "0");
@@ -244,7 +244,7 @@ static void test_engine(Test *t)
         Engine *e = testengine(app, &a, 1);
         JobOut  o = runone(e, &a, POOL_AUX, waitspec(5));
         expect(t, "runone", istr(&a, o.ok), "1");
-        enginequit(e, a);
+        enginequit(e);
     }
 
     // One engine per data folder
@@ -555,7 +555,7 @@ static Str runsyncf(App *app, Arena *a, i32 *status, Filter *f)
     Engine   *e = testengine(app, a, 2);
     SyncTask *s = startsync(e, a, app->err, f, 0, 0);
     runtask(e, &s->t);
-    enginequit(e, *a);
+    enginequit(e);
     flush(app->err);
     *status = s->status;
     return clone(a, contents(&os->err));
@@ -732,7 +732,7 @@ static void test_syncrefetch(Test *t)
     *upsert(&s->refetch, Str{"2"}, &a) = 1;
     s->nrefetch = 2;
     runtask(e, &s->t);
-    enginequit(e, a);
+    enginequit(e);
     flush(app->err);
     os->err.len = 0;
     expect(t, "refetch not all", istr(&a, s->refetchok), "0");

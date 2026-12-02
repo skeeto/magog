@@ -1738,7 +1738,7 @@ static i32 gui_main(App *app, Arena a, Slice<Str> args)
         g->q->quitting = 1;  // downloads stop, kept for the next run
     }
     os_guiclose(g->os);
-    enginequit(g->engine, g->frame);  // its last outcomes release snapshots
+    enginequit(g->engine);  // its last outcomes release snapshots
     if (g->q) {
         endqueue(g->q);
     }

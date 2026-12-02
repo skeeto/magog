@@ -382,7 +382,7 @@ static void jobsweep(Worker *w, Arena *a, JobSpec *j, JobOut *o)
             continue;  // made anew by someone else: theirs
         }
         Stat  st  = os_stat(os, u, abs);
-        if (st.exists && st.isdir && !os_list(os, &u, abs)) {
+        if (st.exists && st.isdir && os_isempty(os, u, abs)) {
             if (faultat(fs.faults, "sweep") == "exit") {
                 os_exit(os, 3);
             }

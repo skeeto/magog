@@ -938,7 +938,7 @@ static i32 fzrun(Finalizer *f, Step *s, Str *err)
     case STEP_RMDIR: {
         FileId d = fzid(f, s->from);
         if (!d.ok || (s->id.ok && !sameid(d, s->id)) ||
-                os_list(os, &t, rootpath(&t, fs, s->from))) {
+                !os_isempty(os, t, rootpath(&t, fs, s->from))) {
             return RUN_OK;  // gone, someone else's anew, or in use: left alone
         }
         fsrmdir(fs, t, s->from);  // not this plan's: left alone too
