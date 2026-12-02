@@ -1,0 +1,410 @@
+# On a version tag (v1.2.3, which must equal the project VERSION in
+# CMakeLists.txt), build, test, and publish a release of four assets:
+# the source tarball, and programs built from it alone, with
+# FetchContent disconnected, each MinSizeRel.
+#
+#   magog-VERSION.tar.gz                the source, every dependency
+#                                       unpacked under deps/
+#                                       (tools/dist.py), deterministic
+#   magog-VERSION-windows-x86_64.zip    Magog.exe (tools/winzip.py)
+#   magog-VERSION-macos-arm64.dmg       Magog.app, on a disk image
+#                                       beside a link to /Applications
+#   magog-VERSION-linux-x86_64.tar.gz   magog alone, built in an Ubuntu
+#                                       22.04 container so that it
+#                                       needs only glibc 2.34 or later
+#
+# The Windows program is cross-compiled on Ubuntu 26.04 by Clang over
+# Ubuntu's Mingw-w64 (cmake/Toolchain-Mingw64-Clang.cmake), since that
+# Mingw-w64's GCC lacks #embed, and its unit tests and version run
+# under Wine. It is stripped, with a zero PE timestamp, and signed
+# through Azure Artifact Signing (aas-sign, by OIDC, with the release
+# environment's secrets) in a job of its own, which only signs, packs
+# and publishes what the build jobs made. GitHub records each asset's
+# SHA-256 digest.
+#
+# The macOS app is built and tested on a macOS runner, signed ad hoc,
+# then signed again with the Developer ID Application certificate in a
+# job of its own that only signs, packs and notarizes it: the
+# certificate, a .p12 in base64 (MACOS_CERTIFICATE, with
+# MACOS_CERTIFICATE_PASSWORD), goes into a keychain made for the job,
+# and an App Store Connect API key (MACOS_NOTARY_KEY, the .p8's text,
+# with MACOS_NOTARY_KEY_ID and MACOS_NOTARY_ISSUER) notarizes the disk
+# image, which is then stapled.
+#
+# Run by hand (workflow_dispatch), only the build jobs run: nothing is
+# signed or published, and the programs are left as the run's artifacts.
+# With sign-macos, the disk image is also signed and notarized, and left
+# as an artifact, to try the macOS signing short of a release.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      sign-macos:
+        description: Also sign and notarize the macOS disk image
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Every checkout leaves its token out of git's configuration
+# (persist-credentials: false): no step after it needs git credentials,
+# and the steps that run what they downloaded (aas-sign) or built (the
+# tests) never see the token. gh takes GH_TOKEN from its own step.
+
+# Explicitly bash, which runs steps with -e and pipefail
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Source and Windows
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    env:
+      WINEDEBUG: -all
+      WINEDLLOVERRIDES: mscoree,mshtml=  # no Mono or Gecko to install
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Check the version
+        id: version
+        run: |
+          v=$(sed -n 's/^project(magog VERSION \([0-9.]*\) .*/\1/p' CMakeLists.txt)
+          if [ -z "$v" ]; then
+              echo "::error::no project VERSION in CMakeLists.txt"
+              exit 1
+          fi
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_NAME" != "v$v" ]; then
+              echo "::error::tag $GITHUB_REF_NAME is not v$v (the project VERSION)"
+              exit 1
+          fi
+          echo "V=$v" >>"$GITHUB_ENV"
+          echo "version=$v" >>"$GITHUB_OUTPUT"
+
+      - name: Install the tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build \
+              clang g++-mingw-w64-x86-64-win32 wine
+          wine wineboot --init
+
+      # Twice, the second from the same downloads, to show it deterministic.
+      # Everything after builds from what it unpacks to.
+      - name: Source tarball
+        run: |
+          mkdir dist
+          python3 -I tools/dist.py --cache "$RUNNER_TEMP/deps" \
+              -o "dist/magog-$V.tar.gz" "$GITHUB_SHA"
+          python3 -I tools/dist.py --cache "$RUNNER_TEMP/deps" \
+              -o "$RUNNER_TEMP/again.tar.gz" "$GITHUB_SHA"
+          cmp "dist/magog-$V.tar.gz" "$RUNNER_TEMP/again.tar.gz"
+          tar xzf "dist/magog-$V.tar.gz" -C "$RUNNER_TEMP"
+          echo "SRC=$RUNNER_TEMP/magog-$V" >>"$GITHUB_ENV"
+
+      - name: Windows program
+        run: |
+          cmake -S "$SRC" -B build-win -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel \
+              -DCMAKE_TOOLCHAIN_FILE="$SRC/cmake/Toolchain-Mingw64-Clang.cmake" \
+              -DCMAKE_EXE_LINKER_FLAGS=-s -DFETCHCONTENT_FULLY_DISCONNECTED=ON
+          cmake --build build-win
+          wine build-win/magog_test.exe
+          python3 -I tools/pecheck.py --machine x86_64 --subsystem gui build-win/Magog.exe
+          said=$(wine build-win/Magog.exe version | tr -d '\r')
+          if [ "$said" != "Magog $V" ]; then
+              echo "::error::Magog.exe version says: $said"
+              exit 1
+          fi
+          cp build-win/Magog.exe "dist/magog-$V-windows-x86_64.exe"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: build
+          path: dist/
+          if-no-files-found: error
+
+      # Again on its own, for the Linux job
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: source
+          path: dist/magog-${{ steps.version.outputs.version }}.tar.gz
+          if-no-files-found: error
+
+  # Built in Ubuntu 22.04, pinned by digest (tools/linux: install.sh,
+  # then build.sh), so that it needs glibc's own libraries and nothing
+  # past GLIBC_2.34 (checked), for Ubuntu 22.04, Debian 12, Fedora 35
+  # and RHEL 9, and later. The source is the build job's tarball.
+  linux:
+    name: Linux x86_64
+    needs: build
+    runs-on: ubuntu-26.04
+    container: ubuntu:22.04@sha256:e0f80c829509ef4df9e76bd8944eb7b8ec25cbb379b112a7f9448b2c77a77c9b
+    timeout-minutes: 45
+    env:
+      V: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: source
+          path: source
+
+      - name: Unpack the source
+        run: |
+          tar xzf "source/magog-$V.tar.gz" -C "$RUNNER_TEMP"
+          echo "SRC=$RUNNER_TEMP/magog-$V" >>"$GITHUB_ENV"
+
+      - name: Install the tools
+        run: sh "$SRC/tools/linux/install.sh"
+
+      - name: Build, test, check and pack
+        run: sh "$SRC/tools/linux/build.sh" "$SRC" build out
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: linux
+          path: out/
+          if-no-files-found: error
+
+  macos:
+    name: macOS arm64
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+        with:
+          persist-credentials: false
+
+      # From a source tarball of its own, whose contents the release job
+      # checks against the published one's. Built with the real bundle
+      # identifier, which a build signed ad hoc otherwise never claims
+      # (CMakeLists.txt), since the next job signs it.
+      - name: Build and test, macOS arm64
+        run: |
+          v=$(sed -n 's/^project(magog VERSION \([0-9.]*\) .*/\1/p' CMakeLists.txt)
+          python3 -I tools/dist.py -o "$RUNNER_TEMP/src.tar.gz" "$GITHUB_SHA"
+          tar xzf "$RUNNER_TEMP/src.tar.gz" -C "$RUNNER_TEMP"
+          src=$RUNNER_TEMP/magog-$v
+          n=$(sysctl -n hw.ncpu)
+          cmake -S "$src" -B build -DCMAKE_BUILD_TYPE=MinSizeRel \
+              -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
+              -DMAGOG_BUNDLE_ID=com.nullprogram.magog
+          cmake --build build -j"$n"
+          ctest --test-dir build -j"$n" --output-on-failure
+          exe=build/Magog.app/Contents/MacOS/Magog
+          said=$($exe version)
+          if [ "$said" != "Magog $v" ]; then
+              echo "::error::$exe version says: $said"
+              exit 1
+          fi
+          st=$(mktemp -d)
+          $exe selftest "$st"
+          vtool -show-build "$exe" | grep -q 'minos 13\.0'
+          test "$(plutil -extract CFBundleIdentifier raw build/Magog.app/Contents/Info.plist)" = com.nullprogram.magog
+          mkdir out
+          tar czf out/Magog.app.tar.gz -C build Magog.app
+          echo "$v" >out/version
+          gzip -dc "$RUNNER_TEMP/src.tar.gz" | shasum -a 256 | cut -d' ' -f1 >out/source.sha256
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: macos-app
+          path: out/
+          if-no-files-found: error
+
+  macos-sign:
+    name: Sign and notarize, macOS
+    needs: macos
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      inputs.sign-macos
+    runs-on: macos-26
+    timeout-minutes: 45
+    environment: release
+    env:
+      IDENTITY: 'Developer ID Application: Christopher Wellons (A7AR282GVM)'
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: macos-app
+          path: app
+
+      # A keychain of the job's own, with a random password, which
+      # codesign may use without asking, searched ahead of the others
+      - name: Import the certificate
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          kc=$RUNNER_TEMP/signing.keychain-db
+          pw=$(openssl rand -hex 24)
+          security create-keychain -p "$pw" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$pw" "$kc"
+          printf %s "$MACOS_CERTIFICATE" | base64 -d >"$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" \
+              -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+              -s -k "$pw" "$kc" >/dev/null
+          # shellcheck disable=SC2046  # the list, one keychain per word
+          security list-keychains -d user -s "$kc" \
+              $(security list-keychains -d user | tr -d '"')
+          if ! security find-identity -v -p codesigning "$kc" | grep -qF "\"$IDENTITY\""; then
+              echo "::error::no identity \"$IDENTITY\" in the certificate"
+              exit 1
+          fi
+
+      # As CMakeLists.txt signs with a Developer ID: the hardened runtime
+      # and a secure timestamp, with the bundle's identifier
+      - name: Sign the app and make the disk image
+        run: |
+          v=$(cat app/version)
+          mkdir "$RUNNER_TEMP/dmg"
+          tar xzf app/Magog.app.tar.gz -C "$RUNNER_TEMP/dmg"
+          a=$RUNNER_TEMP/dmg/Magog.app
+          codesign --force --options runtime --timestamp \
+              --identifier com.nullprogram.magog --sign "$IDENTITY" "$a"
+          codesign --verify --deep --strict --verbose=2 "$a"
+          ln -s /Applications "$RUNNER_TEMP/dmg/Applications"
+          mkdir out
+          hdiutil create -volname Magog -srcfolder "$RUNNER_TEMP/dmg" \
+              -format UDZO "out/magog-$v-macos-arm64.dmg"
+          echo "DMG=out/magog-$v-macos-arm64.dmg" >>"$GITHUB_ENV"
+          cp app/source.sha256 out/
+
+      # Signs the disk image too, then notarizes, staples and checks it.
+      # notarytool exits 0 whatever Apple decides, so its status is read.
+      - name: Notarize
+        env:
+          MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER }}
+        run: |
+          key=$RUNNER_TEMP/notary.p8
+          printf '%s\n' "$MACOS_NOTARY_KEY" >"$key"
+          codesign --force --timestamp --sign "$IDENTITY" "$DMG"
+          out=$(xcrun notarytool submit "$DMG" --key "$key" \
+                    --key-id "$MACOS_NOTARY_KEY_ID" \
+                    --issuer "$MACOS_NOTARY_ISSUER" --wait 2>&1) || true
+          echo "$out"
+          if ! grep -q 'status: Accepted' <<<"$out"; then
+              id=$(sed -n 's/^ *id: \([0-9a-f-]*\).*/\1/p' <<<"$out" | head -1)
+              echo "::error::not notarized; Apple's reasons: xcrun notarytool log $id"
+              exit 1
+          fi
+          xcrun stapler staple "$DMG"
+          spctl --assess --type open --context context:primary-signature \
+              --verbose "$DMG"
+
+      - name: Remove the keychain and key
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+          rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/cert.p12"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: macos
+          path: out/
+          if-no-files-found: error
+
+  release:
+    name: Sign and publish
+    needs: [build, linux, macos-sign]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write  # gh release create
+      id-token: write  # aas-sign's OIDC exchange
+    env:
+      V: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          path: artifacts
+
+      # The assets, exactly, the macOS program's source the same
+      - name: Gather the assets
+        run: |
+          mkdir dist
+          mv artifacts/build/* dist/
+          mv "artifacts/macos/magog-$V-macos-arm64.dmg" \
+             "artifacts/linux/magog-$V-linux-x86_64.tar.gz" dist/
+          got=$(gzip -dc "dist/magog-$V.tar.gz" | sha256sum | cut -d' ' -f1)
+          if [ "$(cat artifacts/macos/source.sha256)" != "$got" ]; then
+              echo "::error::the macOS program's source tarball differs"
+              exit 1
+          fi
+          for f in "magog-$V.tar.gz" \
+                   "magog-$V-windows-x86_64.exe" \
+                   "magog-$V-macos-arm64.dmg" \
+                   "magog-$V-linux-x86_64.tar.gz"; do
+              if [ ! -f "dist/$f" ]; then
+                  echo "::error::no $f"
+                  exit 1
+              fi
+          done
+          all=(dist/*)
+          if [ "${#all[@]}" -ne 4 ]; then
+              echo "::error::dist/ holds more than the four files"
+              exit 1
+          fi
+          test "$(tar tzf "dist/magog-$V-linux-x86_64.tar.gz")" = magog
+          # As built, for the check after signing
+          mkdir "$RUNNER_TEMP/unsigned"
+          cp dist/*.exe "$RUNNER_TEMP/unsigned/"
+
+      - name: Sign the Windows program
+        uses: skeeto/aas-sign@058700fb89886acfce8d1cc511d69a11eb8f9862  # v1.1.1
+        with:
+          version:   v1.1.1
+          endpoint:  ${{ secrets.TRUSTED_SIGNING_ENDPOINT }}
+          account:   ${{ secrets.TRUSTED_SIGNING_ACCOUNT }}
+          profile:   ${{ secrets.CERTIFICATE_PROFILE }}
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          files: |
+            dist/magog-${{ env.V }}-windows-x86_64.exe
+
+      # The signature is Authenticode's, by the expected signer, for the
+      # file's own digest, and verifies; and with it taken out, the
+      # program is the one the build job made, byte for byte. (Its
+      # certificate's chain to Microsoft's root is not checked here.)
+      - name: Check the signature
+        run: |
+          python3 -I tools/pecheck.py --signed --unsigned "$RUNNER_TEMP/unsigned" \
+              --signer "CN=Christopher Wellons" dist/*.exe
+
+      # As Magog.exe in a zip, leaving the four assets
+      - name: Pack the Windows program
+        run: |
+          python3 -I tools/winzip.py "dist/magog-$V-windows-x86_64.exe" \
+              "dist/magog-$V-windows-x86_64.zip"
+          rm "dist/magog-$V-windows-x86_64.exe"
+          test "$(unzip -Z1 "dist/magog-$V-windows-x86_64.zip")" = Magog.exe
+          all=(dist/*)
+          if [ "${#all[@]}" -ne 4 ]; then
+              echo "::error::dist/ holds other than the four assets"
+              exit 1
+          fi
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --verify-tag \
+              --title "Magog $V" dist/*

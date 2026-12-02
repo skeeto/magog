@@ -22,8 +22,9 @@
 #include <stdlib.h>
 #include "magog.cpp"
 
-// os_exit's escape. clang has no __builtin_setjmp on arm64, and mingw's
-// longjmp unwinds through SEH, which these frames can't do.
+// os_exit's escape. clang has no __builtin_setjmp on arm64, so it uses
+// the C library's, whose longjmp on Mingw-w64 unwinds through SEH (and
+// so needs the frames' unwind tables).
 #if __clang__
 #  include <setjmp.h>
 typedef jmp_buf Jmp;

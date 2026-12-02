@@ -36,7 +36,6 @@ option(MAGOG_DEVGUARD "confine changes to the temporary and data folders" OFF)
 add_library(magog_core_flags INTERFACE)
 target_compile_options(magog_core_flags INTERFACE
   -fno-exceptions -fno-rtti -fno-threadsafe-statics
-  -fno-asynchronous-unwind-tables
   -Wall -Wextra -Wconversion -Wno-sign-conversion
   -Wno-unused-parameter -Wno-unused-function
 )
@@ -169,12 +168,19 @@ if(APPLE AND MAGOG_GUI)
   # app's privacy grants, such as reading the clipboard).
   set(MAGOG_SIGN_IDENTITY "" CACHE STRING
       "macOS code-signing identity for Magog.app (empty: ad hoc)")
+  # A release builds with the real identifier but signs ad hoc, since a
+  # job of its own signs it again (.github/workflows/release.yml).
+  set(MAGOG_BUNDLE_ID "" CACHE STRING
+      "Magog.app's bundle identifier (empty: by MAGOG_SIGN_IDENTITY)")
   if(MAGOG_SIGN_IDENTITY)
     set(magog_bundle_id com.nullprogram.magog)
     set(magog_sign ${MAGOG_SIGN_IDENTITY})
   else()
     set(magog_bundle_id com.nullprogram.magog.dev)
     set(magog_sign -)
+  endif()
+  if(MAGOG_BUNDLE_ID)
+    set(magog_bundle_id ${MAGOG_BUNDLE_ID})
   endif()
   if(MAGOG_SIGN_IDENTITY MATCHES "^Developer ID Application")
     set(magog_signopts --options runtime --timestamp)
