@@ -2709,6 +2709,12 @@ static f32 leavingline(Gui *g, Leaving *l, i32 id)
     return 1;
 }
 
+struct XLine {
+    Item   *item;
+    Member *member;
+    b32     buttons;
+};
+
 // A line of the transfers panel; buttons on the first line of its item.
 static void xline(Gui *g, Item *it, Member *m, i32 group, i32 id, b32 buttons)
 {
@@ -3023,24 +3029,40 @@ static void uixfers(Gui *g)
                 pushsmall(g);
                 textcolor(cstr((char *)groupnames[grp]), g->pal->dim);
                 popfont();
+                // The group's lines, then only those in sight: a paused
+                // queue may hold thousands
+                Slice<XLine> lines = {};
                 for (iz i = 0; i < q->items.len; i++) {
                     Item *it = q->items.data + i;
                     if (it->gone || xgroup(it)!=grp) {
                         continue;
                     }
+                    XLine l = {};
+                    l.item    = it;
+                    l.buttons = 1;
                     if (grp==G_ACTIVE && it->members.len>1) {
                         // Kept members have no line: the buttons go on
                         // the first line drawn, whichever member it is
-                        b32 first = 1;
                         for (iz k = 0; k < it->members.len; k++) {
                             if (it->members[k].state == M_KEEP) continue;
-                            xline(g, it, it->members.data+k, grp, id++, first);
-                            first = 0;
+                            l.member  = it->members.data + k;
+                            lines     = push(&g->frame, lines, l);  // past what xline uses
+                            l.buttons = 0;
                         }
                     } else {
-                        xline(g, it, grp==G_ACTIVE ? it->members.data : 0, grp, id++, 1);
+                        l.member = grp==G_ACTIVE ? it->members.data : 0;
+                        lines    = push(&g->frame, lines, l);
                     }
                 }
+                ImGuiListClipper clip;
+                clip.Begin((i32)lines.len);
+                while (clip.Step()) {
+                    for (i32 i = clip.DisplayStart; i < clip.DisplayEnd; i++) {
+                        XLine *l = lines.data + i;
+                        xline(g, l->item, l->member, grp, id+i, l->buttons);
+                    }
+                }
+                id += (i32)lines.len;
                 for (i32 j = 0; grp==G_ACTIVE && j < g->nleaving; j++) {
                     folding += leavingline(g, g->leaving+j, 1<<20 | j);
                 }
@@ -3322,18 +3344,26 @@ static void uialias(Gui *g)
     }
     ImGui::InputTextWithHint("##q", "Search titles", g->aliassearch, sizeof(g->aliassearch));
     Str q = cstr(g->aliassearch);
+    Slice<i32> found = {};
+    for (i32 gi = 0; gi < (i32)lib->games.len; gi++) {
+        if (searchmatch(&lib->games[gi], q)) found = push(&g->frame, found, gi);
+    }
     ImGui::BeginChild("games", ImVec2(0, px(g, 260)), ImGuiChildFlags_Borders);
-    for (iz gi = 0; gi < lib->games.len; gi++) {
-        Game *gm = &lib->games[gi];
-        if (!searchmatch(gm, q)) continue;
-        Arena t = a;
-        Str   l = gm->title;
-        if (v->scan->games[gi].folder) {
-            l = concat(&t, l, "  (has a folder)");
-        }
-        l = concat(&t, concat(&t, l, "##"), gm->slug);
-        if (ImGui::Selectable(z(g, l), g->aliasgame==gm->id)) {
-            g->aliasgame = gm->id;
+    ImGuiListClipper clip;  // only those in sight
+    clip.Begin((i32)found.len);
+    while (clip.Step()) {
+        for (i32 i = clip.DisplayStart; i < clip.DisplayEnd; i++) {
+            i32   gi = found[i];
+            Game *gm = &lib->games[gi];
+            Arena t  = g->frame;  // past found, as is what z makes
+            Str   l  = gm->title;
+            if (v->scan->games[gi].folder) {
+                l = concat(&t, l, "  (has a folder)");
+            }
+            l = concat(&t, concat(&t, l, "##"), gm->slug);
+            if (ImGui::Selectable(z(g, l), g->aliasgame==gm->id)) {
+                g->aliasgame = gm->id;
+            }
         }
     }
     ImGui::EndChild();
@@ -4055,7 +4085,8 @@ static void uiwould(Gui *g, Slice<i32> games)
         textcolor(finish(&c), g->pal->dim);
     }
     ImGui::PopTextWrapPos();
-    ImGui::BeginChild("list", ImVec2(0, px(g, 300)), ImGuiChildFlags_Borders);
+    // The files, then only those in sight formatted and drawn
+    Slice<i32> files = {};  // pairs of game and file
     for (iz i = 0; i < games.len; i++) {
         i32 gi = games[i];
         for (i32 si = v->setbeg[gi]; si < v->setbeg[gi+1]; si++) {
@@ -4070,21 +4101,34 @@ static void uiwould(Gui *g, Slice<i32> games)
                 i32 fi = lib->members[st->member+m];
                 u8  c  = v->cat[fi];
                 if (!fetchable(c) && c!=CAT_UNVERIFIED) continue;
-                LibFile *f = &lib->files[fi];
-                Buf l(&a, 256);
-                print(&l, lib->games[gi].title);
-                print(&l, " \xe2\x80\xba ");
-                print(&l, f->resolved ? f->filename : f->url);
-                print(&l, "  ");
-                print(&l, c==CAT_UNVERIFIED ? Str("check first")
-                        : c==CAT_REISSUE ? Str("replace; the old copy moves to old/")
-                        : Str("fetch"));
-                if (f->bytes > 0 && c!=CAT_UNVERIFIED) {
-                    print(&l, " \xc2\xb7 ");
-                    printsize(&l, f->bytes);
-                }
-                text(finish(&l));
+                files = push(&g->frame, files, gi);  // past the lookups' copies
+                files = push(&g->frame, files, fi);
             }
+        }
+    }
+    ImGui::BeginChild("list", ImVec2(0, px(g, 300)), ImGuiChildFlags_Borders);
+    ImGuiListClipper clip;
+    clip.Begin((i32)(files.len/2));
+    while (clip.Step()) {
+        for (i32 i = clip.DisplayStart; i < clip.DisplayEnd; i++) {
+            i32      gi = files[2*i];
+            i32      fi = files[2*i+1];
+            u8       c  = v->cat[fi];
+            LibFile *f  = &lib->files[fi];
+            Arena    t  = g->frame;
+            Buf      l(&t, 256);
+            print(&l, lib->games[gi].title);
+            print(&l, " \xe2\x80\xba ");
+            print(&l, f->resolved ? f->filename : f->url);
+            print(&l, "  ");
+            print(&l, c==CAT_UNVERIFIED ? Str("check first")
+                    : c==CAT_REISSUE ? Str("replace; the old copy moves to old/")
+                    : Str("fetch"));
+            if (f->bytes > 0 && c!=CAT_UNVERIFIED) {
+                print(&l, " \xc2\xb7 ");
+                printsize(&l, f->bytes);
+            }
+            text(finish(&l));
         }
     }
     ImGui::EndChild();
