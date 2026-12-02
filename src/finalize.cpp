@@ -367,6 +367,10 @@ static void jobcheck(Worker *w, Arena *a, JobSpec *j, JobOut *o)
         Arena    t   = *a;
         Checksum xml = memberxml(w, &t, &m->rec);
         if (!xml.valid) {
+            if (jobstopped(w)) {
+                o->err = "stopped";  // checked again later, not refetched
+                return;
+            }
             continue;  // never counted as unchanged without one
         }
         Str    path = rootpath(&t, j->fs, concat(&t, concat(&t, it.folder, "/"), m->rec.file));

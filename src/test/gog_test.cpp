@@ -56,4 +56,14 @@ static void test_goghost(Test *t)
     r = gogget(app, &a, "https://gog-cdn.gog.com/x", 1<<10, 0);
     expect(t, "gogget refused", istr(&a, r.err.data!=0), "1");
     expect(t, "gogget requests", istr(&a, app->os->requests), "1");
+
+    // Untrusted numbers are bounded before any arithmetic
+    expect(t, "retry-after huge", istr(&a, retryafter("9223372036854775807", 0)),
+           istr(&a, 86400*1000));
+    expect(t, "retry-after date", istr(&a, retryafter("Thu, 01 Jan 1970 00:00:10 GMT", 0)),
+           "10000");
+    expect(t, "http date year", istr(&a, parsehttpdate("Thu, 01 Jan 99999999999 00:00:00 GMT")), "-1");
+    expect(t, "http date hour", istr(&a, parsehttpdate("Thu, 01 Jan 2020 -1:00:00 GMT")), "-1");
+    Token tk = parsetoken(&a, "{\"expires_in\":9223372036854775807}", 1000);
+    expect(t, "token expires huge", istr(&a, tk.expires), istr(&a, 1000 + (i64)366*86400*1000));
 }

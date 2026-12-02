@@ -78,6 +78,12 @@ static void test_xml(Test *t)
            "00000000000000000000000000000002");
     Checksum c = parsexml(&a, tro);
     expect(t, "xml md5", c.md5, "ffffffffffffffffffffffffffffffff");
+
+    // A count its size allows but the document can't hold: refused
+    // before anything is allocated for it
+    Str big = swapstr(&a, tro, "chunks=\"3\"", "chunks=\"4294967297\"");
+    big = swapstr(&a, big, "total_size=\"20972520\"", "total_size=\"45035996273704960\"");
+    expect(t, "xml absurd count", parsexml(&a, big).err, "malformed checksum XML");
     expect(t, "xml timestamp", c.timestamp, "2018-04-13 10:00:00");
 
     Str exact = fixxml(&a, "x.bin", 2*CHUNK_SIZE);

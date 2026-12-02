@@ -328,22 +328,21 @@ static Config parseconfig(Arena *perm, Str src)
         r.err = "config.json is not valid JSON";
         return r;
     }
-    Json *libs = jsonget(doc.root, "libraries");
-    for (iz i = 0; i < jsonlen(libs); i++) {
-        Json     *j = jsonat(libs, i);
+    for (Json *j = jsonget(doc.root, "libraries")->child; j; j = j->next) {
         LibConfig c = {};
         c.root      = jsonstr(jsonget(j, "root"));
         c.writable  = jsonbool(jsonget(j, "writable"), 0);
-        i64 vol     = jsonint(jsonget(j, "volume"), -1);
-        i64 idx     = jsonint(jsonget(j, "index"), -1);
+        // Saved as signed integers, so any bit pattern round-trips
+        Json *vol   = jsonget(j, "volume");
+        Json *idx   = jsonget(j, "index");
         if (!c.root.len) {
             r = {};
             r.err = "config.json lists a library without a root";
             return r;
         }
-        if (vol>=0 && idx>=0) {
-            c.rootid.volume = (u64)vol;
-            c.rootid.index  = (u64)idx;
+        if (vol->type==JSON_NUMBER && idx->type==JSON_NUMBER) {
+            c.rootid.volume = (u64)jsonint(vol, 0);
+            c.rootid.index  = (u64)jsonint(idx, 0);
             c.rootid.ok     = 1;
         }
         c.writable &= c.rootid.ok;
@@ -356,8 +355,7 @@ static Config parseconfig(Arena *perm, Str src)
                 return r;
             }
             c.limited = 1;
-            for (iz k = 0; k < jsonlen(allow); k++) {
-                Json *e = jsonat(allow, k);
+            for (Json *e = allow->child; e; e = e->next) {
                 if (e->type!=JSON_STRING || !e->str.len) {
                     r = {};
                     r.err = "config.json has an allow entry that isn't a name";
@@ -381,9 +379,8 @@ static Config parseconfig(Arena *perm, Str src)
     i64 par = jsonint(jsonget(doc.root, "parallel"), 0);
     r.parallel = par>=1 && par<=6 ? (i32)par : 0;
     r.names    = jsonbool(jsonget(doc.root, "names"), 0);
-    Json *ign = jsonget(doc.root, "ignore");
-    for (iz i = 0; i < jsonlen(ign); i++) {
-        Str k = jsonstr(jsonat(ign, i));
+    for (Json *e = jsonget(doc.root, "ignore")->child; e; e = e->next) {
+        Str k = jsonstr(e);
         if (k.len) {
             r.ignore = push(perm, r.ignore, k);
         }

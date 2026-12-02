@@ -767,7 +767,8 @@ static void syncdone(Task *t, JobDone *d)
         } else if (s->stage == SYNC_LISTING) {
             if (tag == 1) {
                 s->page1err = keep(s->perm, o->err);
-                s->pages    = o->ok ? o->n[1] : 1;
+                i64 n       = o->ok ? o->n[1] : 1;
+                s->pages    = n<1 ? 1 : n>MAX_PAGES ? MAX_PAGES : n;
                 s->pageerr  = alloc<Str>(s->perm, s->pages+1);
                 s->nextpage = 2;
             } else if (tag>1 && tag<=s->pages) {
@@ -813,7 +814,7 @@ static void syncdone(Task *t, JobDone *d)
     case JOB_RESOLVE: {
         SyncJob *j = s->jobs + tag;
         j->ok   = o->ok;
-        j->gone = (b32)o->n[0];
+        j->gone = !o->stopped && o->n[0];  // a stopped one echoes its input
         j->err  = keep(s->perm, o->err);
         if (j->nameonly) {
             nameprogress(s);

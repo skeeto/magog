@@ -104,7 +104,9 @@ struct FileSet {
 };
 
 enum : iz {
-    GONE_MAX = 16,  // downloads GOG won't name, yet the index is complete
+    MAX_URL   = 1024,  // a file's URL, version and size, together
+    MAX_PAGES = 1000,  // listing pages, of 100 products each
+    GONE_MAX  = 16,    // downloads GOG won't name, yet the index is complete
 };
 
 struct Library {
@@ -211,6 +213,13 @@ static LibFile newfile(Arena *perm, Json *f, i32 game, i32 product)
     return d;
 }
 
+// Whether a file's strings fit a job's inputs, with room to spare.
+// GOG's never come near; one that does can't be fetched, so isn't listed.
+static b32 fileok(LibFile *f)
+{
+    return f->url.len + f->version.len + f->size.len <= MAX_URL;
+}
+
 // Append a product's files from its gameDetails object, then its DLCs
 // as products of their own, in listing order: GOG places DLC files in
 // the base game's folder.
@@ -231,6 +240,9 @@ static void addproduct(Arena *perm, Library *lib, i32 game, Json *details, Str t
             Str osname = keep(perm, os->key);
             for (Json *f = os->child; f; f = f->next) {
                 LibFile d = newfile(perm, f, game, index);
+                if (!fileok(&d)) {
+                    continue;
+                }
                 d.osname  = osname;
                 d.os      = osfromname(osname);
                 d.lang    = lang;
@@ -242,6 +254,9 @@ static void addproduct(Arena *perm, Library *lib, i32 game, Json *details, Str t
     }
     for (Json *f = jsonget(details, "extras")->child; f; f = f->next) {
         LibFile d = newfile(perm, f, game, index);
+        if (!fileok(&d)) {
+            continue;
+        }
         d.type    = keep(perm, jsonstr(jsonget(f, "type")));
         d.kind    = KIND_EXTRA;
         lib->files = push(perm, lib->files, d);
@@ -570,6 +585,7 @@ static Library listgames(App *app, Arena *perm, Arena scratch, i64 maxage)
         JsonDoc doc = jsonparse(&tmp, src);
         Json   *ps  = jsonget(doc.root, "products");
         pages = jsonint(jsonget(doc.root, "totalPages"), 0);
+        pages = pages>MAX_PAGES ? MAX_PAGES : pages;
         if (ps->type!=JSON_ARRAY || (pages<page && (page>1 || ps->child))) {
             // Not a page of the listing (perhaps cached by an older magog):
             // the end of it is unknown, so none of it counts
@@ -645,7 +661,7 @@ static void loaddetails(App *app, Arena *perm, Arena scratch, Library *lib, i64 
             // The timestamp is in the first element, near the start
             Str head = os_readat(app->os, &tmp, xmlpath(app, &tmp, f->md5), 0, 1024);
             Str ts   = xmlattr(&tmp, head, "timestamp");
-            f->built = ts.len ? clone(perm, ts) : Str{};
+            f->built = ts.len>=10 ? clone(perm, ts) : Str{};  // a date first
         }
     }
 

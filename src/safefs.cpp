@@ -424,8 +424,8 @@ static FsAct fsbegin(Fs *fs, Arena *a, i32 op, Str rel, Str to, FileId id)
     Str full = {};
     Str dest = {};
     if (!why.data) {
-        full = concat(a, concat(a, fs->root, "/"), rel);
-        dest = to.data ? concat(a, concat(a, fs->root, "/"), to) : Str{};
+        full = join(a, fs->root, rel);
+        dest = to.data ? join(a, fs->root, to) : Str{};
         b32        creates = op==FS_MKDIR || op==FS_CREATE || dest.data;
         Str        made    = dest.data ? dest : full;
         Slice<Str> parts   = dest.data ? r.q : r.p;
@@ -521,8 +521,11 @@ static Fs *libfs(App *app, Arena *perm, LibConfig *c)
     fs->sh->mem  = carve(perm, 1<<20);
     fs->err      = app->err;
     fs->root     = c->root;
-    for (; fs->root.len>1 && fs->root[fs->root.len-1]=='/'; fs->root.len--) {}
-    if (fs->root.len==2 && fs->root[1]==':') {
+    b32 trimmed = 0;
+    for (; fs->root.len>1 && fs->root[fs->root.len-1]=='/'; fs->root.len--) {
+        trimmed = 1;
+    }
+    if (trimmed && fs->root.len==2 && fs->root[1]==':') {
         fs->root.len++;  // F:/ is the drive, F: is wherever F: is now
     }
     fs->rootid   = c->rootid;

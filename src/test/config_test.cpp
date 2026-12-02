@@ -34,4 +34,26 @@ static void test_config(Test *t)
     expect(t, "savefile ok", istr(&a, ok), "1");
     Str got = os_read(app->os, &a, "/data/cache/x.json", 100);
     expect(t, "savefile wrote", got, "{}");
+
+    // A root's identity round-trips whatever its top bit
+    Config c = {};
+    LibConfig l = {};
+    l.root          = "F:/gog";
+    l.writable      = 1;
+    l.rootid.volume = 0x8000000000000001u;
+    l.rootid.index  = ~(u64)0;
+    l.rootid.ok     = 1;
+    c.libs = push(&a, c.libs, l);
+    Config back = parseconfig(&a, renderconfig(&a, c));
+    b32 same = back.libs.len==1 && back.libs[0].rootid.ok &&
+               back.libs[0].rootid.volume==l.rootid.volume &&
+               back.libs[0].rootid.index==l.rootid.index &&
+               back.libs[0].writable;
+    expect(t, "config root id bit 63", istr(&a, same), "1");
+
+    // Joined without doubling a root's separator
+    expect(t, "join", join(&a, "F:/gog", "x"), "F:/gog/x");
+    expect(t, "join drive", join(&a, "F:/", "x"), "F:/x");
+    expect(t, "join slash", join(&a, "/", "x"), "/x");
+    expect(t, "join backslash", join(&a, "\\", "x"), "\\x");
 }

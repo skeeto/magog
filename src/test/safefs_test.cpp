@@ -10,6 +10,8 @@ static void test_safename(Test *t)
         {"fallout_manual.zip",                     1},
         {"caf\xc3\xa9.zip",                        1},  // é
         {"\xf0\x9f\x8e\xae.zip",                   1},  // U+1F3AE
+        {"\xf8\x90\x80\x80",                       0},  // no such lead byte
+        {"\xfc\x8f\xbf\xbf",                       0},
         {".hidden",                                1},
         {"SETUP_~1.EXE",                           0},  // an 8.3 alias
         {"PROGRA~12",                              0},

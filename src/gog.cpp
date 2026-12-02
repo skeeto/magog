@@ -239,6 +239,7 @@ static Token parsetoken(Arena *perm, Str src, i64 now)
     t.userid  = jsonstr(jsonget(doc.root, "user_id"));
     i64 abs   = jsonint(jsonget(doc.root, "magog_expires"), 0);
     i64 rel   = jsonint(jsonget(doc.root, "expires_in"), 0);
+    rel       = rel<0 ? 0 : rel>366*86400 ? 366*86400 : rel;  // untrusted
     t.expires = abs ? abs : now + rel*1000;
     return t;
 }
@@ -395,6 +396,16 @@ static Str tokenrenew(App *app, Arena scratch, Str seen, Cancel *c)
     if (seen.data && cur.access.len && cur.access!=seen && cur.expires-now>TOKEN_MARGIN) {
         os_unlock(&app->renewlock);
         return {};
+    }
+    if (c) {
+        // Stopped while waiting behind another's refresh: none of its own
+        os_lock(&c->lock);
+        b32 stop = c->stop;
+        os_unlock(&c->lock);
+        if (stop) {
+            os_unlock(&app->renewlock);
+            return "cancelled";
+        }
     }
 
     iz lock = tokenlock(app, scratch, c);
@@ -836,7 +847,8 @@ static Checksum parsexml(Arena *a, Str xml)
     Int size    = parseint(tagattr(a, head, "total_size"));
     Int count   = parseint(tagattr(a, head, "chunks"));
     if (!r.name.len || !ishex32(r.md5) || !size.ok || size.val<0 ||
-            !count.ok || count.val<0 || count.val>(size.val+CHUNK_SIZE-1)/CHUNK_SIZE+1) {
+            !count.ok || count.val<0 || count.val>size.val/CHUNK_SIZE+2 ||
+            count.val>xml.len/64) {  // each chunk takes more than 64 bytes
         r.err = "malformed checksum XML";
         return r;
     }
@@ -1207,7 +1219,8 @@ static i64 parsehttpdate(Str v)
     Int mi = parseint(mm.head);
     Int se = parseint(mm.tail);
     if (!day.ok || !year.ok || !mon || !h.ok || !mi.ok || !se.ok || f[4]!="GMT" ||
-            day.val<1 || day.val>31 || h.val>23 || mi.val>59 || se.val>60) {
+            day.val<1 || day.val>31 || year.val<1970 || year.val>9999 ||
+            h.val<0 || h.val>23 || mi.val<0 || mi.val>59 || se.val<0 || se.val>60) {
         return -1;
     }
     i64 days = epochdays(year.val, mon, day.val);
@@ -1220,7 +1233,7 @@ static i64 retryafter(Str v, i64 now)
 {
     Int n = parseint(trim(v));
     if (n.ok) {
-        return n.val<0 ? -1 : n.val*1000;
+        return n.val<0 ? -1 : n.val>86400 ? 86400*1000 : n.val*1000;
     }
     i64 at = parsehttpdate(v);
     return at<0 ? -1 : at>now ? at-now : 0;

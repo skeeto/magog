@@ -362,7 +362,8 @@ static Str join(Arena *a, Str dir, Str name)
     if (!dir.len || dir == ".") {
         return name;
     }
-    Str r = concat(a, dir, "/");
+    u8  last = dir[dir.len-1];
+    Str r    = last=='/' || last=='\\' ? dir : concat(a, dir, "/");
     return concat(a, r, name);
 }
 
@@ -381,7 +382,7 @@ static u64 hash(Str s)
 static i32 utf8decode(Str s, iz *i)
 {
     u8  c = s[(*i)++];
-    i32 n = c>=0xf0 ? 3 : c>=0xe0 ? 2 : c>=0xc0 ? 1 : 0;
+    i32 n = c>=0xf8 ? 0 : c>=0xf0 ? 3 : c>=0xe0 ? 2 : c>=0xc0 ? 1 : 0;
     if (!n || *i+n > s.len) {
         return c;
     }

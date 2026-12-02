@@ -134,7 +134,8 @@ static void iconsask(Icons *ic, Engine *e, Task *t)
         iz i = pass ? ic->next : 0;
         for (; i<ic->len && ic->inflight<ICON_INFLIGHT; i++) {
             Icon *icon = ic->icons + i;
-            if (icon->state!=ICONST_NONE || !icon->url.len || (!pass && !icon->wanted)) {
+            if (icon->state!=ICONST_NONE || !icon->url.len || icon->url.len>JOB_BYTES ||
+                    (!pass && !icon->wanted)) {
                 continue;
             }
             JobSpec j = {};
