@@ -95,6 +95,21 @@ struct JobRate {
     Rate r;
 };
 
+// The table's games for one view, tab, search and order, kept from
+// frame to frame: filtering and sorting them takes a pass over the
+// library. On the Old tab it holds the rows too.
+struct Listing {
+    i64        viewgen;  // 0 if none
+    i64        gen;      // counts listings
+    i32        tab;
+    i32        sortkey;
+    b32        sortdesc;
+    char       search[256];
+    Slice<i32> games;
+    Slice<Row> old;
+    i32       *shown;    // this frame's copy of games
+};
+
 struct Gui {
     Os        *os;
     App       *app;
@@ -187,6 +202,11 @@ struct Gui {
     View       view;
     b32        hasview;
     i64        viewgen;    // counts views, for what's kept from one
+    Arena      viewtail;   // the view's memory past it: the listing's
+    Listing    listing;    // the games listed, kept (currentgames)
+    i64        selgen;     // counts changes to selected
+    i64        sumgen[2];  // the listing and selection sum is for
+    ActionSum  sum;        // selectionsum, kept
     i64        suggen;     // the view sugs are for, 0 if none
     i32        sugstray;   // the stray folder they're for
     i32        nsugs;
@@ -802,6 +822,7 @@ static void viewupdate(Gui *g)
     g->verified = mk->verified;
     g->view     = computeview(&a, &g->libsnap->lib, &g->scansnap->scan, &g->filter, mk);
     g->hasview  = 1;
+    g->viewtail = a;
     g->viewgen++;
 
     // A filter that now shows files no sync has named, as macOS turned

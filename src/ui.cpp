@@ -127,6 +127,7 @@ static void selectset(Gui *g, i32 set, b32 on)
     }
     Arena a = g->frame;
     setflag(&g->selected, &g->perm, setselkey(&a, &g->libsnap->lib, set), on);
+    g->selgen++;
 }
 
 static void selectgame(Gui *g, i32 game, b32 on)
@@ -137,8 +138,25 @@ static void selectgame(Gui *g, i32 game, b32 on)
     }
 }
 
-// Selected sets, fetchable, over the given games.
+static ActionSum selectionsum_(Gui *g, Slice<i32> games);
+
+// Selected sets, fetchable, over the given games. Over the listing it is
+// kept until the listing or the selection changes.
 static ActionSum selectionsum(Gui *g, Slice<i32> games)
+{
+    Listing *l      = &g->listing;
+    b32      listed = games.data==l->shown && games.len==l->games.len;
+    if (!listed) {
+        return selectionsum_(g, games);
+    } else if (g->sumgen[0]!=l->gen || g->sumgen[1]!=g->selgen) {
+        g->sum       = selectionsum_(g, games);
+        g->sumgen[0] = l->gen;
+        g->sumgen[1] = g->selgen;
+    }
+    return g->sum;
+}
+
+static ActionSum selectionsum_(Gui *g, Slice<i32> games)
 {
     View     *v   = &g->view;
     Library  *lib = v->lib;
@@ -509,11 +527,34 @@ static void syncpill(Gui *g)
     pill(g, finish(&b), TONE_UPDATE);
 }
 
-// The current view's games, as the table lists them.
+// The current view's games, as the table lists them, kept until the
+// view, tab, search or order changes. The frame gets a copy, since a
+// new view during it reuses the memory the listing is kept in.
 static Slice<i32> currentgames(Gui *g)
 {
-    return viewgames(&g->frame, &g->view, g->tab, cstr(g->search),
-                     g->sortkey, g->sortdesc);
+    Listing *l    = &g->listing;
+    b32      same = l->viewgen==g->viewgen && l->tab==g->tab &&
+                    l->sortkey==g->sortkey && l->sortdesc==g->sortdesc &&
+                    cstr(l->search)==cstr(g->search);
+    if (!same) {
+        Arena a = g->viewtail;  // the last listing's memory, again
+        l->viewgen  = g->viewgen;
+        l->gen++;
+        l->tab      = g->tab;
+        l->sortkey  = g->sortkey;
+        l->sortdesc = g->sortdesc;
+        copybytes(l->search, g->search, countof(g->search));
+        l->games = viewgames(&a, &g->view, g->tab, cstr(g->search),
+                             g->sortkey, g->sortdesc);
+        l->old   = {};
+        if (g->tab == VIEW_OLD) {
+            l->old = oldrows(&a, &g->view, l->games, g->sortkey, g->sortdesc);
+        }
+    }
+    Slice<i32> r = {alloc<i32>(&g->frame, l->games.len), l->games.len, l->games.len};
+    copybytes(r.data, l->games.data, r.len*(iz)sizeof(i32));
+    l->shown = r.data;
+    return r;
 }
 
 // The primary action's label for the current view, and whether it
@@ -1685,7 +1726,14 @@ static void uikeys(Gui *g, Slice<Row> rows, Slice<i32> games);
 static void uitable(Gui *g, Slice<i32> games)
 {
     View *v = &g->view;
-    Slice<Row> rows = viewrows(&g->frame, v, g->tab, games, isexpanded, g, g->sortkey, g->sortdesc);
+    Listing   *l    = &g->listing;
+    Slice<Row> rows = {};
+    if (g->tab==VIEW_OLD && games.data==l->shown && l->viewgen==g->viewgen) {
+        rows = {alloc<Row>(&g->frame, l->old.len), l->old.len, l->old.len};
+        copybytes(rows.data, l->old.data, rows.len*(iz)sizeof(Row));
+    } else {
+        rows = viewrows(&g->frame, v, g->tab, games, isexpanded, g, g->sortkey, g->sortdesc);
+    }
     g->rows = rows;
     if (g->cursor >= rows.len) {
         g->cursor = (i32)rows.len - 1;
