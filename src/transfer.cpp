@@ -48,6 +48,7 @@ enum : i64 {
     MAX_CHUNKFAIL= 3,             // checksum failures of one chunk
     MAX_ROUNDS   = 3,             // read-backs that find bad chunks
     MAX_HOLD     = 15*MINUTE,     // longest Retry-After honored
+    MAX_FILE     = (i64)1 << 40,  // larger sizes from the CDN are refused
 };
 
 // The durable record of one member of a queue item.
@@ -511,7 +512,8 @@ static b32 xflush(Xfer *x)
     }
     Arena t  = x->tmp;
     Str   st = stateencode(&t, x->state, x->n);
-    b32   ok = os_fwrite(os, x->sfd, st, 0) && os_fflush(os, x->sfd);
+    b32   ok = os_fwrite(os, x->sfd, st, 0) && os_fsetsize(os, x->sfd, st.len) &&
+               os_fflush(os, x->sfd);  // cut, should it have shrunk
     x->flushed = os_ticks(os);
     return ok;
 }
@@ -745,6 +747,7 @@ enum : i32 {
     OPEN_BLOCKED,
     OPEN_SPACE,
     OPEN_PRESENT,
+    OPEN_STOP,
 };
 
 // Create the partial and its .state, every file recorded before the
@@ -787,9 +790,10 @@ static i32 xcreate(Xfer *x, Str *err)
     }
     xslotfile(x, x->rec.part);
     if (!sized) {
-        fsremove(&x->fs, x->tmp, x->ptemp, x->rec.part);
-        x->rec.part = {};
-        xsave(x);
+        if (fsremove(&x->fs, x->tmp, x->ptemp, x->rec.part)) {
+            x->rec.part = {};  // else still recorded, as xforget keeps it
+            xsave(x);
+        }
         *err = "not enough free space";
         return OPEN_SPACE;
     }
@@ -968,6 +972,11 @@ static i32 xopen(Xfer *x, Str *err)
     // An adopted partial's done chunks are checked too: Galaxy may have
     // written to it since.
     for (i32 k = 0; k < x->n; k++) {
+        if (jobstopped(x->w)) {
+            *err = "stopped";  // each a 10 MiB read: a stop can't wait for all
+            return OPEN_STOP;
+        }
+        xslot(x, 0);
         if (x->rec.adopted && x->want[k].len) {
             x->state[k] = xchunkok(x, k) ? CHUNK_DONE : CHUNK_TODO;
         } else if (x->state[k]!=CHUNK_DONE && xchunkok(x, k)) {
@@ -1385,6 +1394,10 @@ static void jobfetch(Worker *w, Arena *a, JobSpec *j, JobOut *o)
     } else {
         xadopt(x);
     }
+    i64 total = x->cdn.hasxml ? x->cdn.xml.size : x->cdn.total;
+    if (total>MAX_FILE || !fits(&x->perm, (iz)chunkcount(total)*(iz)(sizeof(Str)+2))) {
+        return xend(x, o, OUT_FAILED, "the CDN gave an implausible file size");
+    }
     xshape(x);
     xslot(x, 0);
 
@@ -1707,7 +1720,8 @@ static void jobreadback(Worker *w, Arena *a, JobSpec *j, JobOut *o)
         }
         Arena ts = x->tmp;
         Str   st = stateencode(&ts, x->state, x->n);
-        b32   ok = os_fwrite(os, x->sfd, st, 0) && os_fflush(os, x->sfd);
+        b32   ok = os_fwrite(os, x->sfd, st, 0) && os_fsetsize(os, x->sfd, st.len) &&
+                   os_fflush(os, x->sfd);
         os_fclose(os, x->sfd);
         x->sfd = -1;
         x->rec.rounds++;
@@ -1716,7 +1730,6 @@ static void jobreadback(Worker *w, Arena *a, JobSpec *j, JobOut *o)
         } else if (x->rec.rounds > MAX_ROUNDS) {
             return xend(x, o, OUT_FAILED, "the download kept failing its read-back check");
         }
-        o->n[1] = nbad;
         return xend(x, o, OUT_BADCHUNKS, "chunks failed the read-back check");
     }
 

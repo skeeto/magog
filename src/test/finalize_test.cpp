@@ -249,6 +249,37 @@ static void test_finalize(Test *t)
         enginequit(w->e);
     }
 
+    // The one in place replaced after the plan was saved: the staged copy
+    // isn't dropped on the strength of a comparison with another file
+    {
+        Arena   a = t->perm;
+        FWorld *w = fworld(&a);
+        fhave(w, "setup.exe", "same", F_OLD);
+        Member *m      = fmember(w, "setup.exe", "same", 1);
+        FileId  staged = m->rec.staged;
+        Item    before = w->it;
+        frestart(w, "exit@step:1");
+        Jmp jb;
+        w->os->exitjmp = &jb;
+        volatile b32 crashed = 0;
+        if (!testsetjmp(jb)) {
+            fjob(w, JOB_FINALIZE, 1);
+        } else {
+            crashed = 1;
+        }
+        w->os->exitjmp = 0;
+        expect(t, "final replaced crashed", istr(&a, crashed), "1");
+        VFile *v = vfind(w->os, "/lib/alpha/setup.exe", 0);
+        v->node = newnode(w->os);  // another program's, alike
+        vsetdata(w->os, v->node, "same");
+        frestart(w, {});
+        w->it = before;
+        expect(t, "final replaced", fjob(w, JOB_FINALIZE, 1), "blocked");
+        FileId s = os_fileid(w->os, a, Str("/lib/alpha/!Temp/alpha/setup.exe"));
+        expect(t, "final replaced staged kept", fsame(s, staged), "same");
+        enginequit(w->e);
+    }
+
     // A reissue beside a staged part identical to the one in place: that
     // part is dropped from !Temp and linked into the old set too
     {

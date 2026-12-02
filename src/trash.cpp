@@ -225,7 +225,7 @@ struct TrashTask {
     Filter    *filter;
     ViewFilter vf;
     Marks     *marks;
-    Slice<Str> want;      // relative paths, folded, deduplicated
+    Slice<Str> want;      // relative paths, deduplicated
     b32        del;
     b32        onlycopy;
     i32        stage;
@@ -286,15 +286,35 @@ static void trashfinish(TrashTask *t, Str fail)
     endtask(&t->t);
 }
 
-// The rows of the view old installers are in, by folded relative path.
+// The rows of the view old installers are in, by relative path: as it
+// is under "=" + path, and folded under the folded path.
 static Map<OldRow> *oldrows(Arena *perm, View *v)
 {
     Map<OldRow> *m = 0;
     for (iz i = 0; i < v->old.len; i++) {
-        Str rel = foldcase(perm, oldrel(perm, v->scan, v->old.data+i));
-        *upsert(&m, rel, perm) = v->old[i];
+        Str rel = oldrel(perm, v->scan, v->old.data+i);
+        *upsert(&m, concat(perm, "=", rel), perm) = v->old[i];
+        *upsert(&m, foldcase(perm, rel), perm) = v->old[i];
     }
     return m;
+}
+
+// A wanted path's row: the file of exactly that name, else one whose
+// name differs only in case. Null if neither.
+static OldRow *oldfind(Arena scratch, Map<OldRow> **rows, Str want)
+{
+    OldRow *o = upsert(rows, concat(&scratch, "=", want), 0);
+    return o ? o : upsert(rows, foldcase(&scratch, want), 0);
+}
+
+static b32 hascontrol(Str s)
+{
+    for (iz i = 0; i < s.len; i++) {
+        if (s[i] < 0x20) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 // The files asked for, in the rebuilt view: their status preset for
@@ -308,7 +328,7 @@ static Str trashmatch(TrashTask *t, View *v)
         TrashFile f = {};
         f.rel    = t->want[i];
         f.result = -2;
-        OldRow *o = upsert(&rows, t->want[i], 0);
+        OldRow *o = oldfind(*a, &rows, t->want[i]);
         if (!o) {
             f.preset = TF_NOTOLD;
         } else {
@@ -335,7 +355,13 @@ static Str trashmatch(TrashTask *t, View *v)
     t->plan.files = fs;
     Buf b(a);
     for (iz i = 0; i < fs.len; i++) {
-        print(&b, fs[i].rel);
+        // One line each: a path that would break its line is never
+        // identified, so never acted on
+        if (hascontrol(fs[i].rel)) {
+            fs[i].preset = fs[i].preset==TF_NOTOLD ? TF_NOTOLD : TF_GONE;
+        } else if (fs[i].preset != TF_NOTOLD) {
+            print(&b, fs[i].rel);
+        }
         putbyte(&b, '\n');
     }
     return finish(&b);
@@ -466,16 +492,16 @@ static void trashdone(Task *task, JobDone *d)
 
     case JOB_TRASH: {
         TrashFile *f = t->plan.files.data + t->next;
-        f->result = o->status;
+        f->result = o->stopped ? (i32)TRASH_FAIL : o->status;  // never ran
         f->err    = keep(t->perm, o->err);
-        if (o->status == TRASH_OK) {
+        if (f->result == TRASH_OK) {
             t->bytes += f->id.size;
             if (trashaction(f, t->deleterest) == 2) {
                 t->ndeleted++;
             } else {
                 t->nrecycled++;
             }
-        } else if (o->status == TRASH_NUKED) {
+        } else if (f->result == TRASH_NUKED) {
             t->bytes += f->id.size;
             t->nnuked++;
         } else {
@@ -552,7 +578,7 @@ static TrashTask *starttrash(Engine *e, Arena *perm, Fs *fs, Out *err, Filter *f
     t->aliases  = clone(perm, aliases);
     Map<b32> *dup = 0;
     for (iz i = 0; i < paths.len; i++) {
-        Str rel = foldcase(perm, trashrel(perm, fs->root, paths[i]));
+        Str rel = trashrel(perm, fs->root, paths[i]);  // folded only to match
         if (rel.len && !upsert(&dup, rel, 0)) {
             upsert(&dup, rel, perm);
             t->want = push(perm, t->want, rel);
@@ -570,7 +596,7 @@ static TrashTask *starttrash(Engine *e, Arena *perm, Fs *fs, Out *err, Filter *f
     Map<b32>    *refetch = 0;
     iz           nrefetch = 0;
     for (iz i = 0; i < t->want.len; i++) {
-        OldRow *o = upsert(&rows, t->want[i], 0);
+        OldRow *o = oldfind(*perm, &rows, t->want[i]);
         if (o) {
             Str key = idkey(perm, v->lib->games[o->game].id);
             nrefetch += !upsert(&refetch, key, 0);

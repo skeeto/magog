@@ -1306,6 +1306,7 @@ int main()
     test_rate(&t);
     test_transfer(&t);
     test_finalize(&t);
+    test_queueunread(&t);
     test_longpath(&t);
     test_bytesleft(&t);
     test_queue(&t);

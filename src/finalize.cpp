@@ -87,6 +87,7 @@ struct Item {
     b32            paused;    // stopped by the user, kept
     b32            planned;   // a finalize plan was saved
     b32            removing;  // to discard, then drop
+    Slice<i64>     shares;    // items fetching files it left to them
     Slice<Member>  members;
     // The coordinator's, never saved
     u64            job;       // its check, reconcile or finalize job
@@ -120,6 +121,14 @@ static void putitem(JsonOut *w, Item *it, b32 withrecs)
     if (it->removing) {
         putkey(w, "removing");
         putbool(w, 1);
+    }
+    if (it->shares.len) {
+        putkey(w, "shares");
+        putarray(w);
+        for (iz i = 0; i < it->shares.len; i++) {
+            putint(w, it->shares[i]);
+        }
+        putend(w);
     }
     putkey(w, "members");
     putarray(w);
@@ -191,6 +200,10 @@ static Item readitem(Arena *perm, Json *j, b32 *ok)
     it.paused   = jsonbool(jsonget(j, "paused"), 0);
     it.planned  = jsonbool(jsonget(j, "planned"), 0);
     it.removing = jsonbool(jsonget(j, "removing"), 0);
+    for (Json *e = jsonget(j, "shares")->child; e; e = e->next) {
+        i64 id = jsonint(e, 0);
+        if (id > 0) it.shares = push(perm, it.shares, id);
+    }
     *ok = it.id>0 && it.state>=0 && safename(it.folder) && safename(it.slug);
     Json *ms = jsonget(j, "members");
     for (iz i = 0; i < jsonlen(ms); i++) {
@@ -646,11 +659,16 @@ static void jobverify(Worker *w, Arena *a, JobSpec *j, JobOut *o)
 // JOB_FINALIZE: fs, ref an item with its members' records, n[0] set if
 // no other item writes to its folder (so directories may go).
 
-enum : i32 {
-    STEP_MKDIR, STEP_PLACE, STEP_DROP, STEP_ARCHIVE, STEP_LINK, STEP_RMDIR,
+enum : i64 {
+    MAX_DATE = 253402300799999,  // 9999-12-31T23:59:59.999Z
 };
 
-static Str stepnames[] = {"mkdir", "place", "drop", "archive", "link", "rmdir"};
+enum : i32 {
+    STEP_MKDIR, STEP_PLACE, STEP_DROP, STEP_ARCHIVE, STEP_LINK, STEP_RMDIR,
+    STEP_SAME,  // from is still id, the file compared: else blocked
+};
+
+static Str stepnames[] = {"mkdir", "place", "drop", "archive", "link", "rmdir", "same"};
 
 struct Step {
     i32    op;
@@ -801,14 +819,22 @@ static Plan fzplan(Finalizer *f, b32 rmdirs, Str *err)
             fzstep(&p, a, STEP_PLACE, from, to, m->rec.staged, (i32)i);
             continue;
         }
+        // A file of another size differs without reading it
+        b32    differs = !at.isdir && !at.reparse && at.size!=m->rec.bytes;
         Arena  t = *a;
-        Hashed h = hashfile(f->w, &t, rootpath(&t, &f->fs, to), 0, 0);
-        if (!h.ok) {
-            *err = concat(a, "could not read ", m->rec.file);
-            return {};
+        Hashed h = {};
+        if (!differs) {
+            h = hashfile(f->w, &t, rootpath(&t, &f->fs, to), 0, 0);
+            if (!h.ok) {
+                *err = concat(a, "could not read ", m->rec.file);
+                return {};
+            }
         }
-        if (sameid(h.id, at) && equalfold(h.md5, m->rec.gotmd5) && h.id.size==m->rec.bytes) {
+        if (!differs && sameid(h.id, at) && equalfold(h.md5, m->rec.gotmd5) &&
+                h.id.size==m->rec.bytes) {
             if (!m->rec.adopted) {  // Galaxy's is left where it is
+                // Only while the one in place is still the one compared
+                fzstep(&p, a, STEP_SAME, to, {}, at, (i32)i);
                 fzstep(&p, a, STEP_DROP, from, {}, m->rec.staged, (i32)i);
             }
             Step s = {};
@@ -837,6 +863,7 @@ static Plan fzplan(Finalizer *f, b32 rmdirs, Str *err)
             newest = same[i].id.mtime>newest ? same[i].id.mtime : newest;
         }
         i64 local = newest + os_utcoffset(f->app->os, newest);
+        local     = local<0 ? 0 : local>MAX_DATE ? MAX_DATE : local;  // four digits
         Str date  = datestr(a, local);
         Str old   = concat(a, folder, "/old");
         Str dir   = {};
@@ -948,6 +975,9 @@ static i32 fzrun(Finalizer *f, Step *s, Str *err)
         fsrmdir(fs, t, s->from);  // not this plan's: left alone too
         return RUN_OK;
     }
+    case STEP_SAME:
+        if (sameid(fzid(f, s->from), s->id)) return RUN_OK;
+        break;
     case STEP_DROP: {
         FileId at = fzid(f, s->from);
         if (!at.ok) return RUN_OK;
@@ -1133,6 +1163,13 @@ static void jobfinalize(Worker *w, Arena *a, JobSpec *j, JobOut *o)
 }
 
 
+// The same file, or both none.
+static b32 bothid(FileId a, FileId b)
+{
+    return a.ok==b.ok && (!a.ok || sameid(a, b));
+}
+
+
 // JOB_RECONCILE: fs, ref an item with its members' records. After an
 // unclean exit, look for each member's files by identity everywhere its
 // steps may have left them: record a partial or .state its own name
@@ -1175,6 +1212,7 @@ static void jobreconcile(Worker *w, Arena *a, JobSpec *j, JobOut *o)
         if (m->state==M_KEEP || m->state==M_PLACED) {
             continue;
         }
+        Rec    was    = *r;  // the sidecar is rewritten only if this changes
         Arena  t      = mem;
         Str    dir    = concat(&t, tempfolder(&t, it.folder, it.slug), "/");
         Str    ptemp  = concat(&t, dir, partname(&t, r));
@@ -1257,7 +1295,12 @@ static void jobreconcile(Worker *w, Arena *a, JobSpec *j, JobOut *o)
                 m->state = haspart ? M_DOWNLOADED : M_TODO;
             }
         }
-        saverec(app, t, r);
+        b32 same = bothid(was.part, r->part) && bothid(was.staged, r->staged) &&
+                   bothid(was.statefile, r->statefile) && was.gotmd5==r->gotmd5 &&
+                   was.chunkmd5s.len==r->chunkmd5s.len;
+        if (!same || !os_stat(os, t, recpath(app, &t, r->item, r->index)).exists) {
+            saverec(app, t, r);
+        }
     }
     o->status = OUT_RECONCILED;
     o->ok     = 1;

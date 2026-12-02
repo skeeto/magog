@@ -220,6 +220,11 @@ static Item copyitem(Arena *a, Item it)
     it.folder = clone(a, it.folder);
     it.slug   = clone(a, it.slug);
     it.setkey = clone(a, it.setkey);
+    Slice<i64> sh = {alloc<i64>(a, it.shares.len), it.shares.len, it.shares.len};
+    for (iz i = 0; i < sh.len; i++) {
+        sh[i] = it.shares[i];
+    }
+    it.shares = sh;
     Slice<Member> ms = {alloc<Member>(a, it.members.len), 0, it.members.len};
     for (iz i = 0; i < it.members.len; i++) {
         Member m = it.members[i];
@@ -355,9 +360,10 @@ static i64 leadingid(Str name)
 // Unreadable counts as yes.
 static b32 queuedinto(App *app, Arena scratch, Str folder)
 {
-    Str src = os_read(app->os, &scratch, queuepath(app, &scratch), (iz)1<<26);
+    Str path = queuepath(app, &scratch);
+    Str src  = os_read(app->os, &scratch, path, (iz)1<<26);
     if (!src.data) {
-        return 0;
+        return os_stat(app->os, scratch, path).exists;  // there, not read
     }
     JsonDoc d = jsonparse(&scratch, src);
     if (!d.ok || d.root->type!=JSON_OBJECT) {
@@ -435,7 +441,11 @@ static Str queueload(QueueTask *q)
     Arena scratch = qscratch(q);
     q->next = q->next ? q->next : 1;
 
-    Str src = os_read(os, &scratch, queuepath(app, &scratch), (iz)1<<26);
+    Str path = queuepath(app, &scratch);
+    Str src  = os_read(os, &scratch, path, (iz)1<<26);
+    if (!src.data && os_stat(os, scratch, path).exists) {
+        return "queue.json could not be read";  // never replaced by an empty one
+    }
     if (src.data) {
         JsonDoc d = jsonparse(&scratch, src);
         if (!d.ok || d.root->type!=JSON_OBJECT) {
@@ -764,8 +774,20 @@ static b32 dropqueued(QueueTask *q, QueueIndex *x, Arena *a, Item *it, Slice<Ite
                 Rec *x = &o->members[n].rec;
                 if (!equalfold(x->file, m->rec.file)) {
                     continue;
+                } else if (o->removing) {
+                    // Its copy is being discarded, under the same names
+                    it->state = I_BLOCKED;
+                    it->why   = concat(a, m->rec.file,
+                                       " is being removed from the queue: add this again after");
                 } else if (x->bytes==m->rec.bytes && equalfold(x->md5, m->rec.md5)) {
                     dup = 1;
+                    b32 known = 0;
+                    for (iz s = 0; s < it->shares.len; s++) {
+                        known |= it->shares[s] == o->id;
+                    }
+                    if (!known && o->id) {
+                        it->shares = push(a, it->shares, o->id);
+                    }
                 } else {
                     it->state = I_BLOCKED;
                     it->why   = concat(a, m->rec.file,
@@ -963,15 +985,18 @@ static void fetchdone(QueueTask *q, Item *it, Member *m, JobDone *d)
         q->netfails = 0;
         break;
     case OUT_REISSUED:
+        q->netfails = 0;  // the server answered: the network works
         m->state   = M_TODO;
         m->kept    = 0;
         m->discard = 1;
         m->note    = "GOG changed this file: fetching the new one";
         break;
     case OUT_GONE:
+        q->netfails = 0;
         memberfail(q, m, err);
         break;
     case OUT_HELD:
+        q->netfails  = 0;  // told to wait, by the server
         it->unheld   = it->state==I_HELD ? it->unheld : it->state;
         it->state    = I_HELD;
         it->heldtill = m->rec.heldtill;
@@ -1192,8 +1217,8 @@ static void reconciledone(QueueTask *q, Item *it, JobDone *d)
         m->state  = got->members[k].state;
         m->check  = got->members[k].check;
         m->note   = m->check ? clone(&q->mem, got->members[k].note) : m->note;
-        m->kept   = m->rec.part.ok ? m->kept : 0;
         m->rec    = copyrec(&q->mem, got->members[k].rec);
+        m->kept   = m->rec.part.ok ? m->kept : 0;  // as reconcile found it
     }
     it->planned |= got && got->planned;
     if (it->state==I_ACTIVE || it->state==I_STAGED || it->state==I_FINALIZING) {
@@ -1753,14 +1778,18 @@ static i64 queuesaveat(QueueTask *q)
 
 static i64 queuewake(QueueTask *q, b32 sweeps)
 {
+    // A held removal goes on while paused, as held sweeps do
     i64 r = 0;
     for (iz i = 0; i < q->items.len; i++) {
         Item *it = q->items.data + i;
-        if (it->state==I_HELD && !it->paused && (!r || it->heldtill<r)) {
+        b32   go = it->removing || (!q->paused && !it->paused);
+        if (it->state==I_HELD && go && (!r || it->heldtill<r)) {
             r = it->heldtill;
         }
     }
-    if (q->netfails >= NET_FAILS) {
+    // The network hold, until it can start a probe: not while one runs
+    b32 probe = q->netuntil>os_time(q->app->os) || !running(q, JOB_FETCH);
+    if (!q->paused && q->netfails>=NET_FAILS && probe) {
         b32 todo = 0;
         for (iz i = 0; i < q->items.len; i++) {
             Item *it = q->items.data + i;
@@ -1772,7 +1801,6 @@ static i64 queuewake(QueueTask *q, b32 sweeps)
             r = q->netuntil;
         }
     }
-    r = q->paused ? 0 : r;
     for (iz i = 0; sweeps && !q->sweep && i < q->leftover.len; i++) {
         Leftover *l = q->leftover.data + i;
         if (l->due && l->heldtill>os_time(q->app->os)) {
@@ -1843,6 +1871,7 @@ static void queuepause(QueueTask *q, b32 on)
     for (iz i = 0; on && i < q->items.len; i++) {
         stopitem(q, q->items.data + i, STOP_PAUSE);
     }
+    q->netfails = on ? q->netfails : 0;  // resumed: try the network now
     for (iz i = 0; !on && i < q->items.len; i++) {
         Item *it = q->items.data + i;
         if (it->state==I_PAUSED && !it->paused) {
@@ -1888,6 +1917,23 @@ static Str queueremove(QueueTask *q, i64 id)
     q->changes++;
     q->dirty = 1;  // a quit before it ends still removes it
     stopitem(q, it, STOP_USER);
+    // Items that left files to it would otherwise finish without them
+    for (iz i = 0; i < q->items.len; i++) {
+        Item *o = q->items.data + i;
+        for (iz s = 0; s < o->shares.len; s++) {
+            if (o->shares[s]==id && !o->gone && !o->removing && o->state!=I_DONE) {
+                Arena t = qscratch(q);
+                Buf   b(&t);
+                print(&b, "item ");
+                print(&b, id);
+                print(&b, " was fetching some of its files and was removed:"
+                          " remove this and add it again");
+                stopitem(q, o, STOP_USER);  // its outcome leaves it blocked
+                block(q, o, finish(&b));
+                break;
+            }
+        }
+    }
     return {};
 }
 
@@ -1910,6 +1956,7 @@ static b32 queueretry(QueueTask *q, i64 id)
     it->state    = it->planned ? I_STAGED : I_QUEUED;
     it->why      = {};
     it->heldtill = 0;
+    q->netfails  = 0;  // the user's word over the network hold
     q->dirty     = 1;
     q->changes++;
     return 1;

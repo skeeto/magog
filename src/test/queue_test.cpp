@@ -406,6 +406,30 @@ static void test_adopt(Test *t)
 
 // Wing Commander II's 35th Anniversary Edition: its !Temp paths pass
 // 240 characters, its placed ones don't.
+// A queue.json that is there but can't be read is never taken for no
+// queue, which the next save would replace
+static void test_queueunread(Test *t)
+{
+    Arena   a = t->perm;
+    QWorld *w = qworld(&a);
+    Str     p = queuepath(w->app, &a);
+    vmkdir(w->os, p);  // present, yet no file to read
+    i32 counts[POOL_COUNT] = {};
+    counts[POOL_XFER] = 1;
+    counts[POOL_BULK] = 1;
+    counts[POOL_DISK] = 1;
+    LibConfig c = {};
+    c.root     = "/lib";
+    c.rootid   = os_fileid(w->os, a, "/lib");
+    c.writable = 1;
+    w->fs = libfs(w->app, &a, &c);
+    w->e  = newengine(w->app, counts, 0);
+    w->q  = newqueue(w->app, w->e, w->fs, &a);
+    expect(t, "queue unreadable", queueload(w->q), "queue.json could not be read");
+    expect(t, "queue unreadable into", istr(&a, queuedinto(w->app, a, "alpha")), "1");
+    enginequit(w->e);
+}
+
 static void test_longpath(Test *t)
 {
     Arena  a = t->perm;
@@ -672,6 +696,43 @@ static void test_queue(Test *t)
                "1 items 0 files 0 bytes 0 checks 0 queued 0 resumed1");
         expect(t, "queue samename states", qstates(w),
                "1:queued(todo) 2:blocked(todo) why=setup_beta.exe is queued at another size or checksum");
+        qstop(w);
+    }
+
+    // A file left to another item: removing that one blocks this one,
+    // which would otherwise finish without it; and while an item is
+    // being removed, nothing is left to it
+    for (i32 removing = 0; removing < 2; removing++) {
+        Arena   a = t->perm;
+        QWorld *w = qworld(&a);
+        fixdetails(w->app, 2, R"({"downloads":[)"
+            R"(["English",{"windows":[{"manualUrl":"/downloads/beta/en1installer0","name":"Beta","version":"1","size":"1 MB"}]}],)"
+            R"(["German",{"windows":[{"manualUrl":"/downloads/beta/de1installer0","name":"Beta","version":"2","size":"1 MB"},)"
+            R"({"manualUrl":"/downloads/beta/de1installer1","name":"Beta","version":"2","size":"1 MB"}]}]],)"
+            R"("extras":[],"dlcs":[]})");
+        Str body = xbytes(&a, 1<<20, 7);
+        qfile(w, Q_BETA, "1", "beta", "setup_beta.exe", body);
+        qfile(w, "/downloads/beta/de1installer0", "2", "beta", "setup_beta.exe", body);
+        qfile(w, "/downloads/beta/de1installer1", "2", "beta", "setup_beta-1.bin", xbytes(&a, 1<<20, 9));
+        qrestart(w, {});
+        w->q->paused = 1;  // nothing runs: only the bookkeeping
+        qview(w);
+        queueadd(w->q, &w->view, qsets(w, Q_BETA), 1);
+        if (removing) {
+            expect(t, "queue shares remove first", queueremove(w->q, 1), Str{});
+        }
+        AddSum de = queueadd(w->q, &w->view, qsets(w, "/downloads/beta/de1installer0"), 1);
+        Item  *it = itembyid(w->q, 2);
+        if (!removing) {
+            expect(t, "queue shares files", istr(&a, de.files), "1");
+            expect(t, "queue shares id", istr(&a, it && it->shares.len==1 ? it->shares[0] : 0), "1");
+            expect(t, "queue shares remove", queueremove(w->q, 1), Str{});
+            expect(t, "queue shares blocked", it ? it->why : Str{},
+                   "item 1 was fetching some of its files and was removed: remove this and add it again");
+        } else {
+            expect(t, "queue shares removing", it ? it->why : Str{},
+                   "setup_beta.exe is being removed from the queue: add this again after");
+        }
         qstop(w);
     }
 

@@ -591,8 +591,8 @@ static i32 cmdfetch(App *app, Arena scratch, Opts *o)
         closesession(s);
         return 1;
     }
-    AddSum sum = addsums(queueadd(s->q, &s->view, p.sets, 0),
-                         queueadd(s->q, &s->view, p.exact, 1));
+    AddSum sum = queueadd(s->q, &s->view, p.sets, 0);  // in plan's order
+    sum = addsums(sum, queueadd(s->q, &s->view, p.exact, 1));
     s->q->paused = 0;
     Out *out = app->out;
     print(out, "==> Fetching ");
@@ -848,9 +848,14 @@ static i32 cmdqueue(App *app, Arena scratch, Opts *o)
                 complain(app, "item ", o->args[1], concat(&scratch, " was not removed: ", it->why));
                 r = 1;
             }
-            q->paused = was;
-            q->dirty  = 1;
-            queuefeed(q);
+            // As it was, without a feed that would start others' jobs
+            // just before the session quits
+            if (was) {
+                q->paused = 1;
+                q->dirty  = 1;
+            } else {
+                queuepause(q, 0);
+            }
         }
     }
     closesession(s);
