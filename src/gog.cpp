@@ -949,6 +949,7 @@ struct Resolved {
     Str md5;     // of the whole file, from the checksum XML
     i64 bytes;   // exact size, or -1 if unknown
     i32 chunks;  // in the checksum XML, of 10 MiB each
+    Str built;   // the checksum XML's timestamp: when GOG built it
     Str err;     // why it could not be resolved
     b32 nameonly; // only the name is known: no size, MD5 or chunks
     b32 gone;     // GOG has no file to name (not ok): a 404, say
@@ -993,6 +994,7 @@ static Resolved loadresolved(App *app, Arena *perm, Str url, Str version, Str si
     r.bytes    = jsonint(jsonget(j, "bytes"), -1);
     r.md5      = jsonstr(jsonget(j, "md5"));
     r.chunks   = (i32)jsonint(jsonget(j, "chunks"), 0);
+    r.built    = jsonstr(jsonget(j, "built"));  // older records lack it
     r.ok       = safename(r.filename);
     return r;
 }
@@ -1014,6 +1016,9 @@ static void saveresolved(App *app, Arena scratch, ResolveJob *job)
         putintkey(&w, "bytes",    job->r.bytes);
         putstrkey(&w, "md5",      job->r.md5);
         putintkey(&w, "chunks",   job->r.chunks);
+        if (job->r.built.len) {
+            putstrkey(&w, "built", job->r.built);
+        }
         if (job->r.nameonly) {
             putkey(&w, "nameonly");
             putbool(&w, 1);
@@ -1121,6 +1126,7 @@ static void resolve(App *app, Arena *perm, Arena scratch, ResolveJob *job, b32 f
             d->bytes  = c.size;
             d->chunks = c.nchunks;
             d->md5    = clone(perm, c.md5);
+            d->built  = clone(perm, c.timestamp);
             savexml(app, scratch, c.md5, x.body);
         } else if (x.err.data || x.status!=404) {
             // Only a 404 means GOG has no XML for it; anything else is

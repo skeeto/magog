@@ -562,6 +562,7 @@ static void setresolved(Arena *perm, LibFile *f, Resolved r)
     f->bytes    = r.bytes;
     f->md5      = keep(perm, r.md5);
     f->chunks   = r.chunks;
+    f->built    = r.built.len>=10 ? keep(perm, r.built) : Str{};  // a date first
     f->err      = keep(perm, r.err);
 }
 
@@ -659,8 +660,9 @@ static void loaddetails(App *app, Arena *perm, Arena scratch, Library *lib, i64 
         setresolved(perm, f, loadresolved(app, &tmp, f->url, f->version, f->size));
         lib->unnamed += !f->resolved && !f->gone;
         lib->gone    += f->gone;
-        if (ishex32(f->md5)) {
-            // The timestamp is in the first element, near the start
+        if (!f->built.len && ishex32(f->md5)) {
+            // Not in an older record: the timestamp is in the checksum
+            // XML's first element, near the start
             Str head = os_readat(app->os, &tmp, xmlpath(app, &tmp, f->md5), 0, 1024);
             Str ts   = xmlattr(&tmp, head, "timestamp");
             f->built = ts.len>=10 ? clone(perm, ts) : Str{};  // a date first

@@ -193,13 +193,26 @@ static void joblibrary(Worker *w, Arena *a, JobSpec *j, JobOut *o)
     if (!s) return;
     s->lib = buildlibrary(app, &s->mem, *a, j->n[0]);
     if (j->n[1]) {
+        // The records' times from one listing of their folder, or by
+        // a look at each if it can't be listed whole
+        Arena     t     = *a;
+        Map<i64> *times = 0;
+        Str       dir   = concat(&t, app->datadir, "/cache/files");
+        Dirent   *list  = os_list(app->os, &t, dir);
+        for (Dirent *e = list; e; e = e->next) {
+            if (!e->isdir) *upsert(&times, e->name, &t) = e->mtime;
+        }
         s->recmtime = alloc<i64>(&s->mem, s->lib.files.len);
         for (iz i = 0; i < s->lib.files.len; i++) {
             LibFile *f = &s->lib.files[i];
-            if (f->resolved) {
-                Arena t = *a;
-                Str   p = filecache(app, &t, f->url, ".json");
-                s->recmtime[i] = os_stat(app->os, t, p).mtime;
+            if (!f->resolved) continue;
+            Arena u = t;
+            Str   p = filecache(app, &u, f->url, ".json");
+            if (list) {
+                i64 *m = upsert(&times, cuthead(p, dir.len+1), 0);
+                s->recmtime[i] = m ? *m : 0;
+            } else {
+                s->recmtime[i] = os_stat(app->os, u, p).mtime;
             }
         }
     }

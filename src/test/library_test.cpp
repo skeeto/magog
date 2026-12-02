@@ -376,6 +376,51 @@ static Str joinerrs(Arena *a, Slice<Str> errs)
 // foreign body): a listing page ends nothing and fails the listing
 // whole; a game's details count as missing; and neither is cached when
 // it arrives (review #49, #50)
+// A file's build date comes from its record, or from its checksum XML
+// for a record saved before records held it.
+static void test_recbuilt(Test *t)
+{
+    Arena a   = t->perm;
+    App  *app = newapp(&a);
+    Arena tmp = carve(&a, 1<<20);
+    fixlisting(app, R"({"id":1,"slug":"alpha","title":"Alpha"})");
+    Str urls[] = {"/downloads/alpha/en1installer0", "/downloads/alpha/en1installer1"};
+    Buf d(&tmp, 1024);
+    print(&d, R"({"downloads":[["English",{"windows":[)");
+    print(&d, fixentry(&tmp, urls[0], "Alpha", "1", "1 MB"));
+    print(&d, ",");
+    print(&d, fixentry(&tmp, urls[1], "Alpha", "1", "1 MB"));
+    print(&d, R"(]}]],"extras":[],"dlcs":[]})");
+    fixdetails(app, 1, finish(&d));
+
+    Str md5[] = {"0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"};
+    ResolveJob j = {};
+    j.url        = urls[0];
+    j.version    = "1";
+    j.size       = "1 MB";
+    j.r.filename = "setup_alpha_1.exe";
+    j.r.bytes    = 1000;
+    j.r.md5      = md5[0];
+    j.r.built    = "2020-05-06 07:08:09";
+    j.r.ok       = 1;
+    saveresolved(app, tmp, &j);  // and no XML
+    j.url        = urls[1];
+    j.r.filename = "setup_alpha_1-1.bin";
+    j.r.md5      = md5[1];
+    j.r.built    = {};
+    saveresolved(app, tmp, &j);
+    vput(app->os, xmlpath(app, &app->os->mem, md5[1]),
+         "<file name=\"setup_alpha_1-1.bin\" md5=\"fedcba9876543210fedcba9876543210\" "
+         "timestamp=\"2021-02-03 04:05:06\">\n</file>\n");
+
+    Library lib = fixbuild(app, &a);
+    expect(t, "recbuilt files", istr(&a, (i32)lib.files.len), "2");
+    if (lib.files.len == 2) {
+        expect(t, "recbuilt record", lib.files[0].built, "2020-05-06 07:08:09");
+        expect(t, "recbuilt xml", lib.files[1].built, "2021-02-03 04:05:06");
+    }
+}
+
 static void test_badbodies(Test *t)
 {
     Arena  a   = t->perm;
