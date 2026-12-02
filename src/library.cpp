@@ -128,8 +128,9 @@ struct Library {
 };
 
 struct Filter {
-    Slice<Str> oses;    // empty means all
+    Slice<Str> oses;    // empty means all, unless nooses
     Slice<Str> langs;   // empty means all
+    b32        nooses;  // no platform at all: extras only
     b32        noextras;
 };
 
@@ -167,7 +168,7 @@ static b32 wanted(Filter *f, Str fallback, LibFile *d)
 {
     if (d->kind == KIND_EXTRA) {
         return !f->noextras;
-    } else if (f->oses.len && !member(f->oses, d->osname)) {
+    } else if (f->nooses || (f->oses.len && !member(f->oses, d->osname))) {
         return 0;
     } else if (!f->langs.len || !d->lang.len) {
         return 1;

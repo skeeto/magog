@@ -56,6 +56,9 @@
 #ifndef MAGOG_EXE
 #  define MAGOG_EXE ".exe"                    // a program's file suffix
 #endif
+#ifndef MAGOG_PICKER
+#  define MAGOG_PICKER ""                     // what the folder picker needs
+#endif
 #ifndef MAGOG_HOSTOS
 #  define MAGOG_HOSTOS   OS_WINDOWS           // the filter's default system,
 #  define MAGOG_HOSTNAME "windows"            //   and its -o name
@@ -526,7 +529,8 @@ static void       os_guiclipwatch(Os *, b32 on);
 static void       os_guititle(Os *, Str);
 static b32        os_guireveal(Os *, Arena, Str dir);
 // Open the folder picker; its answer, or an empty path if cancelled,
-// comes to gui_picked on another thread.
+// comes to gui_picked on another thread, with failed set if it could
+// not be shown at all.
 static b32        os_guipickdir(Os *, Gui *, Arena, Str title, Str at);
 
 #include "fonts.cpp"

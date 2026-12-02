@@ -77,6 +77,7 @@ extern "C" int _NSGetExecutablePath(char *, unsigned *);
 #  define MAGOG_HOSTOS   OS_LINUX
 #  define MAGOG_HOSTNAME "linux"
 #  define MAGOG_DATAHOME "XDG_DATA_HOME/magog"
+#  define MAGOG_PICKER   " It needs xdg-desktop-portal, or zenity."
 #endif
 #include "magog.cpp"
 

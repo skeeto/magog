@@ -377,7 +377,7 @@ static Config parseconfig(Arena *perm, Str src)
         r.libs = push(perm, r.libs, c);
     }
     i64 par = jsonint(jsonget(doc.root, "parallel"), 0);
-    r.parallel = par>=1 && par<=6 ? (i32)par : 0;
+    r.parallel = par>=1 && par<=6 ? (i32)par : 0;  // 6: XFER_MAX, checked there
     r.names    = jsonbool(jsonget(doc.root, "names"), 0);
     for (Json *e = jsonget(doc.root, "ignore")->child; e; e = e->next) {
         Str k = jsonstr(e);

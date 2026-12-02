@@ -174,6 +174,7 @@ struct Gui {
     // The folder picker's answer, from its thread
     Lock       picklock;
     b32        picked;
+    b32        pickfailed;
     b32        picking;
     u8         pickbuf[4096];
     iz         picklen;
@@ -368,14 +369,16 @@ static void printsize(Buf *b, i64 n)
 {
     static char const units[][3] = {"B", "kB", "MB", "GB", "TB"};
     f64 v = (f64)n;
+    f64 m = v<0 ? -v : v;  // scaled by magnitude, negative too
     i32 u = 0;
-    for (; v>=1000 && u<4; u++) {
+    for (; m>=1000 && u<4; u++) {
         v /= 1000;
+        m /= 1000;
     }
     if (!u) {
         print(b, n);
     } else {
-        printfloat(b, v, v<10 ? 2 : 1);
+        printfloat(b, v, m<10 ? 2 : 1);
     }
     putbyte(b, ' ');
     print(b, Str{(u8 *)units[u], u ? 2 : 1});
@@ -704,7 +707,7 @@ static void pumpscan(Gui *g)
     if (!lib || !g->root.len || g->rooterr.len) {
         g->rescan = 0;
         if (g->nextlib) {
-            swapin(g, g->nextlib, 0);  // nothing to scan: the library alone
+            swapin(g, g->nextlib, 0);  // nothing to scan: kept for when there is
             g->nextlib = 0;
         }
         return;
@@ -893,6 +896,9 @@ static void pumpqueue(Gui *g)
     if (!q || g->quit) {
         return;
     }
+    // The queue's own read-backs and checks claim freed BULK slots
+    // first, so a backlog of verifies can't hold them up
+    queuefeed(q);
     iz n = 0;
     for (; n < g->verifywait.len; n++) {
         PendingVerify *p = g->verifywait.data + n;
@@ -905,7 +911,6 @@ static void pumpqueue(Gui *g)
     g->verifywait.data += n;
     g->verifywait.len  -= n;
     g->verifywait.cap  -= n;
-    queuefeed(q);
     if (looksdone(q) != g->adoptseen) {
         g->adoptseen = looksdone(q);
         scheddirty(&g->sched);  // a look ended: the adoption dialog shows it
@@ -999,6 +1004,7 @@ static void swapin(Gui *g, Snapshot *lib, Snapshot *scan)
     if (lib) {
         release(g->libsnap);
         g->libsnap = lib;
+        g->anchor  = -1;  // a library index, meaningless in another
         iconsfor(&g->icons, g->app, g->frame, &lib->lib);
     }
     release(g->scansnap);
@@ -1029,7 +1035,7 @@ static void guidone(Task *t, JobDone *d)
         if (!o->snap) {
             break;
         } else if (!g->root.len || g->rooterr.len) {
-            swapin(g, o->snap, 0);  // nothing to scan: the library alone
+            swapin(g, o->snap, 0);  // nothing to scan: kept for when there is
             break;
         }
         release(g->nextlib);
@@ -1083,6 +1089,7 @@ static void guisyncfilter(Gui *g, Arena *a, Filter *f)
     for (i32 os = OS_WINDOWS; os <= OS_LINUX; os++) {
         if (g->filter.os[os]) f->oses = push(a, f->oses, osnames[os]);
     }
+    f->nooses   = !f->oses.len;  // none checked is none, not every one
     f->langs    = g->filter.langs;
     f->noextras = !g->filter.extras;
 }
@@ -1117,6 +1124,7 @@ static void syncended(Gui *g)
 }
 
 static void uipicked(Gui *, Str);   // ui.cpp
+static void notice(Gui *, Str, i32);
 static void pumptrash(Gui *);
 static void uicheckroot(Gui *);
 
@@ -1141,11 +1149,16 @@ static void gui_wake(Gui *g)
     // nothing else resets the frame arena. It advances the arena, since
     // uipicked's helpers take scratch copies of it.
     Str path   = picked ? clone(&g->frame, Str{g->pickbuf, g->picklen}) : Str{};
+    b32 failed = g->pickfailed;
     g->picked = 0;
     os_unlock(&g->picklock);
     if (picked) {
         g->picking = 0;
-        uipicked(g, path);
+        if (failed) {
+            notice(g, "The folder picker could not open." MAGOG_PICKER, TONE_BAD);
+        } else {
+            uipicked(g, path);
+        }
         scheddirty(&g->sched);
     }
 }
@@ -1156,13 +1169,14 @@ static void mailnotified(void *ctx)
 }
 
 // The folder picker's answer, on its own thread: kept for the UI thread.
-static void gui_picked(Gui *g, Str path)
+static void gui_picked(Gui *g, Str path, b32 failed)
 {
     os_lock(&g->picklock);
     iz n = path.len<(iz)sizeof(g->pickbuf) ? path.len : 0;
     copybytes(g->pickbuf, path.data, n);
-    g->picklen = n;
-    g->picked  = 1;
+    g->picklen    = n;
+    g->picked     = 1;
+    g->pickfailed = failed;
     os_unlock(&g->picklock);
     os_wake(g->os);
 }
@@ -1745,6 +1759,8 @@ static i32 gui_main(App *app, Arena a, Slice<Str> args)
     release(g->nextlib);
     release(g->scansnap);
     release(g->libsnap);
+    release(g->confirmlib);
+    release(g->adoptlib);
     if (g->lock >= 0) {
         os_fclose(g->os, g->lock);
     }

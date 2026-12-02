@@ -1289,8 +1289,10 @@ static void os_guiplace(Os *os, WinGeom g)
 
 static void os_wake(Os *os)
 {
-    if (os->gui) {
-        w32gui_wake(os->gui);
+    // Any thread, while the UI thread may clear it: loaded once
+    void *w = __atomic_load_n(&os->gui, __ATOMIC_ACQUIRE);
+    if (w) {
+        w32gui_wake(w);  // never freed, so a stale one is still safe
     }
 }
 
@@ -1360,7 +1362,7 @@ static void os_guiclose(Os *os)
 {
     if (os->gui) {
         w32gui_close(os->gui);
-        os->gui = 0;
+        __atomic_store_n(&os->gui, (void *)0, __ATOMIC_RELEASE);
     }
 }
 static void os_guiclipwatch(Os *os, b32 on)
@@ -1397,7 +1399,7 @@ static void pickdone(void *ctx, unsigned short const *path)
     for (iz i = 0; i < s.len; i++) {
         s.data[i] = s.data[i]=='\\' ? '/' : s.data[i];
     }
-    gui_picked(g, s);
+    gui_picked(g, s, 0);
 }
 
 static b32 os_guipickdir(Os *os, Gui *g, Arena scratch, Str title, Str at)

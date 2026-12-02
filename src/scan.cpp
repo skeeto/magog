@@ -356,12 +356,20 @@ static Scan scanfolder(Os *os, Arena *perm, Arena scratch, Library *lib, Filter 
         Map<Dirent *> *local   = 0;
         Map<Dirent *> *parts   = 0;
         Str            tempdir = join(&tmp, join(&tmp, dir, "!Temp"), g->slug);
+        b32 hastemp = 0;  // what the listing says is there, so no
+        b32 hasold  = 0;  //   failed opens for the rest
         if (gs->folder) {
             entries = os_list(os, perm, dir);
             for (Dirent *f = entries; f; f = f->next) {
-                if (!f->isdir) addentry(&local, &tmp, f);
+                if (!f->isdir) {
+                    addentry(&local, &tmp, f);
+                } else if (equalfold(f->name, "!Temp")) {
+                    hastemp = 1;
+                } else if (equalfold(f->name, "old")) {
+                    hasold = 1;
+                }
             }
-            for (Dirent *f = os_list(os, &tmp, tempdir); f; f = f->next) {
+            for (Dirent *f = hastemp ? os_list(os, &tmp, tempdir) : 0; f; f = f->next) {
                 if (!f->isdir) addentry(&parts, &tmp, f);
             }
         }
@@ -466,7 +474,7 @@ static Scan scanfolder(Os *os, Arena *perm, Arena scratch, Library *lib, Filter 
 
         // Archived sets, which magog moved into old/<date>/ itself
         Str olddir = join(&tmp, dir, "old");
-        for (Dirent *d = gs->folder ? os_list(os, perm, olddir) : 0; d; d = d->next) {
+        for (Dirent *d = hasold ? os_list(os, perm, olddir) : 0; d; d = d->next) {
             if (!d->isdir || d->reparse || !olddate(d->name)) {
                 continue;
             }

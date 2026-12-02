@@ -1022,11 +1022,11 @@ static b32 os_guireveal(Os *os, Arena scratch, Str dir)
     return os_openurl(os, scratch, url);
 }
 
-// The picker's answer, on whichever thread SDL gives it: the folder, or
-// an empty path if cancelled or failed.
+// The picker's answer, on whichever thread SDL gives it: the folder, an
+// empty list if cancelled, or no list if it couldn't be shown.
 static void SDLCALL pickdone(void *ud, char const * const *files, int)
 {
-    gui_picked((Gui *)ud, files && files[0] ? fromcstr(files[0]) : Str{});
+    gui_picked((Gui *)ud, files && files[0] ? fromcstr(files[0]) : Str{}, !files);
 }
 
 static b32 os_guipickdir(Os *os, Gui *g, Arena scratch, Str title, Str at)

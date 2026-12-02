@@ -317,6 +317,7 @@ static i32 scanreport(App *app, Arena scratch, Opts *o, Library *lib, Scan *s)
     i64 oldbytes  = 0;
     iz  nofolder  = 0;
     iz  current   = 0;
+    iz  nsuspect  = 0;  // the right size, but sparse: never ok
 
     // Old verdicts are the view's: by game, each old file's row
     ViewFilter flt  = clifilter(&scratch, o, 1);
@@ -343,19 +344,25 @@ static i32 scanreport(App *app, Arena scratch, Opts *o, Library *lib, Scan *s)
         // Every wanted file, in listing order
         Arena t = tmp;
         Buf   report(&t);
+        b32   suspects = 0;
         for (i32 k = 0; k < g->nfile; k++) {
             LibFile   *d  = &lib->files[g->file+k];
             FileState *fs = s->files + g->file + k;
             if (!fs->wanted) continue;
-            i32 status = fs->status;
-            counts[status]++;
-            if (status!=FILE_OK && d->bytes>0) {
+            i32 status  = fs->status;
+            b32 suspect = status==FILE_OK && fs->sparse;
+            counts[status] += !suspect;
+            nsuspect       += suspect;
+            suspects       |= suspect;
+            if ((status!=FILE_OK || suspect) && d->bytes>0) {
                 needbytes += d->bytes;
             }
-            if (status==FILE_OK && !o->verbose) continue;
+            if (status==FILE_OK && !suspect && !o->verbose) continue;
 
             Str note = {};
-            if (status==FILE_PARTIAL && fs->download) {
+            if (suspect) {
+                note = "sparse: suspect";
+            } else if (status==FILE_PARTIAL && fs->download) {
                 Buf nb(&t, 64);
                 if (!fs->partial.hasstate) {
                     print(&nb, "not started");
@@ -434,7 +441,7 @@ static i32 scanreport(App *app, Arena scratch, Opts *o, Library *lib, Scan *s)
             print(&report, e->samesize ? Str(")\n") : Str(", another build)\n"));
         }
 
-        current += gs->complete;
+        current += gs->complete && !suspects;
         if (report.len) {
             print(app->out, g->title);
             print(app->out, "  (");
@@ -468,6 +475,10 @@ static i32 scanreport(App *app, Arena scratch, Opts *o, Library *lib, Scan *s)
     print(app->out, " without a folder\nfiles: ");
     print(app->out, (i64)counts[FILE_OK]);
     print(app->out, " ok, ");
+    if (nsuspect) {
+        print(app->out, (i64)nsuspect);
+        print(app->out, " suspect, ");
+    }
     print(app->out, (i64)counts[FILE_MISSING]);
     print(app->out, " missing, ");
     print(app->out, (i64)counts[FILE_SIZE]);

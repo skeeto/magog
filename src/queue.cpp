@@ -19,6 +19,7 @@ enum : i32 {
     NET_PROBE = 2*MINUTE,      // between probes while held
     XFER_MAX  = 6,             // the XFER pool's workers
 };
+static_assert(XFER_MAX == 6);  // config.cpp, read first, bounds "parallel" by it
 
 enum : i64 {
     QUEUE_VERSION = 1,     // of queue.json: a newer one isn't read

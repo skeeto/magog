@@ -311,7 +311,7 @@ static void uicheckroot(Gui *g)
     } else if (!os_stat(g->os, a, root).isdir) {
         Buf b(&g->perm, 64 + root.len);
         print(&b, root);
-        print(&b, " is not available. Showing the library without it.");
+        print(&b, " is not available: connect it, or choose another folder.");
         g->rooterr = finish(&b);
     } else if (os_stat(g->os, a, marker).exists && !g->fixture) {
         g->rooterr = "This folder is a test fixture: open it with --fixture.";
@@ -1819,11 +1819,20 @@ static void uitable(Gui *g, Slice<i32> games)
         }
         i32 key[] = {r->kind, r->game, r->set, r->file, r->index};
         ImGui::PushID((char *)key, (char *)(key + countof(key)));
-        // A folder's or old file's row is also known by its name, so an
-        // open menu closes, not moves to another, when a scan reorders
+        // A row is also known by what it shows, so an open menu closes,
+        // not moves to another, when a scan or a new library reorders:
+        // a folder or old file by its name, a set by its key, a game by
+        // its id, a file by its URL
+        Library *lib  = g->view.lib;
+        b32      sets = r->kind==ROW_SET || r->kind==ROW_PART || r->kind==ROW_FILE;
         Str name = r->kind==ROW_STRAY ? g->view.scan->strays[r->index]
                  : r->kind==ROW_OLD   ? oldrel(&g->frame, g->view.scan, &g->view.old[r->index])
+                 : sets               ? setselkey(&g->frame, lib, r->set)
+                 : r->kind==ROW_GAME  ? idkey(&g->frame, lib->games[r->game].id)
                  :                      Str{};
+        if (r->kind==ROW_PART || r->kind==ROW_FILE) {
+            name = concat(&g->frame, concat(&g->frame, name, " "), lib->files[r->file].url);
+        }
         if (name.len) {
             ImGui::PushID((char *)name.data, (char *)name.data+name.len);
         }
@@ -2101,7 +2110,8 @@ static void openconfirm(Gui *g, Slice<i32> sets, b32 anyfile)
     }
     g->confirmsets = r;
     g->confirmany  = anyfile;
-    g->confirmlib  = g->libsnap;
+    release(g->confirmlib);  // held, so its address can't be reused
+    g->confirmlib  = retain(g->libsnap);
     g->confirmq    = g->q;
     g->plan        = planconfirm(g, &a, g->frame, r, anyfile);  // sets copied
     Arena t = g->frame;
@@ -3190,7 +3200,8 @@ static Slice<i32> rowgalaxy(Gui *g, Arena *a, Row *r)
         for (i32 si = v->setbeg[r->game]; si < v->setbeg[r->game+1]; si++) {
             if (v->setcat[si] == CAT_GALAXY) sets = push(a, sets, si);
         }
-    } else if (r->set>=0 && v->setcat[r->set]==CAT_GALAXY) {
+    } else if ((r->kind==ROW_SET || r->kind==ROW_PART || r->kind==ROW_FILE) &&
+               v->setcat[r->set]==CAT_GALAXY) {
         sets = push(a, sets, r->set);
     }
     return sets;
@@ -3210,6 +3221,8 @@ static void openadopt(Gui *g, Slice<i32> sets)
     release(g->adoptlib);
     g->adoptlib = retain(g->libsnap);
     if (!queueadoptlook(g->q, &g->view, g->adoptsets)) {
+        release(g->adoptlib);
+        g->adoptlib = 0;
         notice(g, "Nothing of Galaxy's to continue there.", TONE_DIM);
         return;
     }
@@ -3292,6 +3305,9 @@ static void uiadopt(Gui *g)
     }
     b32 open = g->adoptdlg;
     if (!beginmodal(g, (char *)"Continue in Magog###adopt", &open, 680, 1)) {
+        if (g->adoptdlg && !open) {
+            endadopt(g);  // closed by its title bar
+        }
         return;
     }
     if (!open) {
@@ -3677,9 +3693,13 @@ static void uiallow(Gui *g)
             ImGui::SameLine();
             ImGui::BeginDisabled(busy);
             if (ImGui::Button("Allow every game folder")) {
+                Slice<Str> was     = lc->allow;
+                b32        waslim  = lc->limited;
                 lc->allow   = {};
                 lc->limited = 0;
                 if (!saveconfig(g->app, a, g->config)) {
+                    lc->allow   = was;  // as config.json still has it
+                    lc->limited = waslim;
                     notice(g, "Could not save config.json.", TONE_BAD);
                 } else {
                     notice(g, concat(&a, "Magog may now change any game folder in ", g->root), TONE_OK);
@@ -3730,8 +3750,9 @@ static void uiconfirm(Gui *g)
     ConfirmPlan *p = g->plan;
     Arena        a = g->frame;
     // What queued downloads will still allocate is as good as used
-    i64       freeb = g->freebytes<0 ? -1 : g->freebytes - p->owed;
-    b32       room  = freeb<0 || p->bytes<=freeb-SPACE_MARGIN;
+    b32       known = g->freebytes >= 0;
+    i64       freeb = known ? g->freebytes - p->owed : 0;  // may be < 0
+    b32       room  = !known || !p->bytes || p->bytes<=freeb-SPACE_MARGIN;
     ImGui::PushTextWrapPos(0);
     Buf b(&a, 256);
     if (!p->items) {
@@ -3773,12 +3794,13 @@ static void uiconfirm(Gui *g)
                                : Str(" parts you have are checked first, and kept if identical."));
         textcolor(finish(&c), g->pal->dim);
     }
-    if (freeb >= 0) {
+    if (known) {
         Buf c(&a, 128);
-        printsize(&c, freeb);
+        i64 after = freeb - p->bytes;
+        printsize(&c, freeb>0 ? freeb : 0);
         print(&c, p->owed ? Str(" free once queued downloads are in, ") : Str(" free now, "));
-        printsize(&c, freeb - p->bytes);
-        print(&c, " after.");
+        printsize(&c, after>=0 ? after : -after);
+        print(&c, after>=0 ? Str(" after.") : Str(" short."));
         textcolor(finish(&c), g->pal->dim);
     }
     if (!room) {
@@ -4123,7 +4145,7 @@ static void uisettings(Gui *g)
     text("Parallel downloads");
     f32 sw = ImGui::GetContentRegionAvail().x;
     ImGui::SetNextItemWidth(sw<px(g, 240) ? sw : px(g, 240));
-    if (ImGui::SliderInt("##parallel", &par, 1, XFER_MAX)) {
+    if (ImGui::SliderInt("##parallel", &par, 1, XFER_MAX, "%d", ImGuiSliderFlags_AlwaysClamp)) {
         g->config.parallel = par;
         if (g->q) g->q->xferlimit = par;
     }
