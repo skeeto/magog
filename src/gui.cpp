@@ -271,6 +271,7 @@ struct Gui {
     b32          confirmdlg;
     AllowCheck   allow;      // as the Allow dialog opened
     b32          quitdlg;
+    b32          quitseen;   // the quit dialog has been on screen
     // Recycling old installers: the Old view's checks, then the task
     Map<b32>    *oldsel;     // by folded relative path
     Region      *trashmem;

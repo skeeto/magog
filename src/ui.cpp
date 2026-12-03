@@ -4644,7 +4644,8 @@ static void uiinstall(Gui *g)
         textcolor("  \xe2\x80\xa2 GOG's installers tell Galaxy, if it's installed, about the game.",
                   g->pal->dim);
         if (g->fixture) {
-            textcolor("Fixture: the installers are only played, and nothing runs.",
+            textcolor("Fixture: the installers are only played, and nothing runs. "
+                      "Their checksums aren't compared: the parts are blanks.",
                       g->pal->tone[TONE_AMBER]);
         }
         ImGui::PopTextWrapPos();
@@ -4695,23 +4696,29 @@ static void uiinstall(Gui *g)
 
 static void uiquit(Gui *g)
 {
-    if (g->quitdlg && !transferring(g) && !installing(g)) {
-        g->quitdlg = 0;  // what it would have asked about has ended
+    b32 xfer = transferring(g);
+    b32 inst = installing(g);
+    g->quitseen &= g->quitdlg;
+    if (g->quitdlg && !xfer && !inst && !g->quitseen) {
+        g->quitdlg = 0;  // held back, and what it would ask about ended
         g->quit    = 1;
         return;
     }
     if (!beginmodal(g, (char *)"Quit Magog?###quit", &g->quitdlg, 480)) {
         return;
     }
+    g->quitseen = 1;  // once asked, it waits for an answer
     ImGui::PushTextWrapPos(0);
-    b32 xfer = transferring(g);
     if (xfer) {
         text("Downloads are running. Quitting pauses them, keeping what has "
              "arrived; they continue the next time Magog starts.");
     }
-    if (installing(g)) {
+    if (inst) {
         text("An installer is running. It keeps running after Magog quits, "
              "and any installers after it don't run.");
+    }
+    if (!xfer && !inst) {
+        text("Nothing runs now.");
     }
     ImGui::PopTextWrapPos();
     ImGui::Spacing();

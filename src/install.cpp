@@ -514,7 +514,8 @@ struct InstallTask {
     b32         verifyfirst;  // verify before the plan is ready (not a dry run)
     b32         canlog;    // engine.lock is held: verify records are kept
     Str         fakeinst;  // the fixture's registry.json, or null: installers
-                           //   are then only played (JOB_INSTALL's n[2])
+                           //   are then only played (JOB_INSTALL's n[2]),
+                           //   and checksums not compared
     i32         stage;
     Snapshot   *lib;
     Snapshot   *scan;
@@ -836,10 +837,11 @@ static void installdone(Task *task, JobDone *d)
         Arena    tmp = *t->perm;
         JsonDoc  doc = jsonparse(&tmp, o->data);
         Str      md5 = jsonstr(jsonget(doc.root, "md5"));
-        if (t->canlog) {
+        if (t->canlog && !t->fakeinst.len) {  // a blank's checksum means nothing
             verifylog(t->app, tmp, o->data);
         }
-        if (f->md5.len && !equalfold(md5, f->md5)) {
+        // The fixture's parts are blanks under made-up checksums
+        if (f->md5.len && !equalfold(md5, f->md5) && !t->fakeinst.len) {
             t->plan.refuse = concat(t->perm, f->filename, " doesn't match GOG's MD5: download it again");
             t->stage = IN_READY;
             return;
