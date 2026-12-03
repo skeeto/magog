@@ -916,6 +916,7 @@ static void openinstall(Gui *g, i32 game, i32 set, u8 mode = PLAN_INSTALL)
     ask.root    = clone(a, guiinstallroot(g, a));
     ask.datadir = g->app->datadir;
     ask.tempdir = os_tempdir(g->os, a);
+    ask.keep    = keepclear(a, g->app, &g->config);
     i64 id   = g->libsnap->lib.games[game].id;
     b32 busy = queuegamebusy(g->q, id);
     g->setup = startinstall(g->engine, a, g->fs, rootaliases(a, &g->config, g->root),
@@ -2017,7 +2018,10 @@ static void rowmenu(Gui *g, Row *r)
     // frame arena, which would overlap a copy held here.
     Arena   *a   = &g->frame;
     GameScan *gs = g->view.scan->games + r->game;
-    Install  *in = r->kind==ROW_GAME ? playable(g, r->game) : 0;
+    GameView *gv  = g->view.games + r->game;
+    Install  *reg = r->kind==ROW_GAME && gv->inst>=0 ? &g->view.inst->list[gv->inst] : 0;
+    reg = reg && reg->present ? reg : 0;
+    Install  *in  = reg && reg->progs.len ? reg : 0;  // playable
     if (in) {
         i32 def = defaultprogram(in, findrun(&g->config, in->id));
         if (ImGui::MenuItem(ICON_PLAY "  Play")) {
@@ -2044,10 +2048,12 @@ static void rowmenu(Gui *g, Row *r)
             }
             ImGui::EndMenu();
         }
+    }
+    if (reg) {  // a broken install, with nothing to play, still goes
         if (ImGui::MenuItem(ICON_FOLDER "  Show install folder")) {
-            os_guireveal(g->os, *a, in->path);
+            os_guireveal(g->os, *a, reg->path);
         }
-        if (in->kind == INST_OFFLINE) {  // Galaxy's keep only Play
+        if (reg->kind == INST_OFFLINE) {  // Galaxy's keep only Play
             Str why = installwhy(g);
             ImGui::BeginDisabled(why.len > 0);
             if (ImGui::MenuItem(ICON_TRASH "  Uninstall\xe2\x80\xa6")) {

@@ -83,9 +83,25 @@ struct InstallAsk {
     Str        root;     // where games go (installroot)
     Str        datadir;  // never installed into
     Str        tempdir;  // development builds install only below it
+    Slice<Str> keep;     // folders an uninstall's never holds, nor is
+                         //   in: every library, the token folder
 };
 
 static Str const INSTALL_ROOT = "C:/GOG Games";  // GOG's own default
+
+// The folders an uninstall keeps clear of, beyond the library at hand
+// and the data folder: every configured library, and the sign-in's.
+static Slice<Str> keepclear(Arena *a, App *app, Config *cfg)
+{
+    Slice<Str> r = {};
+    for (iz i = 0; i < cfg->libs.len; i++) {
+        r = push(a, r, cfg->libs[i].root);
+    }
+    if (app->tokendir.len) {
+        r = push(a, r, app->tokendir);
+    }
+    return r;
+}
 
 
 // Names and command lines
@@ -673,6 +689,11 @@ static InstallPlan planuninstall(Arena *perm, View *v, InstallAsk *ask)
     note(perm, &r, "GOG's uninstaller asks whether to keep saved games. "
                    "Yes keeps the folder, with the saves and every file it "
                    "didn't install; No deletes the whole folder.");
+    if (dlc.len) {
+        note(perm, &r, "A DLC's uninstaller may ask too: answer Yes there, or "
+                       "it deletes the folder before the game's own uninstaller "
+                       "runs, which leaves the game registered.");
+    }
     if (in->saves.len && pathunder(in->saves, in->path)) {
         r.warn = concat(perm, concat(perm, "Its saved games are in ",
                         shownpath(perm, in->saves)),
@@ -728,6 +749,8 @@ struct InstallTask {
     JobSpec     retry;     // a job its pool had no room for, sent again
     i32         retrypool; //   by installstep
     b32         retrying;
+    b32         reread;    // the registrations, read again before the
+                           //   first uninstaller
 };
 
 static void installfinish(InstallTask *t, Str fail)
@@ -763,6 +786,136 @@ static void readinstallsagain(InstallTask *t)
     installsend(t, POOL_AUX, spec);
 }
 
+// The folder above a path from instpath, or null at a drive's root.
+static Str updir(Str p)
+{
+    if (p.len <= 3) {
+        return {};
+    }
+    iz i = p.len;
+    for (; i>3 && p[i-1]!='/'; i--) {}
+    return takehead(p, i>3 ? i-1 : 3);
+}
+
+// Whether path is dir or below it, by the file system's ids, which see
+// through short names, letter case, "..", and the like. A path that
+// doesn't exist is under nothing. Both from instpath.
+static b32 idunder(Os *os, Arena a, Str path, Str dir)
+{
+    FileId d = os_fileid(os, a, dir);
+    if (!d.ok) {
+        return 0;
+    }
+    for (Str p = path; p.len; p = updir(p)) {
+        if (sameid(os_fileid(os, a, p), d)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Why an uninstaller mustn't run in target now, or null. GOG's may
+// delete its whole folder, so the folder mustn't hold, nor be in, the
+// library, the data folder or another library; nor hold the install
+// folder, Galaxy's, Windows' own, or another game; nor be one of the
+// profile's own folders; and nothing may run from it. Checked by name
+// and by the file system's ids, when the plan is made and again before
+// each uninstaller runs.
+static Str unsafe(InstallTask *t, Arena a, Str target)
+{
+    Arena *perm = t->perm;  // a lies apart from it
+    Os    *os   = t->app->os;
+    struct { Str path; b32 both; b32 must; } guard[40] = {};
+    iz n = 0;
+    guard[n].path = t->view.scan->root; guard[n].both = 1; guard[n++].must = 1;
+    guard[n].path = t->ask.datadir;     guard[n].both = 1; guard[n++].must = 1;
+    guard[n].path = t->ask.root;        guard[n++].must = 1;
+    guard[n++].path = t->ask.tempdir;
+    guard[n++].path = t->inst->inst.galaxy;
+    Str env[] = {
+        "SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
+        "ProgramData", "PUBLIC", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+    };
+    for (iz i = 0; i < countof(env); i++) {
+        guard[n++].path = os_getenv(os, &a, env[i]);
+    }
+    for (iz i = 0; i<t->ask.keep.len && n<countof(guard); i++) {
+        guard[n].path = t->ask.keep[i]; guard[n].both = 1; guard[n++].must = 1;
+    }
+
+    target = instpath(&a, target);
+    if (!target.len) {
+        return "its folder isn't a drive's path";
+    }
+    for (iz i = 0; i < n; i++) {
+        if (!guard[i].path.len) {
+            continue;
+        }
+        Str g   = instpath(&a, guard[i].path);
+        Str raw = trim(guard[i].path);
+        b32 net = raw.len>1 && (raw[0]=='/' || raw[0]=='\\') && (raw[1]=='/' || raw[1]=='\\');
+        if (!g.len && guard[i].must && net) {
+            return concat(perm, concat(perm, "it can't tell whether its folder holds ",
+                                       shownpath(&a, guard[i].path)),
+                          ", not a drive's path");
+        } else if (!g.len) {
+            continue;
+        }
+        b32 holds = pathunder(g, target) || idunder(os, a, g, target);
+        b32 in    = guard[i].both && (pathunder(target, g) || idunder(os, a, target, g));
+        if (holds || in) {
+            Str why = guard[i].both ? Str("its folder holds, or is in, ") : Str("its folder holds ");
+            return concat(perm, why, shownpath(&a, g));
+        }
+    }
+    Str profile = instpath(&a, os_getenv(os, &a, "USERPROFILE"));
+    Str above   = updir(target);
+    if (profile.len && above.len && (equalfold(above, profile) ||
+            sameid(os_fileid(os, a, above), os_fileid(os, a, profile)))) {
+        return concat(perm, concat(perm, "its folder is one of ",
+                                   shownpath(&a, profile)), "'s own");
+    }
+
+    // Another game installed inside it
+    Installs *ins = &t->inst->inst;
+    for (iz i = 0; i < ins->list.len; i++) {
+        Install *o    = &ins->list[i];
+        b32      mine = 0;
+        for (iz s = 0; s < t->plan.steps.len; s++) {
+            mine |= t->plan.steps[s].regid == o->id;
+        }
+        if (!mine && o->present && o->path.len &&
+                (pathunder(o->path, target) || idunder(os, a, o->path, target))) {
+            Str name = o->name.len ? o->name : idkey(&a, o->id);
+            return concat(perm, concat(perm, "its folder holds another game, ", name),
+                          ", installed there");
+        }
+    }
+
+    ProcList pl = os_procsunder(os, &a, target);
+    if (!pl.ok) {
+        return "the programs running couldn't be listed";
+    } else if (pl.paths.len) {
+        return concat(perm, shownpath(&a, pl.paths[0]), " is running: close it first");
+    }
+    return {};
+}
+
+// Why an uninstall step mustn't run now, or null: its registration as
+// the plan saw it, its uninstaller still there, its folder still safe.
+static Str unstepwhy(InstallTask *t, Arena scratch, InstallStep *st, Install *now)
+{
+    if (!t->inst->inst.ok || !now) {
+        return "the registrations couldn't be read";
+    } else if (!now->present || !now->uninst.len) {
+        return "its folder or its uninstaller is gone, maybe deleted by the "
+               "uninstaller before it; its registration stays";
+    } else if (!equalfold(now->path, st->dir) || !equalfold(now->uninst, st->exe)) {
+        return "its registration changed since the plan; look again";
+    }
+    return unsafe(t, scratch, st->dir);
+}
+
 // The checks a plan can't make itself: the queue, the folder, and what
 // runs from it. Then the parts to verify.
 static void installcheck(InstallTask *t)
@@ -784,7 +937,12 @@ static void installcheck(InstallTask *t)
         p->refuse = concat(t->perm, shownpath(&a, p->target), " is already there, and not empty");
         return;
     }
-    if (st.exists) {
+    if (un) {
+        p->refuse = unsafe(t, a, p->target);
+        if (p->refuse.len) {
+            return;
+        }
+    } else if (st.exists) {
         ProcList pl = os_procsunder(os, &a, p->target);
         if (!pl.ok) {
             p->refuse = "the programs running couldn't be listed";
@@ -927,6 +1085,14 @@ static void judge(InstallTask *t, InstallStep *st, Installs *was, Installs *now)
     }
 }
 
+static void skiprest(InstallTask *t)
+{
+    Slice<InstallStep> ss = t->plan.steps;
+    for (iz i = t->next+1; i < ss.len; i++) {
+        ss[i].status = ss[i].status==IS_READY ? (u8)IS_SKIPPED : ss[i].status;
+    }
+}
+
 static void installfeed(InstallTask *t)
 {
     if (t->stage!=IN_RUN || t->t.pending || t->retrying) {
@@ -945,6 +1111,28 @@ static void installfeed(InstallTask *t)
         return;
     }
     InstallStep *st = ss.data + t->next;
+    if (t->ask.mode == PLAN_UNINSTALL) {
+        Installs *ins = &t->inst->inst;
+        i32       at  = findinstall(ins, st->regid);
+        if (ins->ok && at<0) {
+            st->status = IS_SKIPPED;
+            st->note   = "its registration had gone already";
+            t->next++;
+            installfeed(t);
+            return;
+        }
+        Arena scratch = carve(t->perm, (iz)1<<20);  // apart: notes go in perm
+        Str   why     = unstepwhy(t, scratch, st, at<0 ? 0 : &ins->list[at]);
+        if (why.len) {
+            st->status = IS_FAILED;
+            st->note   = why;
+            t->nfailed++;
+            skiprest(t);
+            t->next++;
+            installfinish(t, {});
+            return;
+        }
+    }
     JobSpec spec = {};
     spec.kind = JOB_INSTALL;
     spec.s[0] = st->exe;
@@ -974,14 +1162,6 @@ static void installfeed(InstallTask *t)
 }
 
 // The rest are skipped after one that didn't succeed.
-static void skiprest(InstallTask *t)
-{
-    Slice<InstallStep> ss = t->plan.steps;
-    for (iz i = t->next+1; i < ss.len; i++) {
-        ss[i].status = ss[i].status==IS_READY ? (u8)IS_SKIPPED : ss[i].status;
-    }
-}
-
 static void installdone(Task *task, JobDone *d)
 {
     InstallTask *t = (InstallTask *)task;
@@ -1007,7 +1187,11 @@ static void installdone(Task *task, JobDone *d)
 
     case JOB_INSTALLS:
         if (!o->snap) {
-            if (t->stage == IN_RUN) {
+            if (t->stage==IN_RUN && t->reread) {
+                t->reread = 0;
+                installfinish(t, o->err.len ? o->err : Str{"the installed games could not be read"});
+                return;
+            } else if (t->stage == IN_RUN) {
                 InstallStep *st = t->plan.steps.data + t->next;
                 st->status = IS_FAILED;  // it ran, and what it did is unknown
                 st->note   = "it ran, but the installed games couldn't be read afterwards";
@@ -1034,6 +1218,11 @@ static void installdone(Task *task, JobDone *d)
                 t->stage = IN_VERIFY;
                 verifyfeed(t);
             }
+        } else if (t->stage==IN_RUN && t->reread) {
+            release(t->inst);
+            t->inst   = o->snap;
+            t->reread = 0;
+            installfeed(t);
         } else if (t->stage == IN_RUN) {
             InstallStep *st = t->plan.steps.data + t->next;
             judge(t, st, &t->inst->inst, &o->snap->inst);
@@ -1222,7 +1411,12 @@ static b32 installgo(InstallTask *t)
         return 0;
     }
     t->stage = IN_RUN;
-    installfeed(t);
+    if (t->ask.mode == PLAN_UNINSTALL) {
+        t->reread = 1;  // the plan may be old: see how things stand now
+        readinstallsagain(t);
+    } else {
+        installfeed(t);
+    }
     return 1;
 }
 

@@ -1895,6 +1895,7 @@ static i32 runinstall(App *app, Arena scratch, Opts *o, u8 mode)
     ask.root    = o->dir.len ? o->dir : s->cfg.installdir.len ? s->cfg.installdir : INSTALL_ROOT;
     ask.datadir = app->datadir;
     ask.tempdir = os_tempdir(app->os, &scratch);
+    ask.keep    = keepclear(&scratch, app, &s->cfg);
     b32 busy = queuegamebusy(s->q, lib->games[gi].id);
     InstallTask *t = startinstall(s->e, &scratch, s->fs, renderaliases(&scratch, s->lc->aliases),
                                   &s->flt, s->marks, s->lib, ask, busy, o->yes);

@@ -442,7 +442,9 @@ static void test_planuninstall(Test *t)
         "dlc Omega Extra > C:/Temp/GOG Games/Om 0p 1024b; "
         "game Omega: The Return\xe2\x84\xa2 > C:/Temp/GOG Games/Om 0p 1024b"
         " | GOG's uninstaller asks whether to keep saved games. Yes keeps the folder, "
-        "with the saves and every file it didn't install; No deletes the whole folder.");
+        "with the saves and every file it didn't install; No deletes the whole folder."
+        " | A DLC's uninstaller may ask too: answer Yes there, or it deletes the folder "
+        "before the game's own uninstaller runs, which leaves the game registered.");
     expect(t, "unplan.exe", p.steps[0].exe, "C:/Temp/GOG Games/Om/unins002.exe");
     expect(t, "unplan.regid", istr(&a, p.steps[0].regid), "2001");
     expect(t, "unplan.copied", istr(&a, p.target.data!=dir.data &&
@@ -751,13 +753,21 @@ static void tomegainstalled(Os *os, Arena a)
 
 // Plays the uninstallers: spawn N removes the registration gone[N].
 struct TuHook {
-    Str gone[8];
+    Str gone[12];
+    Str drop[12];  // a file it deletes, as No to "keep saved games?"
 };
 
 static void tuhook(Os *os, i32 event, iz n)
 {
     TuHook *h = (TuHook *)os->hookctx;
-    if (event!=HOOK_SPAWN || n>=countof(h->gone) || !h->gone[n].len) {
+    if (event!=HOOK_SPAWN || n>=countof(h->gone)) {
+        return;
+    }
+    VFile *f = h->drop[n].len ? vfind(os, h->drop[n], 0) : 0;
+    if (f) {
+        vunlink(os, f);
+    }
+    if (!h->gone[n].len) {
         return;
     }
     Arena a = carve(&os->mem, 1<<12);  // apart: the registry keeps its own
@@ -766,7 +776,7 @@ static void tuhook(Os *os, i32 event, iz n)
         "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\", h->gone[n]), "_is1"));
 }
 
-static InstallTask *tustart(Arena *a, Engine *e, Fs *fs, Snapshot *lib)
+static InstallTask *tustart(Arena *a, Engine *e, Fs *fs, Snapshot *lib, Slice<Str> keep = {})
 {
     ViewFilter flt = defaultfilter(a);
     Marks      mk  = {};
@@ -776,6 +786,7 @@ static InstallTask *tustart(Arena *a, Engine *e, Fs *fs, Snapshot *lib)
     ask.root    = "C:/Temp/GOG Games";
     ask.datadir = e->app->datadir;
     ask.tempdir = "C:/Temp";
+    ask.keep    = keep;
     InstallTask *t = startinstall(e, a, fs, {}, &flt, &mk, lib, ask, 0, 1);
     t->canlog = 1;
     while (t->stage<IN_READY && enginepump(e, 0)) {
@@ -871,6 +882,54 @@ static void test_uninstalltask(Test *t)
            "uninstalled; FAILED (it ran, but the registrations couldn't be read "
            "afterwards; the uninstaller exited with 0)");
     os->regfail = 0;
+
+    // The DLC's uninstaller took the folder: the game's can't run
+    tomegainstalled(os, a);
+    h.gone[6] = "2001";
+    h.drop[6] = "C:/Temp/GOG Games/Omega - The Return/unins000.exe";
+    it = tustart(&a, e, fs, lib);
+    tirun(e, it);
+    expect(t, "untask.dlctook", tunsteps(&a, it),
+           "uninstalled; FAILED (its folder or its uninstaller is gone, maybe deleted "
+           "by the uninstaller before it; its registration stays)");
+    expect(t, "untask.dlctook.spawns", istr(&a, os->spawns), "7");
+
+    // Something changed while the plan waited: nothing runs
+    tomegainstalled(os, a);
+    it = tustart(&a, e, fs, lib);
+    expect(t, "untask.stale.ready", it->plan.refuse, {});
+    vmkdir(os, "C:/Temp/GOG Games/Omega - The Return/Nested");
+    treg(os, a, "3000", "path", "C:/Temp/GOG Games/Omega - The Return/Nested");
+    treg(os, a, "3000", "gameName", "Nested");
+    tirun(e, it);
+    expect(t, "untask.stale", tunsteps(&a, it),
+           "FAILED (its folder holds another game, Nested, installed there); skipped");
+    expect(t, "untask.stale.spawns", istr(&a, os->spawns), "7");
+    vregdel(os, "SOFTWARE\\GOG.com\\Games\\3000");
+
+    // Windows' own folders, and other libraries
+    vsetenv(os, "USERPROFILE", "C:/Temp/GOG Games");
+    it = tustart(&a, e, fs, lib);
+    expect(t, "untask.profile", it->plan.refuse,
+           "its folder is one of C:\\Temp\\GOG Games's own");
+    installcancel(it);
+    vsetenv(os, "USERPROFILE", "");
+    vsetenv(os, "ProgramFiles", "C:/Temp/GOG Games/Omega - The Return");
+    it = tustart(&a, e, fs, lib);
+    expect(t, "untask.progfiles", it->plan.refuse,
+           "its folder holds C:\\Temp\\GOG Games\\Omega - The Return");
+    installcancel(it);
+    vsetenv(os, "ProgramFiles", "");
+    Str libs[] = {"D:/Other", "c:/temp/gog games/omega - the return/old/gog"};
+    it = tustart(&a, e, fs, lib, {libs, 2, 2});
+    expect(t, "untask.otherlib", it->plan.refuse,
+           "its folder holds, or is in, c:\\temp\\gog games\\omega - the return\\old\\gog");
+    installcancel(it);
+    Str unc[] = {"\\\\nas\\share\\gog"};
+    it = tustart(&a, e, fs, lib, {unc, 1, 1});
+    expect(t, "untask.unc", it->plan.refuse,
+           "it can't tell whether its folder holds \\\\nas\\share\\gog, not a drive's path");
+    installcancel(it);
 
     os->hook = 0;
     release(lib);
