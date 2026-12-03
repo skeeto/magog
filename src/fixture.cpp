@@ -494,7 +494,8 @@ static b32 fixinstalls(App *app, Arena a, Str dir)
                    (fi->dlc || fixwrite(os, t, concat(&t, concat(&t, path, "/"), exe), 0, 0, {}));
         if (fi->how == FIXI_GALAXY) {
             Str mark = concat(&t, path, "/goggame-galaxyFileList.ini");
-            ok = ok && fixwrite(os, t, mark, 0, 0, "[files]\n");
+            Str list = concat(&t, concat(&t, "[", sid), "]\r\nfiles_counter=0\r\n");
+            ok = ok && fixwrite(os, t, mark, 0, 0, list);
         }
         if (!ok) {
             fixfail(app, "could not make ", path);

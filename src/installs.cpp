@@ -9,6 +9,8 @@
 // names come in either case: older installers capitalize them. Galaxy's
 // installs register the same way, so they are told apart by Galaxy's
 // file list in the folder, or by a folder under Galaxy's games folder.
+// Offline installers write a file of the same name listing only folders,
+// and Galaxy rewrites it with its files when it updates such an install.
 // Galaxy leaves registrations behind whose folders are gone.
 //
 // Nothing here changes anything: it reads the registry, looks at
@@ -19,6 +21,7 @@
 enum : i32 {
     INST_OFFLINE,  // an offline installer's
     INST_GALAXY,   // Galaxy's: its file list, or under its games folder
+                   // (or an offline install Galaxy has since updated)
 };
 
 // A program a game lists, as it would be started.
@@ -289,6 +292,24 @@ static b32 installless(Install *a, Install *b)
     return a->id < b->id;
 }
 
+// Whether the folder holds Galaxy's file list: a goggame-galaxyFileList.ini
+// whose sections count the files Galaxy put there, files_counter first
+// in each. Offline installers write one too, as soon as they start, but
+// it only counts folders their uninstaller keeps (dirs_counter).
+static b32 galaxylist(Os *os, Arena scratch, Str dir)
+{
+    Str path = concat(&scratch, dir, "/goggame-galaxyFileList.ini");
+    Cut c    = {};
+    c.tail   = os_readat(os, &scratch, path, 0, 1<<12);
+    while (c.tail.len) {
+        c = cut(c.tail, '\n');
+        if (startswith(trimleft(c.head), "files_counter=")) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // Every GOG registration, with its programs. With fake, from that JSON
 // instead of the registry (RegSource), and none if it doesn't parse.
 static Installs readinstalls(Os *os, Arena *perm, Arena scratch, Str fake = {}, b32 usefake = 0)
@@ -363,8 +384,7 @@ static Installs readinstalls(Os *os, Arena *perm, Arena scratch, Str fake = {}, 
             in.ver = clone(perm, trim(regtext(&un, "DisplayVersion")));
         }
 
-        b32 marker = in.present && os_stat(os, t,
-            concat(&t, in.path, "/goggame-galaxyFileList.ini")).exists;
+        b32 marker = in.present && galaxylist(os, t, in.path);
         in.kind = marker || (r.galaxy.len && pathunder(in.path, r.galaxy))
                 ? INST_GALAXY : INST_OFFLINE;
 

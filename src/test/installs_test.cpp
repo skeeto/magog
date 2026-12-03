@@ -125,7 +125,8 @@ static void test_installs(Test *t)
     treg(os, a, "1435068351", "path", "D:\\Games\\Tropico 4");
     treg(os, a, "1435068351", "uninstallCommand", "D:\\Games\\Tropico 4\\unins000.exe");
     tinno(os, a, "1435068351", "D:\\Games\\Tropico 4\\unins001.exe", 5);
-    vput(os, "D:/Games/Tropico 4/goggame-galaxyFileList.ini", "");
+    vput(os, "D:/Games/Tropico 4/goggame-galaxyFileList.ini",
+        "[1435068351]\r\nfiles_counter=1\r\nF0=Tropico4.exe\r\ndirs_counter=0\r\n");
     vput(os, "D:/Games/Tropico 4/unins000.exe", "MZ");
     vput(os, "D:/Games/Tropico 4/unins001.exe", "MZ");
 
@@ -191,6 +192,22 @@ static void test_installs(Test *t)
     expect(t, "installs.find", istr(&a, findinstall(&s, 1435068458)), "8");
     expect(t, "installs.findnone", istr(&a, findinstall(&s, 5)), "-1");
     expect(t, "installs.findbig", istr(&a, findinstall(&s, 9000000000)), "-1");
+
+    // An offline installer's list of folders to keep isn't Galaxy's; the
+    // list Galaxy writes when it updates the install is
+    Str fl = "C:/GOG Games/Kyrandia/goggame-galaxyFileList.ini";
+    vput(os, fl, "[1207658679]\r\ndirs_counter=1\r\nD0=Saves\r\n");
+    s = readinstalls(os, &a, scr);
+    k = &s.list[findinstall(&s, 1207658679)];
+    expect(t, "installs.dirlist", istr(&a, k->kind), istr(&a, INST_OFFLINE));
+    vput(os, fl, "[1207658679]\r\nfiles_counter=2\r\nF0=a\r\nF1=b\r\ndirs_counter=0\r\n");
+    s = readinstalls(os, &a, scr);
+    k = &s.list[findinstall(&s, 1207658679)];
+    expect(t, "installs.filelist", istr(&a, k->kind), istr(&a, INST_GALAXY));
+    vput(os, fl, "");
+    s = readinstalls(os, &a, scr);
+    k = &s.list[findinstall(&s, 1207658679)];
+    expect(t, "installs.emptylist", istr(&a, k->kind), istr(&a, INST_OFFLINE));
 
     // A program's .info without a primary: its first game is
     vput(os, "C:/GOG Games/Kyrandia/goggame-1207658679.info",

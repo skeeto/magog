@@ -280,3 +280,13 @@ kill-on-close, working directory `%TEMP%`, after
   `C:\ProgramData\GOG.com\supportInstaller` (an older `uninstall.dll`
   than the one there was skipped), and the uninstaller removed
   `supportInstaller\<id>`.
+- **`goggame-galaxyFileList.ini` isn't only Galaxy's** (Empire Earth
+  Gold, Master of Orion, Inno 5.6.1). Some offline installers write one
+  as they start, listing only the folders their uninstaller keeps
+  (`dirs_counter`, `D0=…\Saved Games`). Galaxy's own lists start each
+  section with `files_counter` and a line per file. When Galaxy updated
+  Master of Orion after magog installed it, it rewrote the registration
+  (`ver`, `INSTALLDATE`) and wrote its file list over the offline one.
+  The registry tells installers apart too: offline installers write
+  `osbit` and `buildId`, Galaxy writes `BUILDID` and no `osbit`, but a
+  Galaxy update keeps the offline values, so magog goes by the file list.
