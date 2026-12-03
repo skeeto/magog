@@ -1,4 +1,5 @@
-// Installing: JOB_INSTALL against the fake platform's programs.
+// Installing: JOB_INSTALL against the fake platform's programs, the
+// planner, and the task from the plan to each step's judgment.
 
 struct IjTask {
     Task t;
@@ -77,9 +78,21 @@ static void test_installjob(Test *t)
     o = runone(e, &a, POOL_PROC, ijspec());
     expect(t, "installjob.failed", istr(&a, o.status==OUT_FAILED && o.err.len>0), "1");
     os->nospawn = 0;
+    vspawns(os);
+
+    // An extra that must be Inno Setup's, and isn't
+    vput(os, "F:/gog/x/setup_x.exe", "MZ, but no Inno here");
+    JobSpec ex = ijspec();
+    ex.n[1] = 1;
+    o = runone(e, &a, POOL_PROC, ex);
+    expect(t, "installjob.notinno", istr(&a, o.status==OUT_FAILED && !vspawns(os).len), "1");
+    vput(os, "F:/gog/x/setup_x.exe", "MZ...rDlPtS...Inno Setup Setup Data (5.5.7)...");
+    os->spawncode[2] = 0;
+    o = runone(e, &a, POOL_PROC, ex);
+    expect(t, "installjob.inno", istr(&a, o.status==OUT_EXITED && vspawns(os).len>0), "1");
 
     // Quitting stops the watching, never the program
-    os->spawnpolls[2] = 100;
+    os->spawnpolls[3] = 100;
     IjTask y = {};
     y.perm = &a;
     addtask(e, &y.t, ijdone);
@@ -98,4 +111,435 @@ static void test_installjob(Test *t)
 
     enginequit(e);
     expect(t, "installjob.regions", istr(&a, app->regions), "0");
+}
+
+static void test_installnames(Test *t)
+{
+    Arena a = t->perm;
+    struct { Str title, want; } names[] = {
+        {"Omega: The Return\xe2\x84\xa2",          "Omega - The Return"},
+        {"Pok\xc3\xa9mon Caf\xc3\xa9 \xc3\x86on",  "Pokemon Cafe AEon"},
+        {"Baldur\xe2\x80\x99s Gate \xe2\x80\x93 EE", "Baldur's Gate - EE"},
+        {"A/B \\C <D> \"E\" |F| ?G* H.",          "AB C D E F G H"},
+        {"  Lots   of   space...  ",              "Lots of space"},
+        {"Stra\xc3\x9f" "e \xc2\xae\xc2\xa9",      "Strase"},
+        {"CON",                                    "the_slug"},
+        {"\xe6\x97\xa5\xe6\x9c\xac",               "the_slug"},
+        {"...",                                    "the_slug"},
+        {"0123456789012345678901234567890123456789012345678901234567890123456789",
+         "0123456789012345678901234567890123456789012345678901234567890123"},
+        {"012345678901234567890123456789012345678901234567890123456789abc xyz",
+         "012345678901234567890123456789012345678901234567890123456789abc"},
+    };
+    for (iz i = 0; i < countof(names); i++) {
+        expect(t, concat(&a, "installname ", names[i].want),
+               installname(&a, names[i].title, "the_slug"), names[i].want);
+    }
+
+    expect(t, "setupargs",
+        setupargs(&a, "C:/GOG Games/Omega", "english", "C:/Users/me/AppData/Local/magog/logs/x.log"),
+        "/SP- /SILENT /SUPPRESSMSGBOXES /NORESTART /NOCLOSEAPPLICATIONS "
+        "/DIR=\"C:\\GOG Games\\Omega\" /LANG=english "
+        "/LOG=\"C:\\Users\\me\\AppData\\Local\\magog\\logs\\x.log\"");
+    expect(t, "setupargs.nolang", setupargs(&a, "D:/G", {}, "D:/l.log"),
+        "/SP- /SILENT /SUPPRESSMSGBOXES /NORESTART /NOCLOSEAPPLICATIONS "
+        "/DIR=\"D:\\G\" /LOG=\"D:\\l.log\"");
+    Str bad[] = {"C:/x\"y", "C:/x/", "C:\\x\\", "C:/x\ny", ""};
+    for (iz i = 0; i < countof(bad); i++) {
+        expect(t, concat(&a, "innopathok.bad ", istr(&a, i)), istr(&a, innopathok(bad[i])), "0");
+    }
+    expect(t, "innopathok.good", istr(&a, innopathok("C:/GOG Games/Caf\xc3\xa9 (1)")), "1");
+    expect(t, "exitcode.crash", exitcode(&a, -1073740771), "0xc000041d");
+    expect(t, "exitcode.small", exitcode(&a, 2), "2");
+
+    expect(t, "installroot.default", installroot(&a, {}), "C:/GOG Games");
+    expect(t, "installroot.set", installroot(&a, "D:\\Games\\"), "D:/Games");
+    expect(t, "installroot.relative", istr(&a, installroot(&a, "Games").len), "0");
+    struct { Str root, want; } roots[] = {
+        {"D:/Games",        ""},
+        {"",                "the install folder isn't a full path with a drive"},
+        {"F:/gog/games",    "the install folder can't hold the library, or be in it"},
+        {"F:/",             "the install folder can't hold the library, or be in it"},
+        {"C:/Data/magog/x", "the install folder can't hold magog's data folder, or be in it"},
+        {"C:/Galaxy",       "the install folder can't hold Galaxy's games folder, or be in it"},
+        {"F:/gogs",         ""},
+    };
+    for (iz i = 0; i < countof(roots); i++) {
+        Str why = rootwhy(roots[i].root, "F:/gog", "C:/Data/magog", "C:/Galaxy/Games");
+        expect(t, concat(&a, "rootwhy ", roots[i].root), why, roots[i].want);
+    }
+}
+
+// The library the planner and the task tests share: Omega, with a DLC
+// downloaded and one not, an installer extra, a manual and a patch;
+// and Psi, whose installer isn't downloaded.
+static void tomega(App *app, Arena *a)
+{
+    Os   *os  = app->os;
+    Arena tmp = carve(a, 1<<20);
+    fixlisting(app,
+        R"({"id":1,"slug":"omega","title":"Omega: The Return\u2122"},)"
+        R"({"id":2,"slug":"psi","title":"Psi"})"
+    );
+    fixdetails(app, 1,
+        R"({"downloads":[["English",{"windows":[)"
+        R"({"manualUrl":"/downloads/omega/en1installer0","name":"Omega","version":"2","size":"1 MB"},)"
+        R"({"manualUrl":"/downloads/omega/en1installer1","name":"Omega","version":"2","size":"1 MB"},)"
+        R"({"manualUrl":"/downloads/omega/en1patch1","name":"Omega patch","version":"2","size":"1 MB"}]}],)"
+        R"(["Deutsch",{"windows":[)"
+        R"({"manualUrl":"/downloads/omega/de1installer0","name":"Omega","version":"2","size":"1 MB"}]}]],)"
+        R"("extras":[{"manualUrl":"/downloads/omega/11","name":"Omega Classic","type":"game add-ons","size":"1 MB"},)"
+        R"({"manualUrl":"/downloads/omega/10","name":"Manual","type":"manuals","size":"1 MB"}],)"
+        R"("dlcs":[)"
+        R"({"title":"Omega Bonus","downloads":[["English",{"windows":[)"
+        R"({"manualUrl":"/downloads/omega_bonus/en1installer0","name":"Omega Bonus","version":"2","size":"1 MB"}]}]],"extras":[],"dlcs":[]},)"
+        R"({"title":"Omega Extra","downloads":[["English",{"windows":[)"
+        R"({"manualUrl":"/downloads/omega_extra/en1installer0","name":"Omega Extra","version":"2","size":"1 MB"}]}]],"extras":[],"dlcs":[]}]})"
+    );
+    fixdetails(app, 2,
+        R"({"downloads":[["English",{"windows":[)"
+        R"({"manualUrl":"/downloads/psi/en1installer0","name":"Psi","version":"2","size":"1 MB"}]}]],)"
+        R"("extras":[],"dlcs":[]})"
+    );
+    struct { Str url, name; i64 n; b32 md5; } files[] = {
+        {"/downloads/omega/en1installer0",       "setup_omega.exe",       100, 1},
+        {"/downloads/omega/en1installer1",       "setup_omega-1.bin",     200, 1},
+        {"/downloads/omega/en1patch1",           "patch_omega.exe",         9, 0},
+        {"/downloads/omega/de1installer0",       "setup_omega_de.exe",    100, 0},
+        {"/downloads/omega/11",                  "omega_classic.exe",      30, 1},
+        {"/downloads/omega/10",                  "omega_manual.pdf",        5, 0},
+        {"/downloads/omega_bonus/en1installer0", "setup_omega_bonus.exe",  20, 1},
+        {"/downloads/omega_extra/en1installer0", "setup_omega_extra.exe",  25, 0},
+        {"/downloads/psi/en1installer0",         "setup_psi.exe",          40, 0},
+    };
+    for (iz i = 0; i < countof(files); i++) {
+        Str  ver = startswith(files[i].url, "/downloads/omega/1") ? Str{} : Str{"2"};
+        Str  sum = md5hex(&tmp, md5(nbytes(&tmp, files[i].n)));
+        if (files[i].md5) {
+            fixxml(app, tmp, files[i].url, ver, "1 MB", files[i].name, files[i].n,
+                   sum, "2024-01-02 03:04:05");
+        } else {
+            fixfile(app, tmp, files[i].url, ver, "1 MB", files[i].name, files[i].n);
+        }
+        // All but the German installer, the other DLC and Psi's
+        if (files[i].name!="setup_omega_de.exe" && files[i].name!="setup_omega_extra.exe" &&
+                files[i].name!="setup_psi.exe") {
+            vput(os, concat(&tmp, "/lib/omega/", files[i].name), nbytes(&tmp, files[i].n));
+        }
+    }
+}
+
+// A plan as one line: its refusal, or its steps (kind, title, folder,
+// /LANG, status) and notes.
+static Str tplanstr(Arena *a, InstallPlan *p)
+{
+    if (p->refuse.len) {
+        return concat(a, "refused: ", p->refuse);
+    }
+    Buf b(a);
+    for (iz i = 0; i < p->steps.len; i++) {
+        InstallStep *s = p->steps.data + i;
+        Str kinds[] = {"game", "dlc", "extra"};
+        print(&b, i ? Str{"; "} : Str{});
+        print(&b, kinds[s->kind]);
+        print(&b, " ");
+        print(&b, s->title);
+        print(&b, " > ");
+        print(&b, s->dir);
+        print(&b, s->inno.len ? concat(a, " /LANG=", s->inno) : Str{});
+        print(&b, " ");
+        print(&b, (i64)s->nparts);
+        print(&b, "p ");
+        print(&b, s->bytes);
+        print(&b, "b");
+    }
+    for (iz i = 0; i < p->notes.len; i++) {
+        print(&b, " | ");
+        print(&b, p->notes[i]);
+    }
+    return finish(&b);
+}
+
+// The set of a library file, by its name.
+static i32 tsetof(Library *lib, Str filename)
+{
+    for (iz i = 0; i < lib->files.len; i++) {
+        if (lib->files[i].filename == filename) {
+            return lib->files[i].set;
+        }
+    }
+    return -1;
+}
+
+static void test_planinstall(Test *t)
+{
+    Arena a   = t->perm;
+    App  *app = newapp(&a);
+    Os   *os  = app->os;
+    tomega(app, &a);
+    Library    lib  = fixbuild(app, &a);
+    Filter     none = {};
+    Arena      tmp  = carve(&a, 1<<20);
+    Scan       s    = scanfolder(os, &a, tmp, &lib, &none, "/lib");
+    ViewFilter flt  = defaultfilter(&a);
+    Installs   ins  = {};
+    Marks      mk   = {};
+    mk.inst = &ins;
+    View v = computeview(&a, &lib, &s, &flt, &mk);
+
+    InstallAsk ask = {};
+    ask.game    = 0;
+    ask.set     = -1;
+    ask.root    = "C:/Temp/GOG Games";
+    ask.datadir = "C:/Data/magog";
+    ask.tempdir = "C:/Temp";
+    InstallPlan p = planinstall(&a, &v, &ask);
+    expect(t, "plan.game", tplanstr(&a, &p),
+        "game Omega: The Return\xe2\x84\xa2 > C:/Temp/GOG Games/Omega - The Return /LANG=english 2p 300b; "
+        "dlc Omega Bonus > C:/Temp/GOG Games/Omega - The Return /LANG=english 1p 20b"
+        " | 1 DLC isn't downloaded, and won't be installed.");
+    expect(t, "plan.game.target", p.target, "C:/Temp/GOG Games/Omega - The Return");
+    expect(t, "plan.game.exe", p.steps[0].exe, "/lib/omega/setup_omega.exe");
+
+    // German preferred, but not downloaded: English
+    Str de[] = {"Deutsch"};
+    ask.langs = {de, 1, 1};
+    p = planinstall(&a, &v, &ask);
+    expect(t, "plan.game.lang", p.steps[0].lang, "English");
+    ask.langs = {};
+
+    // Psi: nothing downloaded
+    ask.game = 1;
+    p = planinstall(&a, &v, &ask);
+    expect(t, "plan.notdownloaded", tplanstr(&a, &p),
+           "refused: no Windows installer of it is wholly downloaded");
+    ask.game = 0;
+
+    // One set by itself
+    struct { Str file, want; } sets[] = {
+        {"omega_classic.exe",
+         "extra Omega Classic > C:/Temp/GOG Games/Omega Classic 1p 30b"
+         " | An extra runs only if it's an Inno Setup installer, and what it registers is found afterwards."},
+        {"omega_manual.pdf",      "refused: it isn't an installer"},
+        {"patch_omega.exe",       "refused: magog doesn't install patches: install the game's current installer"},
+        {"setup_omega_de.exe",    "refused: it isn't wholly downloaded"},
+        {"setup_omega.exe",
+         "game Omega: The Return\xe2\x84\xa2 > C:/Temp/GOG Games/Omega - The Return /LANG=english 2p 300b"},
+        {"setup_omega_bonus.exe", "refused: Omega: The Return\xe2\x84\xa2 isn't installed"},
+    };
+    for (iz i = 0; i < countof(sets); i++) {
+        ask.set = tsetof(&lib, sets[i].file);
+        p = planinstall(&a, &v, &ask);
+        expect(t, concat(&a, "plan.set ", sets[i].file), tplanstr(&a, &p), sets[i].want);
+    }
+    ask.set = -1;
+
+    // Where it goes
+    ask.root = "Games";
+    p = planinstall(&a, &v, &ask);
+    expect(t, "plan.root.relative", tplanstr(&a, &p),
+           "refused: the install folder isn't a full path with a drive");
+    #if MAGOG_DEVGUARD
+    ask.root = "D:/Games";
+    p = planinstall(&a, &v, &ask);
+    expect(t, "plan.root.guard", tplanstr(&a, &p),
+           "refused: a development build installs only under C:\\Temp");
+    #endif
+    ask.root = "C:/Temp/GOG Games";
+
+    // Registered already: offline, Galaxy's, Galaxy's leftover, gone
+    struct { i32 kind; b32 present; Str want; } regs[] = {
+        {INST_OFFLINE, 1, "refused: it's already installed in C:\\Temp\\GOG Games\\Om"},
+        {INST_GALAXY,  1, "refused: Galaxy installed it: magog only plays it"},
+        {INST_GALAXY,  0, "refused: Galaxy still registers it, though its folder is gone; "
+                          "uninstall it in Galaxy first"},
+        {INST_OFFLINE, 0, "game Omega"},
+    };
+    for (iz i = 0; i < countof(regs); i++) {
+        Install in = {};
+        in.id      = 1;
+        in.kind    = regs[i].kind;
+        in.present = regs[i].present;
+        in.path    = "C:/Temp/GOG Games/Om";
+        in.ver     = "1";
+        ins.list   = {&in, 1, 1};
+        p = planinstall(&a, &v, &ask);
+        Str got = tplanstr(&a, &p);
+        got = takehead(got, got.len<regs[i].want.len ? got.len : regs[i].want.len);
+        expect(t, concat(&a, "plan.registered ", istr(&a, i)), got, regs[i].want);
+    }
+    expect(t, "plan.registered.gone", p.notes[0],
+           "Its registration, whose folder is gone, is replaced.");
+
+    // A DLC into its installed game's folder
+    Install in = {};
+    in.id      = 1;
+    in.kind    = INST_OFFLINE;
+    in.present = 1;
+    in.path    = "C:/Temp/Elsewhere/Omega";
+    ins.list   = {&in, 1, 1};
+    ask.set = tsetof(&lib, "setup_omega_bonus.exe");
+    p = planinstall(&a, &v, &ask);
+    expect(t, "plan.dlc", tplanstr(&a, &p),
+           "dlc Omega Bonus > C:/Temp/Elsewhere/Omega /LANG=english 1p 20b");
+    in.kind = INST_GALAXY;
+    p = planinstall(&a, &v, &ask);
+    expect(t, "plan.dlc.galaxy", tplanstr(&a, &p),
+           "refused: Omega: The Return\xe2\x84\xa2 was installed by Galaxy: install its DLC there");
+}
+
+// Plays the installers: each registers as GOG's would.
+struct TiHook {
+    App *app;
+    i32  registers;  // spawns that register, from the first
+};
+
+static void tihook(Os *os, i32 event, iz n)
+{
+    TiHook *h = (TiHook *)os->hookctx;
+    if (event!=HOOK_SPAWN || n>=h->registers) {
+        return;
+    }
+    Arena a   = carve(&os->mem, 1<<12);  // apart: the registry keeps its own
+    Str   dir = "C:\\Temp\\GOG Games\\Omega - The Return";
+    vmkdir(os, "C:/Temp/GOG Games/Omega - The Return");
+    if (n == 0) {
+        treg(os, a, "1", "path", dir);
+        treg(os, a, "1", "gameName", "Omega: The Return");
+        treg(os, a, "1", "ver", "2");
+        treg(os, a, "1", "INSTALLDATE", "2026-12-03 10:00:00");
+    } else {
+        treg(os, a, "2001", "path", dir);
+        treg(os, a, "2001", "gameName", "Omega Bonus");
+        treg(os, a, "2001", "ver", "2");
+        treg(os, a, "2001", "dependsOn", "1");
+    }
+}
+
+static Str tsteps(Arena *a, InstallTask *t)
+{
+    Buf b(a);
+    for (iz i = 0; i < t->plan.steps.len; i++) {
+        InstallStep *s = t->plan.steps.data + i;
+        print(&b, i ? Str{"; "} : Str{});
+        print(&b, stepword(s->status));
+        if (s->note.len) {
+            print(&b, " (");
+            print(&b, s->note);
+            print(&b, ")");
+        }
+    }
+    return finish(&b);
+}
+
+static InstallTask *tistart(Arena *a, Engine *e, Fs *fs, Snapshot *lib, b32 busy)
+{
+    ViewFilter flt = defaultfilter(a);
+    Marks      mk  = {};
+    mk.verified = loadverified(e->app, a);  // as the window and the CLI have them
+    InstallAsk ask = {};
+    ask.set     = -1;
+    ask.root    = "C:/Temp/GOG Games";
+    ask.datadir = e->app->datadir;
+    ask.tempdir = "C:/Temp";
+    InstallTask *t = startinstall(e, a, fs, {}, &flt, &mk, lib, ask, busy, 1);
+    t->canlog = 1;
+    while (t->stage<IN_READY && enginepump(e, 0)) {
+        installstep(t);
+    }
+    return t;
+}
+
+static void tirun(Engine *e, InstallTask *t)
+{
+    installgo(t);
+    while (t->stage != IN_DONE) {
+        installstep(t);
+        if (t->stage != IN_DONE) {
+            enginepump(e, 0);
+        }
+    }
+}
+
+static void test_installtask(Test *t)
+{
+    Arena a   = t->perm;
+    App  *app = newapp(&a);
+    Os   *os  = app->os;
+    tomega(app, &a);
+    Fs  *fs = fixfs(app, &a);
+    i32  counts[POOL_COUNT] = {};
+    counts[POOL_DISK] = 1;
+    counts[POOL_AUX]  = 1;
+    counts[POOL_BULK] = 1;
+    counts[POOL_PROC] = 1;
+    Engine *e = newengine(app, counts, 0);
+    JobSpec lj = {};
+    lj.kind = JOB_LIBRARY;
+    lj.n[0] = I64MAX;
+    Snapshot *lib = runone(e, &a, POOL_AUX, lj).snap;
+
+    // The parts are verified first, and recorded
+    InstallTask *it = tistart(&a, e, fs, lib, 0);
+    expect(t, "installtask.ready", istr(&a, it->stage), istr(&a, IN_READY));
+    expect(t, "installtask.plan", tplanstr(&a, &it->plan),
+        "game Omega: The Return\xe2\x84\xa2 > C:/Temp/GOG Games/Omega - The Return /LANG=english 2p 300b; "
+        "dlc Omega Bonus > C:/Temp/GOG Games/Omega - The Return /LANG=english 1p 20b"
+        " | 1 DLC isn't downloaded, and won't be installed.");
+    expect(t, "installtask.verified", istr(&a, it->nunverified), "3");
+    Str vlog = os_read(os, &a, "/data/verify.log", 1<<20);
+    expect(t, "installtask.records", istr(&a, vlog.len>0 && find(vlog, "setup_omega_bonus.exe")>0), "1");
+
+    // Both run, and both register
+    TiHook h = {};
+    h.app       = app;
+    h.registers = 2;
+    os->hook    = tihook;
+    os->hookctx = &h;
+    os->spawncode[0] = -1073740771;  // the crash after a good install
+    tirun(e, it);
+    expect(t, "installtask.done", tsteps(&a, it), "installed; installed");
+    expect(t, "installtask.regid", istr(&a, it->plan.steps[1].regid), "2001");
+    Str spawns = vspawns(os);
+    expect(t, "installtask.spawn0", cut(spawns, '|').head, "/lib/omega/setup_omega.exe");
+    Str want = "|/SP- /SILENT /SUPPRESSMSGBOXES /NORESTART /NOCLOSEAPPLICATIONS "
+               "/DIR=\"C:\\Temp\\GOG Games\\Omega - The Return\" /LANG=english /LOG=\"\\data\\logs\\omega-";
+    expect(t, "installtask.args0", istr(&a, find(spawns, want)), "26");
+    expect(t, "installtask.target", istr(&a, find(spawns, ".log\"|C:/Temp|C:/Temp/GOG Games/Omega - The Return\n")>0), "1");
+    expect(t, "installtask.logs", istr(&a, os_stat(os, a, "/data/logs").isdir), "1");
+
+    // Now installed: refused
+    InstallTask *again = tistart(&a, e, fs, lib, 0);
+    expect(t, "installtask.again", again->plan.refuse,
+           "it's already installed in C:\\Temp\\GOG Games\\Omega - The Return");
+    installcancel(again);
+
+    // Gone again, but the folder isn't empty; and the queue busy
+    vregdel(os, "SOFTWARE\\GOG.com\\Games\\1");
+    vregdel(os, "SOFTWARE\\GOG.com\\Games\\2001");
+    vput(os, "C:/Temp/GOG Games/Omega - The Return/save.dat", "x");
+    again = tistart(&a, e, fs, lib, 0);
+    expect(t, "installtask.notempty", again->plan.refuse,
+           "C:\\Temp\\GOG Games\\Omega - The Return is already there, and not empty");
+    installcancel(again);
+    again = tistart(&a, e, fs, lib, 1);
+    expect(t, "installtask.busy", again->plan.refuse,
+           "the queue has unfinished downloads of this game");
+    installcancel(again);
+
+    // Declined: the DLC is skipped; and verified already, nothing again
+    Str save = "C:/Temp/GOG Games/Omega - The Return/save.dat";
+    os_remove(os, a, save, os_fileid(os, a, save));
+    h.registers = 0;
+    os->spawncode[2] = 2;
+    InstallTask *no = tistart(&a, e, fs, lib, 0);
+    expect(t, "installtask.noverify", istr(&a, no->nunverified), "0");
+    tirun(e, no);
+    expect(t, "installtask.declined", tsteps(&a, no),
+           "cancelled (cancelled, or consent declined); skipped");
+
+    os->hook = 0;
+    release(lib);
+    enginequit(e);
+    expect(t, "installtask.regions", istr(&a, app->regions), "0");
 }

@@ -97,6 +97,14 @@ static b32 makedatadir(App *app, Arena scratch)
     return app->datadir.len && os_mkdirs(app->os, scratch, app->datadir);
 }
 
+// The data folder's logs folder, made if need be (installers' logs), or
+// null if it can't be.
+static Str makelogsdir(App *app, Arena *a)
+{
+    Str dir = concat(a, app->datadir, "/logs");
+    return indatadir(app, dir) && os_mkdirs(app->os, *a, dir) ? dir : Str{};
+}
+
 // What every App needs before its first request.
 static void appinit(App *app, Arena *perm)
 {
@@ -322,6 +330,8 @@ struct Config {
     Slice<RunChoice> run;     // by game, one each
     i32              parallel; // downloads at once, 1 to 6, or 0: the default
     b32              names;   // syncs name every file (the Old view's index)
+    Str              installdir;  // where Install puts games, or null: the
+                                  //   default (install.cpp's installroot)
     Str              err;     // why it couldn't be read, null if it could
 };
 
@@ -389,6 +399,7 @@ static Config parseconfig(Arena *perm, Str src)
     i64 par = jsonint(jsonget(doc.root, "parallel"), 0);
     r.parallel = par>=1 && par<=6 ? (i32)par : 0;  // 6: XFER_MAX, checked there
     r.names    = jsonbool(jsonget(doc.root, "names"), 0);
+    r.installdir = jsonstr(jsonget(doc.root, "installdir"));  // checked where used
     for (Json *e = jsonget(doc.root, "ignore")->child; e; e = e->next) {
         Str k = jsonstr(e);
         if (k.len) {
@@ -478,6 +489,9 @@ static Str renderconfig(Arena *a, Config c)
     if (c.names) {
         putkey(&w, "names");
         putbool(&w, 1);
+    }
+    if (c.installdir.len) {
+        putstrkey(&w, "installdir", c.installdir);
     }
     if (c.ignore.len) {
         putkey(&w, "ignore");

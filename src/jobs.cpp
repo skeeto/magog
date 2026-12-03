@@ -51,10 +51,11 @@ enum : i32 {
                    //   line; not ok if one was refused
     JOB_INSTALLS,  // the games installed (installs.cpp), as a snapshot
     JOB_INSTALL,   // s[0] a program, s[1] its arguments, s[2] the folder
-                   //   it runs in, s[3] the folder it changes: run it
-                   //   and wait for it and all it starts; status
-                   //   OUT_EXITED with n[0] the exit code, OUT_DETACHED
-                   //   if the job was stopped first, or OUT_FAILED (err)
+                   //   it runs in, s[3] the folder it changes, n[1] 1
+                   //   if it must be Inno Setup's: run it and wait for
+                   //   it and all it starts; status OUT_EXITED with n[0]
+                   //   the exit code, OUT_DETACHED if the job was
+                   //   stopped first, or OUT_FAILED (err)
 };
 
 enum : i32 {
@@ -462,10 +463,23 @@ static void jobinstalls(Worker *w, Arena *a, JobSpec *j, JobOut *o)
 // a stop, quitting included, only stops the watching. An installer's
 // exit code says little (GOG's setups crash after a good install), so
 // the caller judges by the registration.
+// Whether a program is an Inno Setup installer: its loader's offset
+// table (Inno 5.1.5 and later) early in the file.
+static b32 innosetup(Os *os, Arena scratch, Str path)
+{
+    Str head = os_readat(os, &scratch, path, 0, 1<<20);
+    return find(head, "rDlPtS")>=0 && find(head, "Inno Setup Setup Data")>=0;
+}
+
 static void jobinstall(Worker *w, Arena *a, JobSpec *j, JobOut *o)
 {
-    Os  *os = w->e->app->os;
-    Proc p  = os_spawn(os, *a, j->s[0], j->s[1], j->s[2], j->s[3]);
+    Os *os = w->e->app->os;
+    if (j->n[1] && !innosetup(os, *a, j->s[0])) {
+        o->status = OUT_FAILED;
+        o->err    = "it isn't an Inno Setup installer";
+        return;
+    }
+    Proc p = os_spawn(os, *a, j->s[0], j->s[1], j->s[2], j->s[3]);
     if (!p.ok) {
         o->status = OUT_FAILED;
         o->err    = "the program could not be started";

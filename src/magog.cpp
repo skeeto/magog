@@ -554,6 +554,7 @@ struct App {
 #include "view.cpp"
 #include "queue.cpp"
 #include "trash.cpp"
+#include "install.cpp"
 #include "sched.cpp"
 #include "place.cpp"
 
