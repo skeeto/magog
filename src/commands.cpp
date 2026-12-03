@@ -2015,10 +2015,15 @@ static i32 runplan(App *app, Arena scratch, Session *s, Opts *o, u8 mode, i32 gi
             installcancel(t);
         }
         installstep(t);
-        if (t->stage!=IN_DONE && t->next!=seen && t->next<p->steps.len) {
-            seen = (i32)t->next;
+        i32 now = (i32)t->next*2 + (t->next<p->steps.len && p->steps[t->next].window);
+        if (t->stage!=IN_DONE && now!=seen && t->next<p->steps.len) {
+            seen = now;
             print(out, "    running ");
             print(out, p->steps[t->next].title);
+            if (p->steps[t->next].window) {
+                print(out, " in its window: accept GOG's license there, keep the "
+                           "folder it shows, and click Install");
+            }
             putbyte(out, '\n');
             flush(out);
         }
@@ -2055,25 +2060,6 @@ static i32 runplan(App *app, Arena scratch, Session *s, Opts *o, u8 mode, i32 gi
         print(out, "    its folder stays: ");
         print(out, shownpath(&scratch, p->left));
         putbyte(out, '\n');
-    }
-    WindowRetry w = windowretry(t);
-    if (w.ok && w.mode==PLAN_INSTALL && w.set==set) {
-        Str go = again;  // the same, with its --dir
-        go.len -= endswith(go, " --yes") ? 6 : 0;
-        print(out, "    to install with its window: ");
-        print(out, go);
-        print(out, " --window --yes\n");
-    } else if (w.ok && w.mode==PLAN_INSTALL) {
-        FileSet *ws = &lib->sets[w.set];  // a DLC or extra alone
-        print(out, "    to install it with its window: magog install \"");
-        print(out, lib->files[lib->members[ws->member]].filename);
-        print(out, "\" --window --yes\n");
-    } else if (w.ok) {
-        print(out, "    to ");
-        print(out, w.mode==PLAN_UPGRADE ? Str("upgrade") : Str("reinstall"));
-        print(out, " it with its window: magog upgrade ");
-        print(out, lib->games[gi].slug);
-        print(out, " --window --yes\n");
     }
     return r;
 }

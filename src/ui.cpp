@@ -4842,6 +4842,18 @@ static void uiinstall(Gui *g)
             ImGui::CloseCurrentPopup();
         }
         ImGui::SetItemDefaultFocus();
+        if (t->stage == IN_VERIFY) {
+            ImGui::SameLine();
+            ImGui::BeginDisabled(t->vskip);
+            if (ImGui::Button("Skip verifying")) {
+                installskipverify(t);
+            }
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip("Go on to the plan without comparing the rest "
+                                  "with GOG's checksums");
+            }
+        }
         ImGui::EndPopup();
         return;
     }
@@ -4901,6 +4913,10 @@ static void uiinstall(Gui *g)
                                 "then GOG's uninstaller about saved games")
                      : up ? Str("installing over it: Windows may be asking for consent")
                           : Str("installing: Windows may be asking for consent");
+            if (st->window) {
+                now = "in its window: accept GOG's license there, keep the folder "
+                      "it shows, and click Install";
+            }
             Str what = st->status==IS_READY && t->stage==IN_RUN && i==t->next
                      ? now
                      : st->note.len ? st->note : stepword(st->status, mode);
@@ -4944,7 +4960,8 @@ static void uiinstall(Gui *g)
         textcolor(t->ask.window
                   ? Str("  \xe2\x80\xa2 Each makes its shortcuts as it would by default: "
                         "on the desktop and in the Start menu.")
-                  : Str("  \xe2\x80\xa2 Each shows only its progress window, and makes its shortcuts "
+                  : Str("  \xe2\x80\xa2 Each shows only its progress window, but GOG's older "
+                        "ones show theirs, for their license. Each makes its shortcuts "
                         "as it would by default: on the desktop and in the Start menu."),
                   g->pal->dim);
         textcolor("  \xe2\x80\xa2 GOG's installers tell Galaxy, if it's installed, about the game.",
@@ -5004,42 +5021,9 @@ static void uiinstall(Gui *g)
             t->cancel = 1;
         }
         ImGui::EndDisabled();
-    } else {
-        // An older setup stopped at its license page: again, with its
-        // window (windowretry says which)
-        WindowRetry w = windowretry(t);
-        if (w.ok) {
-            g->setup = 0;  // finished: not "another install"
-            w.ok     = !installwhy(g).len;
-            g->setup = t;
-        }
-        b32 close = ImGui::Button("Close");
-        if (w.ok) {
-            ImGui::SameLine();
-            Str what = {};  // a DLC or extra alone: its title
-            for (iz i = 0; w.set!=t->ask.set && i < p->steps.len; i++) {
-                what = p->steps[i].set==w.set ? p->steps[i].title : what;
-            }
-            Buf l(&a, 128);
-            print(&l, ICON_PACKAGE "  ");
-            print(&l, modeword(w.mode, MW_DO, 1));
-            print(&l, what.len ? Str(" ") : Str(""));
-            print(&l, what);
-            print(&l, " with its window\xe2\x80\xa6");
-            if (primarybutton(g, z(g, finish(&l)), 1)) {
-                i32 game = t->ask.game;
-                g->setupdlg = 0;
-                g->setup    = 0;  // its results, read: its memory goes again
-                ImGui::CloseCurrentPopup();
-                ImGui::EndPopup();
-                openinstall(g, game, w.set, w.mode, 1);
-                return;
-            }
-        }
-        if (close) {
-            g->setupdlg = 0;
-            ImGui::CloseCurrentPopup();
-        }
+    } else if (ImGui::Button("Close")) {
+        g->setupdlg = 0;
+        ImGui::CloseCurrentPopup();
     }
     ImGui::EndPopup();
 }

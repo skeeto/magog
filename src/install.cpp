@@ -59,6 +59,9 @@ struct InstallStep {
     i64 code;     // its exit code, when it ran
     i64 regid;    // the registration it made, or 0; that it removes
     Str note;     // why it failed, or what it registered as
+    b32 window;   // a setup run with its window, for GOG's license
+    b32 stopped;  // a setup that stopped, unattended, at its license
+                  //   page: it goes again with its window
 };
 
 struct InstallPlan {
@@ -72,10 +75,6 @@ struct InstallPlan {
     Slice<Str> notes;   // what the dialog and the CLI say besides
     Str        warn;    //   and a warning, or null
     Str        left;    // a folder an uninstall left behind, once run
-    b32        wantwindow;  // a setup stopped, unattended, at its license
-                            //   page: it may go with its window
-    i32        wantset;     //   the first that did, its set
-    b32        wantgame;    //   and whether it was the game's
 };
 
 // What to install, and where; or what to uninstall.
@@ -91,8 +90,8 @@ struct InstallAsk {
     Str        tempdir;  // development builds install only below it
     Slice<Str> keep;     // folders an uninstall's never holds, nor is
                          //   in: every library, the token folder
-    b32        window;   // setups show their windows, for one that
-                         //   won't run unattended (wantwindow)
+    b32        window;   // setups show their windows from the start
+                         //   (else only one that stops unattended)
 };
 
 static Str const INSTALL_ROOT = "C:/GOG Games";  // GOG's own default
@@ -917,6 +916,7 @@ struct InstallTask {
     i64         vdone;     //   its progress
     i64         vtotal;
     i32         nunverified;  // parts no record vouches for
+    b32         vskip;     // the rest of verifying, skipped: on to the plan
     Str         fail;      // why it ended before the plan, or null
     iz          next;      // the step to run next, or running
     b32         cancel;
@@ -1171,6 +1171,15 @@ static void verifyfeed(InstallTask *t)
     if (t->cancel) {
         installfinish(t, {});
         return;
+    } else if (t->vskip && t->nextv<t->verify.len) {
+        iz n = t->verify.len - t->nextv;
+        Buf b(t->perm);
+        print(&b, (i64)n);
+        print(&b, n==1 ? Str(" part wasn't") : Str(" parts weren't"));
+        print(&b, " verified against GOG's checksums: skipped.");
+        note(t->perm, &t->plan, finish(&b));
+        t->stage = IN_READY;
+        return;
     } else if (t->nextv >= t->verify.len) {
         t->stage = IN_READY;
         return;
@@ -1184,6 +1193,21 @@ static void verifyfeed(InstallTask *t)
     t->vjob   = enqueue(t->t.e, &t->t, POOL_BULK, spec);  // else again next step
     t->vdone  = 0;
     t->vtotal = t->view.lib->files[fi].bytes;
+}
+
+// A setup that stopped, unattended, at its license page, ready to go
+// again with its window, into a log of its own.
+static void windowstep(InstallTask *t, InstallStep *st)
+{
+    Str log = st->log;
+    log.len -= endswith(log, ".log") ? 4 : 0;
+    st->log     = concat(t->perm, log, "-window.log");
+    st->args    = setupargs(t->perm, st->dir, st->inno, st->log, 1);
+    st->window  = 1;
+    st->stopped = 0;
+    st->status  = IS_READY;
+    st->note    = {};
+    st->code    = 0;
 }
 
 // Whether a setup that ran unattended stopped at a page it wouldn't
@@ -1285,15 +1309,11 @@ static void judge(InstallTask *t, InstallStep *st, Installs *was, Installs *now)
     } else if (st->code==2 || st->code==5) {
         st->status = IS_CANCELLED;
         st->note   = st->code==2 ? Str{"cancelled, or consent declined"} : Str{"cancelled"};
-    } else if (!t->ask.window && stoppedsilent(t, st)) {
-        st->status = IS_FAILED;
-        st->note   = "it won't install unattended: GOG's older installers stop at "
-                     "their license page";
-        if (!t->plan.wantwindow) {
-            t->plan.wantset  = st->set;
-            t->plan.wantgame = st->kind == STEP_GAME;
-        }
-        t->plan.wantwindow = 1;
+    } else if (!st->window && stoppedsilent(t, st)) {
+        st->status  = IS_FAILED;  // unless it goes again (windowstep)
+        st->stopped = 1;
+        st->note    = "it won't install unattended: GOG's older installers stop at "
+                      "their license page";
     } else if (t->plan.mode != PLAN_INSTALL) {
         st->status = IS_FAILED;
         st->note   = concat(a, "its registration didn't change; the installer exited with ",
@@ -1407,7 +1427,7 @@ static void installfeed(InstallTask *t)
         print(&b, st->ver.len ? st->ver : Str{"1.0"});
         spec.s[1] = finish(&b);
         spec.s[2] = st->log;  // an older setup's stop, played, goes there
-        spec.n[3] = t->ask.window;
+        spec.n[3] = st->window;
         spec.n[0] = st->regid>0 ? st->regid  // over its registration
                   : st->kind==STEP_GAME ? id : id + 10000*(st->kind==STEP_DLC ? 1 : 2) +
                     (st->product - t->view.lib->games[t->plan.game].product);
@@ -1485,7 +1505,11 @@ static void installdone(Task *task, JobDone *d)
             judge(t, st, &t->inst->inst, &o->snap->inst);
             release(t->inst);
             t->inst = o->snap;
-            if (st->status == IS_DONE) {
+            if (st->stopped && !st->window && !t->cancel) {
+                windowstep(t, st);  // the same step, again
+                installfeed(t);
+                break;
+            } else if (st->status == IS_DONE) {
                 t->ndone++;
             } else {
                 t->nfailed += st->status == IS_FAILED;
@@ -1500,7 +1524,10 @@ static void installdone(Task *task, JobDone *d)
 
     case JOB_VERIFY: {
         t->vjob = 0;
-        if (o->status != OUT_VERIFIED) {
+        if (o->stopped && t->vskip && !t->cancel) {
+            verifyfeed(t);  // skipped: on to the plan
+            return;
+        } else if (o->status != OUT_VERIFIED) {
             installfinish(t, o->stopped ? Str{} : concat(t->perm, "a part couldn't be verified: ", o->err));
             return;
         }
@@ -1647,42 +1674,16 @@ static b32 installlogs(InstallTask *t, Str logs)
         putbyte(&b, '-');
         print(&b, (i64)i+1);
         print(&b, ".log");
-        st->log  = finish(&b);
-        st->args = t->plan.mode==PLAN_UNINSTALL
-                 ? uninstargs(t->perm, st->log)
-                 : setupargs(t->perm, st->dir, st->inno, st->log, t->ask.window);
+        st->log    = finish(&b);
+        st->window = t->plan.mode!=PLAN_UNINSTALL && t->ask.window;
+        st->args   = t->plan.mode==PLAN_UNINSTALL
+                   ? uninstargs(t->perm, st->log)
+                   : setupargs(t->perm, st->dir, st->inno, st->log, st->window);
         if (!innopathok(st->log)) {
             return 0;
         }
     }
     return 1;
-}
-
-struct WindowRetry {
-    u8  mode;
-    i32 set;  // as InstallAsk's
-    b32 ok;
-};
-
-// The ask that goes again with its windows after a setup stopped at its
-// license page: the same, if it was the game's (nothing of it ran); for
-// a DLC or extra of an install, that one alone (the game's installed
-// now). An upgrade's DLC has none: its own install would be refused.
-static WindowRetry windowretry(InstallTask *t)
-{
-    WindowRetry r = {};
-    if (t->stage!=IN_DONE || !t->plan.wantwindow || t->ask.window) {
-        return r;
-    } else if (t->plan.wantgame) {
-        r.mode = t->ask.mode;
-        r.set  = t->ask.set;
-        r.ok   = 1;
-    } else if (t->ask.mode==PLAN_INSTALL && t->plan.wantset>=0) {
-        r.mode = PLAN_INSTALL;
-        r.set  = t->plan.wantset;
-        r.ok   = 1;
-    }
-    return r;
 }
 
 // Go ahead: each step's log in the data folder's logs, then the steps.
@@ -1707,6 +1708,21 @@ static b32 installgo(InstallTask *t)
         installfeed(t);
     }
     return 1;
+}
+
+// Skip the rest of verifying, the part in hand included: on to the
+// plan, which says how many parts weren't verified.
+static void installskipverify(InstallTask *t)
+{
+    if (t->stage!=IN_VERIFY || t->cancel || t->vskip) {
+        return;
+    }
+    t->vskip = 1;
+    if (t->vjob) {
+        stopjob(t->t.e, t->vjob, STOP_USER);  // its stopped outcome goes on
+    } else {
+        verifyfeed(t);
+    }
 }
 
 // Stop: before the plan runs nothing changes; while it runs, the

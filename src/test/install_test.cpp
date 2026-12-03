@@ -576,8 +576,9 @@ static void tihook(Os *os, i32 event, iz n)
     }
 }
 
-// Plays an older GOG setup run unattended: it stops at its license
-// page, and logs so where its /LOG says.
+// Plays an older GOG setup: run unattended (/SILENT) it stops at its
+// license page and logs so where its /LOG says; with its window it
+// registers, as tihook's do.
 static void tstophook(Os *os, i32 event, iz)
 {
     if (event != HOOK_SPAWN) {
@@ -589,7 +590,19 @@ static void tstophook(Os *os, i32 event, iz)
     for (; i>0 && line[i-1]!='\n'; i--) {}
     Cut   at   = cut(cuthead(line, i), '|');
     Str   args = cut(at.tail, '|').head;
-    iz    j    = find(args, "/LOG=\"");
+    if (find(args, "/SILENT") < 0) {
+        Str dir = "C:\\Temp\\GOG Games\\Omega - The Return";
+        Str id  = find(at.head, "bonus")>=0 ? Str("2001") : Str("1");
+        treg(os, a, id, "path", dir);
+        treg(os, a, id, "gameName", id=="1" ? Str("Omega: The Return") : Str("Omega Bonus"));
+        treg(os, a, id, "ver", "2");
+        treg(os, a, id, "INSTALLDATE", "2026-12-03 11:00:00");
+        if (id == "2001") {
+            treg(os, a, id, "dependsOn", "1");
+        }
+        return;
+    }
+    iz j = find(args, "/LOG=\"");
     if (j < 0) {
         return;
     }
@@ -725,47 +738,36 @@ static void test_installtask(Test *t)
     expect(t, "installtask.declined", tsteps(&a, no),
            "cancelled (cancelled, or consent declined); skipped");
 
-    // An older setup stops at its license page, unattended: it may go
-    // with its window, which shows (no /SILENT), and isn't told so again
+    // An older setup stops at its license page, unattended: each goes
+    // again at once with its window (no /SILENT), into a log of its own
     vspawns(os);
     os->hook    = tstophook;
     os->hookctx = 0;
-    os->spawncode[3] = 1;
-    os->spawncode[4] = 1;
+    os->spawncode[3] = 1;  // the game's, stopped
+    os->spawncode[5] = 1;  // the DLC's
     InstallTask *st = tistart(&a, e, fs, lib, 0);
     tirun(e, st);
-    expect(t, "installtask.stopped", tsteps(&a, st),
-           "FAILED (it won't install unattended: GOG's older installers stop at "
-           "their license page); skipped");
-    expect(t, "installtask.wantwindow", istr(&a, st->plan.wantwindow), "1");
-    vspawns(os);
+    expect(t, "installtask.window", tsteps(&a, st), "installed; installed");
+    expect(t, "installtask.window.spawns", istr(&a, os->spawns), "7");
+    Str sp = vspawns(os);
+    expect(t, "installtask.window.args", istr(&a, find(sp,
+           "|/SP- /NORESTART /NOCLOSEAPPLICATIONS /DIR=\"C:\\Temp\\GOG Games\\Omega")>0), "1");
+    expect(t, "installtask.window.log", istr(&a, endswith(st->plan.steps[0].log, "-1-window.log") &&
+           st->plan.steps[1].window), "1");
+
+    // Asked with its window: no /SILENT from the start, so nothing stops
+    vregdel(os, "SOFTWARE\\GOG.com\\Games\\1");
+    vregdel(os, "SOFTWARE\\GOG.com\\Games\\2001");
     InstallTask *wt = tistart(&a, e, fs, lib, 0, 1);
     expect(t, "installtask.window.note", istr(&a, find(tplanstr(&a, &wt->plan),
            "Each installer shows its window")>0), "1");
     tirun(e, wt);
-    expect(t, "installtask.window", tsteps(&a, wt),
-           "FAILED (not registered; the installer exited with 1); skipped");
-    expect(t, "installtask.window.want", istr(&a, wt->plan.wantwindow), "0");
-    expect(t, "installtask.window.args", istr(&a, find(vspawns(os),
-           "|/SP- /NORESTART /NOCLOSEAPPLICATIONS /DIR=\"C:\\Temp\\GOG Games\\Omega")>0), "1");
-
-    // Which goes again with its window: the same, if the game's stopped;
-    // a DLC alone, if it stopped after the game installed; else none
-    WindowRetry wr = windowretry(st);
-    expect(t, "windowretry.game", concat(&a, istr(&a, wr.ok), concat(&a, " ",
-           istr(&a, wr.set))), "1 -1");
-    expect(t, "windowretry.windowed", istr(&a, windowretry(wt).ok), "0");
-    st->plan.wantgame = 0;
-    st->plan.wantset  = 7;
-    wr = windowretry(st);
-    expect(t, "windowretry.dlc", concat(&a, istr(&a, wr.ok), concat(&a, " ",
-           istr(&a, wr.set))), "1 7");
-    st->ask.mode = PLAN_UPGRADE;
-    expect(t, "windowretry.updlc", istr(&a, windowretry(st).ok), "0");
-    st->plan.wantgame = 1;
-    wr = windowretry(st);
-    expect(t, "windowretry.upgame", concat(&a, istr(&a, wr.ok), concat(&a, " ",
-           istr(&a, wr.mode))), concat(&a, "1 ", istr(&a, PLAN_UPGRADE)));
+    expect(t, "installtask.windowed", tsteps(&a, wt), "installed; installed");
+    sp = vspawns(os);
+    expect(t, "installtask.windowed.spawns", istr(&a, os->spawns), "9");
+    expect(t, "installtask.windowed.silent", istr(&a, find(sp, "/SILENT")), "-1");
+    vregdel(os, "SOFTWARE\\GOG.com\\Games\\1");
+    vregdel(os, "SOFTWARE\\GOG.com\\Games\\2001");
     os->hook    = tihook;
     os->hookctx = &h;
 
@@ -792,6 +794,22 @@ static void test_installtask(Test *t)
     expect(t, "installtask.vcancel", istr(&a, vc->stage), istr(&a, IN_DONE));
     expect(t, "installtask.vcancel.fail", vc->fail, {});
     expect(t, "installtask.vcancel.left", istr(&a, vc->nextv), "0");
+
+    // Skipped while verifying: on to the plan, which says so
+    InstallTask *vs = startinstall(e, &a, fs, {}, &flt, &mk, lib, ask, 0, 1);
+    while (vs->stage<IN_VERIFY && enginepump(e, 0)) {
+        installstep(vs);
+    }
+    expect(t, "installtask.vskip.verifying", istr(&a, vs->stage), istr(&a, IN_VERIFY));
+    installskipverify(vs);
+    while (vs->stage<IN_READY && enginepump(e, 0)) {
+        installstep(vs);
+    }
+    expect(t, "installtask.vskip", istr(&a, vs->stage), istr(&a, IN_READY));
+    expect(t, "installtask.vskip.refuse", vs->plan.refuse, {});
+    expect(t, "installtask.vskip.note", istr(&a, find(tplanstr(&a, &vs->plan),
+           " verified against GOG's checksums: skipped.")>0), "1");
+    installcancel(vs);
 
     os->hook = 0;
     release(lib);
