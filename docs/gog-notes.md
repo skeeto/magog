@@ -204,3 +204,79 @@ offline installers are "ExtrasDownload" jobs.
   partials too.
 - **Opening a game's page** ran a CloudSavesBackup job, which made
   `<folder>/!Cloud Sync Backup/...` and deleted it again when empty.
+
+## Installers and uninstallers (experiments, 2026-12-03)
+
+Run with Ultima II's offline installer (Inno Setup 5.6.1, GOG's 2018
+script, 12 MB, `ultima_2`, id 1207662603) into `%TEMP%\magog-p0`, the
+way magog will run them: started suspended in a job object without
+kill-on-close, working directory `%TEMP%`, after
+`AllowSetForegroundWindow(ASFW_ANY)`. Command line:
+
+    setup.exe /SP- /SILENT /SUPPRESSMSGBOXES /NORESTART /NOCLOSEAPPLICATIONS /DIR="…" /LANG=english /LOG="…"
+    unins000.exe /SILENT /SUPPRESSMSGBOXES /NORESTART /LOG="…"
+
+- **Elevation stays in the job.** The stub (asInvoker) runs its `.tmp`,
+  which starts an elevated copy of the stub after UAC, which runs an
+  elevated `.tmp`. All of them, and everything they start (GOG's
+  `scriptinterpreter.exe`, `icacls`, GalaxyClient.exe), were in the job.
+  Only WerFault was outside it. Job ActiveProcesses reaching 0 is a
+  sound "done".
+- **The exit code comes through.** The outer stub exits with the
+  elevated `.tmp`'s code.
+- **Declining UAC** exits with code 2 ("cancelled") after about 1.7 s,
+  with no message box, and nothing is written.
+- **No wizard pages.** `/SILENT` skipped the welcome, EULA and folder
+  pages: only the progress window showed, and it came to the front.
+  `/LANG=english` was accepted. Nothing started at the end.
+- **Setup crashes at the very end, every time.** After "Installation
+  process succeeded" it notifies Galaxy, then the elevated `.tmp` dies
+  with an access violation (0xC0000005, reported as 0xC000041D), and
+  every stub exits with 0xC000041D (-1073740771). The same happened
+  without a job object, so it isn't magog's doing. The install itself is
+  complete and registered; only the crashed setup's `is-*.tmp` folder
+  in `%TEMP%` is left behind. So the exit code can't decide success:
+  the registration must.
+- **Shortcuts.** It made a desktop shortcut for all users
+  (`C:\Users\Public\Desktop`), a Start menu folder for all users with
+  Documents and Tools subfolders, and a "Launch …" shortcut in the
+  install folder. The uninstaller removes them.
+- **Galaxy is told.** When Galaxy is installed, setup runs
+  `GalaxyClient.exe /gameId=<id> /command=installed /path="<dir>"`
+  elevated. It de-elevates through GalaxyClientService and exits -31;
+  the de-elevated copy adds the game to Galaxy's database as an
+  "offline product", installation state offlineUnplayable, even with
+  Galaxy not running. The uninstaller sends `uninstallStart` and then
+  `uninstallComplete`, and Galaxy deletes the product again. A magog
+  install therefore writes to Galaxy's database by way of GOG's own
+  installer, and an uninstall undoes it.
+- **`/DIR` wins over the previous folder.** Installing again into
+  another folder made a second full copy and moved the registration
+  (`path`, `InstallLocation`) to it. The first copy was orphaned: its
+  files stayed, unregistered. Installing again into the registered
+  folder works in place.
+- **The uninstaller hands off and the job waits.** `unins000.exe`
+  starts an elevated copy of itself, which runs `%TEMP%\_iu<random>.tmp`.
+  Both stubs exit (code 0) about 1.5 s before the `_iu` copy finishes,
+  and Galaxy's second notice comes later still. The job covered all of
+  it. The `_iu*.tmp` file stays in `%TEMP%`.
+- **The uninstaller asks about saves, even with `/SUPPRESSMSGBOXES`.**
+  GOG's script shows its own box: "Do you want to keep all saved
+  games? (Selecting "No" will also delete the game installation
+  folder)". It waits for an answer.
+  - **No** deletes the whole folder, including files the installer
+    never shipped (a stand-in save in the root and one in
+    `__support\save` both went).
+  - **Yes** removes the registration, the shortcuts and most game files,
+    but leaves the folder with every file the installer didn't ship,
+    the save files it did ship (a changed `PLAYER` among them), and
+    whole subfolders (`DOSBOX`, `__redist`, `__support`).
+- **The registry.** Setup wrote the `GOG.com\Games\<id>` key (32-bit
+  view) with `ver` equal to the installer's version (`1.0 GOG v2`),
+  `installer_language` `english`, `lang_code` `en-US`, `exe`,
+  `workingDir` and `launchParam`, plus the `<id>_is1` uninstall key.
+  Uninstalling removed both.
+- **Files outside the folder.** GOG's support files go to
+  `C:\ProgramData\GOG.com\supportInstaller` (an older `uninstall.dll`
+  than the one there was skipped), and the uninstaller removed
+  `supportInstaller\<id>`.
