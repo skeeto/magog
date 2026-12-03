@@ -32,7 +32,7 @@ enum : i32 {
     PLACE_TITLE  = 30,    // the title bar's height, roughly
     PLACE_MINW   = 320,   // the smallest window a saved size makes
     PLACE_MINH   = 240,
-    PLACE_FIRSTW = 1700,  // the client area with nothing saved, at scale 1
+    PLACE_FIRSTW = 1140,  // the client area with nothing saved, at scale 1
     PLACE_FIRSTH = 900,
 };
 
