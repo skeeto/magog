@@ -513,7 +513,8 @@ struct InstallTask {
     b32         busy;      // the queue has unfinished downloads of the game
     b32         verifyfirst;  // verify before the plan is ready (not a dry run)
     b32         canlog;    // engine.lock is held: verify records are kept
-    Str         fakeinst;  // the fixture's registry.json, or null
+    Str         fakeinst;  // the fixture's registry.json, or null: installers
+                           //   are then only played (JOB_INSTALL's n[2])
     i32         stage;
     Snapshot   *lib;
     Snapshot   *scan;
@@ -729,6 +730,21 @@ static void installfeed(InstallTask *t)
     spec.s[2] = t->ask.tempdir;
     spec.s[3] = st->dir;
     spec.n[1] = st->kind == STEP_EXTRA;
+    if (t->fakeinst.len) {
+        // Registered as the fixture's are: a DLC under its game's id
+        i64 id   = t->view.lib->games[t->plan.game].id;
+        i64 base = st->kind==STEP_DLC ? id : 0;
+        Buf b(t->perm);
+        print(&b, base);
+        putbyte(&b, '|');
+        print(&b, st->kind==STEP_GAME ? t->plan.title : st->title);
+        putbyte(&b, '|');
+        print(&b, st->ver.len ? st->ver : Str{"1.0"});
+        spec.s[1] = finish(&b);
+        spec.n[0] = st->kind==STEP_GAME ? id : id + 10000*(st->kind==STEP_DLC ? 1 : 2) +
+                    (st->product - t->view.lib->games[t->plan.game].product);
+        spec.n[2] = 1;
+    }
     installsend(t, POOL_PROC, spec);
 }
 

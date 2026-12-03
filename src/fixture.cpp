@@ -512,6 +512,86 @@ static b32 fixinstalls(App *app, Arena a, Str dir)
     return 1;
 }
 
+// Play an installer for the window's tests under --fixture: register id
+// at target in the fixture's registry.json (replacing what it had), as
+// GOG's setup would, with an uninstaller and a .info, and a DLC's
+// dependsOn base. Only below the temporary folder. 0 on failure.
+static b32 fixinstall(App *app, Arena a, Str target, i64 id, i64 base, Str name, Str ver)
+{
+    Os *os  = app->os;
+    Str tmp = os_tempdir(os, &a);
+    if (!belowdir(target, tmp)) {
+        return 0;
+    }
+    Str     rpath = concat(&a, app->datadir, "/registry.json");
+    JsonDoc doc   = jsonparse(&a, os_read(os, &a, rpath, 1<<24));
+    Str     sid   = idkey(&a, id);
+    Str     gkey  = concat(&a, "SOFTWARE\\GOG.com\\Games\\", sid);
+    Str     ikey  = concat(&a, concat(&a,
+        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\", sid), "_is1");
+    Str     unins = concat(&a, target, base ? Str("/unins001.exe") : Str("/unins000.exe"));
+
+    Arena   ba = carve(&a, (iz)1<<20);  // the JSON grows apart from a
+    Buf     b(&ba);
+    JsonOut w = {&b};
+    putobject(&w);
+    for (Json *m = doc.root ? doc.root->child : 0; m; m = m->next) {
+        if (!equalfold(m->key, gkey) && !equalfold(m->key, ikey)) {
+            putkey(&w, m->key);
+            putjson(&w, m);
+        }
+    }
+    putkey(&w, gkey);
+    putobject(&w);
+    putstrkey(&w, "gameID", sid);
+    putstrkey(&w, "gameName", name);
+    putstrkey(&w, "path", fixwin(&a, target));
+    putstrkey(&w, "ver", ver);
+    putstrkey(&w, "installer_language", "english");
+    putstrkey(&w, "lang_code", "en-US");
+    putstrkey(&w, "INSTALLDATE", "2026-12-03 12:00:00");
+    putstrkey(&w, "uninstallCommand", fixwin(&a, unins));
+    if (base) {
+        putstrkey(&w, "dependsOn", idkey(&a, base));
+    }
+    putend(&w);
+    putkey(&w, ikey);
+    putobject(&w);
+    putstrkey(&w, "UninstallString", concat(&a, concat(&a, "\"", fixwin(&a, unins)), "\""));
+    putstrkey(&w, "InstallLocation", concat(&a, fixwin(&a, target), "\\"));
+    putstrkey(&w, "DisplayVersion", ver);
+    putintkey(&w, "EstimatedSize", 2048);
+    putend(&w);
+    putend(&w);
+    putbyte(&b, '\n');
+
+    Str exe  = concat(&a, fixslug(&a, name), ".exe");
+    Str info = concat(&a, concat(&a, concat(&a, target, "/goggame-"), sid), ".info");
+    Buf     ib(&a);
+    JsonOut iw = {&ib};
+    putobject(&iw);
+    putstrkey(&iw, "gameId", sid);
+    putstrkey(&iw, "name", name);
+    putkey(&iw, "playTasks");
+    putarray(&iw);
+    if (!base) {
+        putobject(&iw);
+        putstrkey(&iw, "category", "game");
+        putkey(&iw, "isPrimary");
+        putbool(&iw, 1);
+        putstrkey(&iw, "name", name);
+        putstrkey(&iw, "path", exe);
+        putstrkey(&iw, "type", "FileTask");
+        putend(&iw);
+    }
+    putend(&iw);
+    putend(&iw);
+    return fixwrite(os, a, info, 0, 0, finish(&ib)) &&
+           fixwrite(os, a, unins, 0, 0, {}) &&
+           (base || fixwrite(os, a, concat(&a, concat(&a, target, "/"), exe), 0, 0, {})) &&
+           savefile(app, a, rpath, finish(&b));
+}
+
 static i32 cmdfixture(App *app, Arena a, Slice<Str> args)
 {
     if (args.len != 3) {

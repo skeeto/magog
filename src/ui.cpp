@@ -6,8 +6,6 @@
 // and below the visible part become one spacer row each. What a row is
 // comes from view.cpp; this file only draws it and takes input.
 //
-// Phase 4 is read-only: actions show what they would do instead.
-//
 // This is free and unencumbered software released into the public domain.
 
 enum : i32 {
@@ -344,10 +342,33 @@ static void uicheckroot(Gui *g)
     g->freebytes = g->rooterr.len ? -1 : os_diskfree(g->os, a, root);
 }
 
+// The install folder picked: kept if games can go there.
+static void uipickedinstall(Gui *g, Str path)
+{
+    Arena a    = g->frame;
+    Str   root = installroot(&a, path);
+    Str   gal  = g->instsnap ? g->instsnap->inst.galaxy : Str{};
+    Str   why  = rootwhy(root, instpath(&a, g->root), instpath(&a, g->app->datadir), gal);
+    if (why.len) {
+        notice(g, concat(&a, concat(&a, "Not changed: ", why), "."), TONE_AMBER);
+        return;
+    }
+    Config c = g->config;
+    c.installdir = clone(&g->perm, root);
+    if (saveconfig(g->app, a, c)) {
+        g->config = c;
+    } else {
+        notice(g, "Could not save config.json.", TONE_BAD);
+    }
+}
+
 static void uipicked(Gui *g, Str path)
 {
     if (!path.len) {
         return;  // cancelled
+    } else if (g->pickmode == PICK_INSTALL) {
+        uipickedinstall(g, path);
+        return;
     } else if (!stopqueue(g)) {
         notice(g, "Finish or remove the downloads first: they belong to this folder.",
                TONE_AMBER);
@@ -384,14 +405,21 @@ static void uipicked(Gui *g, Str path)
     startqueue(g);
 }
 
-static void pickfolder(Gui *g)
+// Open the folder picker for the library folder, or where games install.
+static void pickfolder(Gui *g, i32 mode = PICK_LIBRARY)
 {
     if (g->picking) {
         return;
     }
     Arena a  = g->frame;
     Str   at = g->root.len ? clone(&a, g->root) : Str{};
-    g->picking = os_guipickdir(g->os, g, a, "Choose the folder with your GOG installers", at);
+    Str   title = "Choose the folder with your GOG installers";
+    if (mode == PICK_INSTALL) {
+        at    = clone(&a, g->config.installdir.len ? g->config.installdir : INSTALL_ROOT);
+        title = "Choose the folder games install into";
+    }
+    g->pickmode = mode;
+    g->picking  = os_guipickdir(g->os, g, a, title, at);
 }
 
 
@@ -828,6 +856,163 @@ static void pumptrash(Gui *g)
     g->suredlg  = 0;
     g->freebytes = os_diskfree(g->os, a, g->root);
     startbuild(g);  // the check refreshed the cache, and the folder changed
+}
+
+
+// Installing games
+
+// Why Install can't start now, or null if it can.
+static Str installwhy(Gui *g)
+{
+    if (!MAGOG_INSTALLS) {
+        return "Games are installed on Windows only.";
+    } else if (!g->hasview || !g->libsnap || !g->instsnap) {
+        return "Wait for the library and the installed games to be read.";
+    } else if (g->lock < 0) {
+        return "Another Magog holds engine.lock: try again once it finishes.";
+    } else if (g->setup) {
+        return "Another install is under way.";
+    } else if (g->trash || syncing(g)) {
+        return "Wait for the sync or the recycling to finish.";
+    }
+    return {};
+}
+
+// Where games install: the setting, else GOG's default; for the
+// fixture, its own folder beside its data, never a real one.
+static Str guiinstallroot(Gui *g, Arena *a)
+{
+    if (g->fixture) {
+        Str d = g->app->datadir;
+        for (; d.len && d[d.len-1]!='/' && d[d.len-1]!='\\'; d.len--) {}
+        return concat(a, d, "inst/GOG Games");
+    }
+    return g->config.installdir.len ? g->config.installdir : INSTALL_ROOT;
+}
+
+// Check what installing a game (set < 0: with its DLC) or one set
+// would do, then show the plan.
+static void openinstall(Gui *g, i32 game, i32 set)
+{
+    if (installwhy(g).len) {
+        return;
+    }
+    if (!g->setupmem) {
+        g->setupmem = os_reserve(g->os, (iz)1<<30);
+        if (!g->setupmem) return;
+    }
+    Arena *a = alloc<Arena>(&g->perm);
+    *a = newarena(g->setupmem);  // the last install's memory, again
+    Marks *mk = alloc<Marks>(a);
+    mk->ignored  = ignoremarks(&g->config, a);
+    mk->verified = loadverified(g->app, a);
+    InstallAsk ask = {};
+    ask.game    = game;
+    ask.set     = set;
+    ask.langs   = g->filter.langs;
+    ask.root    = clone(a, guiinstallroot(g, a));
+    ask.datadir = g->app->datadir;
+    ask.tempdir = os_tempdir(g->os, a);
+    i64 id   = g->libsnap->lib.games[game].id;
+    b32 busy = queuegamebusy(g->q, id);
+    g->setup = startinstall(g->engine, a, g->fs, rootaliases(a, &g->config, g->root),
+                            &g->filter, mk, g->libsnap, ask, busy, 1);
+    g->setup->canlog   = g->lock >= 0;
+    g->setup->fakeinst = g->fixture ? concat(a, g->app->datadir, "/registry.json") : Str{};
+    g->setupseen = -1;
+    g->setupran  = -1;
+    g->setupdlg  = 1;
+    scheddirty(&g->sched);
+}
+
+// The notice an install's end leaves: what it installed, or why not.
+// Whether a step failed or was cancelled.
+static b32 installnotice(Gui *g, InstallTask *t)
+{
+    Arena a = g->frame;
+    if (t->fail.data) {
+        notice(g, concat(&a, "Nothing installed: ", t->fail), TONE_BAD);
+        return 0;
+    }
+    InstallStep *bad  = 0;
+    i32          done = 0;
+    i32          left = 0;
+    for (iz i = 0; i < t->plan.steps.len; i++) {
+        InstallStep *st = t->plan.steps.data + i;
+        done += st->status == IS_DONE;
+        left += st->status == IS_DETACHED;
+        if (!bad && (st->status==IS_FAILED || st->status==IS_CANCELLED)) {
+            bad = st;
+        }
+    }
+    if (!done && !bad && !left) {
+        return 0;  // cancelled before anything ran
+    }
+    Buf b(&a, 512);
+    if (done) {
+        print(&b, "Installed ");
+        print(&b, t->plan.title);
+        if (done > 1) {
+            print(&b, " with ");
+            print(&b, (i64)done-1);
+            print(&b, done==2 ? Str(" DLC") : Str(" DLCs"));
+        }
+    }
+    if (bad) {
+        print(&b, b.len ? Str("; ") : Str(""));
+        print(&b, bad->title);
+        print(&b, ": ");
+        print(&b, bad->note.len ? bad->note : stepword(bad->status));
+    }
+    if (left) {
+        print(&b, b.len ? Str("; ") : Str(""));
+        print(&b, "an installer still runs");
+    }
+    notice(g, finish(&b), bad&&bad->status==IS_FAILED ? TONE_BAD : bad||left ? TONE_AMBER : TONE_OK);
+    return bad != 0;
+}
+
+// Move the install along, and report once it's over.
+static void pumpinstall(Gui *g)
+{
+    InstallTask *t = g->setup;
+    if (!t || g->quit) {
+        return;
+    } else if (t->stage==IN_DONE && g->setupseen==IN_DONE) {
+        if (!g->setupdlg) {
+            g->setup = 0;  // its results, read
+            scheddirty(&g->sched);
+        }
+        return;
+    }
+    if (!g->setupdlg && t->stage!=IN_RUN && t->stage!=IN_DONE) {
+        installcancel(t);  // closed before the run: nothing changes
+    } else if (!g->setupdlg && t->stage==IN_RUN && !t->cancel) {
+        t->cancel = 1;  // closed however (Esc, its X): stops after this one
+    }
+    installstep(t);
+    i64 ran = (i64)t->next<<40 | t->nextv<<20 | (t->vtotal ? t->vdone*1000/t->vtotal : 0);
+    if (t->stage==g->setupseen && ran==g->setupran) {
+        return;
+    }
+    if (t->stage==IN_RUN && (g->setupseen!=IN_RUN || ran>>40!=g->setupran>>40)) {
+        startinstalls(g);  // the last installer's registration, on screen
+    }
+    g->setupseen = t->stage;
+    g->setupran  = ran;
+    scheddirty(&g->sched);
+    if (t->stage != IN_DONE) {
+        return;
+    }
+    b32 bad = installnotice(g, t);
+    if (t->next > 0) {
+        os_guiflash(g->os);  // the installers took the foreground
+        startinstalls(g);
+    }
+    if (!bad || !g->setupdlg) {
+        g->setup    = 0;
+        g->setupdlg = 0;
+    }  // else its results stay up, with the log
 }
 
 static Str actionlabel(Gui *g, Slice<i32> games, b32 *enabled)
@@ -1878,6 +2063,30 @@ static void rowmenu(Gui *g, Row *r)
         rowverify(g, r);
     }
     ImGui::EndDisabled();
+    if (MAGOG_INSTALLS) {
+        // A game not yet installed, or a set that is a Windows installer
+        // or an extra that may be one
+        i32 set = -1;
+        b32 can = r->kind==ROW_GAME && g->view.games[r->game].inst<0;
+        if (r->kind==ROW_SET || r->kind==ROW_PART || r->kind==ROW_FILE) {
+            FileSet *s = &lib->sets[r->set];
+            LibFile *f = &lib->files[lib->members[s->member]];
+            set = r->set;
+            can = (s->kind==KIND_INSTALLER && s->os==OS_WINDOWS) ||
+                  (s->kind==KIND_EXTRA && endswithfold(f->filename, ".exe"));
+        }
+        if (can) {
+            Str why = installwhy(g);
+            ImGui::BeginDisabled(why.len > 0);
+            if (ImGui::MenuItem(ICON_PACKAGE "  Install\xe2\x80\xa6")) {
+                openinstall(g, r->game, set);
+            }
+            ImGui::EndDisabled();
+            if (why.len) {
+                tooltip(why);
+            }
+        }
+    }
     Slice<i32> galaxy = rowgalaxy(g, a, r);
     if (galaxy.len) {
         ImGui::BeginDisabled(!g->q || g->lock<0 || g->adoptdlg);
@@ -3039,10 +3248,102 @@ static void vline(Gui *g, Verify *vf, i32 id)
     ImGui::PopID();
 }
 
+// An install step as one line: what it installs, its language, version
+// and size.
+static Str stepline(Arena *a, InstallStep *st)
+{
+    Buf b(a, 256);
+    print(&b, st->title);
+    if (st->lang.len) {
+        print(&b, " \xc2\xb7 ");
+        print(&b, langenglish(st->lang));
+    }
+    if (st->ver.len) {
+        print(&b, " \xc2\xb7 ");
+        print(&b, st->ver);
+    }
+    print(&b, " \xc2\xb7 ");
+    printsize(&b, st->bytes);
+    return finish(&b);
+}
+
+// A step's state, as an icon in its tone.
+static void stepicon(Gui *g, InstallTask *t, iz i)
+{
+    InstallStep *st = t->plan.steps.data + i;
+    switch (st->status) {
+    case IS_READY:
+        if (t->stage==IN_RUN && i==t->next) {
+            spinner(g);
+        } else {
+            textcolor("\xc2\xb7", g->pal->dim);
+        }
+        break;
+    case IS_DONE:      textcolor(ICON_DONE, g->pal->tone[TONE_OK]);       break;
+    case IS_FAILED:    textcolor(ICON_ERROR, g->pal->tone[TONE_BAD]);     break;
+    case IS_CANCELLED:
+    case IS_DETACHED:  textcolor(ICON_WARNING, g->pal->tone[TONE_AMBER]); break;
+    default:           textcolor("\xc2\xb7", g->pal->dim);
+    }
+}
+
+// The Transfers panel's lines of an install: verifying, then each
+// installer as it runs and ends.
+static i32 ilines(Gui *g, InstallTask *t, i32 id)
+{
+    Arena a = g->frame;
+    i32   n = 0;
+    if (t->stage == IN_VERIFY) {
+        ImGui::TableNextRow();
+        ImGui::PushID(id + n++);
+        ImGui::TableSetColumnIndex(XC_ICON);
+        spinner(g);
+        ImGui::TableSetColumnIndex(XC_NAME);
+        textfit(concat(&a, t->plan.title, " \xe2\x80\xba installers"));
+        ImGui::TableSetColumnIndex(XC_STATE);
+        pushsmall(g);
+        textcolor("verifying", g->pal->dim);
+        popfont();
+        if (t->vtotal > 0) {
+            ImGui::TableSetColumnIndex(XC_BAR);
+            progressbar(g, ImGui::GetContentRegionAvail().x, (f64)t->vdone/(f64)t->vtotal, 0, 1);
+        }
+        ImGui::PopID();
+        return n;
+    } else if (t->stage < IN_RUN) {
+        return 0;
+    }
+    for (iz i = 0; i < t->plan.steps.len; i++) {
+        InstallStep *st = t->plan.steps.data + i;
+        if (st->status == IS_OFF) {
+            continue;
+        }
+        ImGui::TableNextRow();
+        ImGui::PushID(id + n++);
+        ImGui::TableSetColumnIndex(XC_ICON);
+        stepicon(g, t, i);
+        ImGui::TableSetColumnIndex(XC_NAME);
+        Str exe = st->exe;
+        for (Cut c = cut(exe, '/'); c.ok; c = cut(c.tail, '/')) {
+            exe = c.tail;
+        }
+        textfit(concat(&a, concat(&a, st->title, " \xe2\x80\xba "), exe));
+        ImGui::TableSetColumnIndex(XC_STATE);
+        pushsmall(g);
+        b32 now = st->status==IS_READY && t->stage==IN_RUN && i==t->next;
+        textcolor(now ? Str("installing") : stepword(st->status),
+                  st->status==IS_FAILED ? g->pal->tone[TONE_BAD] : g->pal->dim);
+        popfont();
+        ImGui::PopID();
+    }
+    return n;
+}
+
 // The panel's height: its header, and its lines when unfolded.
 static f32 xfersheight(Gui *g)
 {
-    if (!g->q || (!g->q->items.len && !g->q->verifies.len && !g->verifywait.len)) {
+    b32 inst = g->setup && (g->setup->stage==IN_VERIFY || g->setup->stage>=IN_RUN);
+    if (!g->q || (!g->q->items.len && !g->q->verifies.len && !g->verifywait.len && !inst)) {
         return 0;
     }
     // Unfolded, it fits the rows drawn last frame, up to a cap
@@ -3126,6 +3427,9 @@ static void uixfers(Gui *g)
         print(&hb, (i64)verifying);
         print(&hb, " verifying");
     }
+    if (installing(g)) {
+        print(&hb, " \xc2\xb7 installing");
+    }
     if (fetching && g->rate>0) {
         print(&hb, " \xc2\xb7 ");
         printsize(&hb, g->rate);
@@ -3180,8 +3484,12 @@ static void uixfers(Gui *g)
             ImGui::TableSetupColumn("##a", 0, px(g, 92));
             i32 id      = 0;
             i32 heads   = 0;
+            i32 inst    = 0;  // the install's lines
             f32 folding = 0;  // leaving lines' rows
             for (i32 grp = 0; grp < G_COUNT; grp++) {
+                if (grp==G_ACTIVE && g->setup) {
+                    inst = ilines(g, g->setup, 2<<20);
+                }
                 if (grp == G_ACTIVE) {
                     for (iz i = 0; i < q->verifies.len; i++) {
                         if (q->verifies[i].state < V_DONE) vline(g, q->verifies.data+i, id++);
@@ -3263,7 +3571,7 @@ static void uixfers(Gui *g)
             for (iz i = 0; i < q->verifies.len; i++) {
                 if (q->verifies[i].state >= V_DONE) vline(g, q->verifies.data+i, id++);
             }
-            g->xfersrows = (f32)(heads + id) + folding;
+            g->xfersrows = (f32)(heads + id + inst) + folding;
             ImGui::EndTable();
         }
         ImGui::PopStyleColor(2);
@@ -4215,14 +4523,181 @@ static void uiconfirm(Gui *g)
 }
 
 // Closing while downloads run.
+// Installing: the check, the plan with its DLC to pick, the installers
+// one at a time, and when one fails, what happened.
+static void uiinstall(Gui *g)
+{
+    InstallTask *t    = g->setup;
+    b32          open = g->setupdlg && t;
+    if (!beginmodal(g, (char *)"Install###install", &open, 680, 1)) {
+        g->setupdlg = open;
+        return;
+    }
+    if (!open) {
+        g->setupdlg = 0;  // Esc or its X: pumpinstall stops it
+        ImGui::EndPopup();
+        return;
+    }
+    Arena        a = g->frame;
+    InstallPlan *p = &t->plan;
+    ImGui::PushTextWrapPos(0);
+
+    if (t->stage < IN_READY) {
+        if (t->stage == IN_VERIFY) {
+            Buf b(&a, 128);
+            print(&b, "Verifying the installers against GOG's checksums: part ");
+            print(&b, (i64)t->nextv+1);
+            print(&b, " of ");
+            print(&b, (i64)t->verify.len);
+            text(finish(&b));
+            f64 frac = t->vtotal>0 ? (f64)t->vdone/(f64)t->vtotal : 0;
+            progressbar(g, ImGui::GetContentRegionAvail().x, frac, 0, 1);
+        } else {
+            textcolor("Reading the folder and the installed games\xe2\x80\xa6", g->pal->dim);
+        }
+        ImGui::PopTextWrapPos();
+        ImGui::Spacing();
+        if (ImGui::Button("Cancel")) {
+            g->setupdlg = 0;
+            installcancel(t);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SetItemDefaultFocus();
+        ImGui::EndPopup();
+        return;
+    }
+
+    if (t->stage==IN_READY && p->refuse.len) {
+        textcolor(concat(&a, "Can't install ", p->title), g->pal->tone[TONE_AMBER]);
+        ImGui::Spacing();
+        text(concat(&a, concat(&a, "Because ", p->refuse), "."));
+        ImGui::PopTextWrapPos();
+        ImGui::Spacing();
+        if (ImGui::Button("Close")) {
+            g->setupdlg = 0;
+            installcancel(t);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SetItemDefaultFocus();
+        ImGui::EndPopup();
+        return;
+    }
+
+    // The plan, the run, or the results
+    Str head = t->stage==IN_READY ? concat(&a, "Install ", p->title)
+             : t->stage==IN_RUN   ? concat(&a, concat(&a, "Installing ", p->title), "\xe2\x80\xa6")
+             :                      p->title;
+    text(head);
+    textcolor(concat(&a, "Into ", shownpath(&a, p->target)), g->pal->dim);
+    ImGui::Spacing();
+    i32 n = 0;
+    for (iz i = 0; i < p->steps.len; i++) {
+        InstallStep *st = p->steps.data + i;
+        ImGui::PushID((i32)i);
+        if (t->stage==IN_READY && st->kind==STEP_DLC) {
+            b32 on = st->status == IS_READY;
+            if (checkbox(z(g, concat(&a, "DLC: ", stepline(&a, st))), &on)) {
+                installpick(t, i, on);
+            }
+        } else if (t->stage == IN_READY) {
+            text(concat(&a, ICON_PACKAGE "  ", stepline(&a, st)));
+        } else if (st->status != IS_OFF) {
+            stepicon(g, t, i);
+            ImGui::SameLine();
+            text(stepline(&a, st));
+            Str what = st->status==IS_READY && t->stage==IN_RUN && i==t->next
+                     ? Str("installing: Windows may be asking for consent")
+                     : st->note.len ? st->note : stepword(st->status);
+            ImGui::Indent(px(g, 24));
+            pushsmall(g);
+            textcolor(what, st->status==IS_FAILED ? g->pal->tone[TONE_BAD] : g->pal->dim);
+            popfont();
+            if (st->status==IS_FAILED && st->log.len) {
+                if (ImGui::SmallButton(ICON_FOLDER " Show its log")) {
+                    os_guireveal(g->os, a, st->log);
+                }
+            }
+            ImGui::Unindent(px(g, 24));
+        }
+        n += st->status == IS_READY;
+        ImGui::PopID();
+    }
+
+    if (t->stage == IN_READY) {
+        for (iz i = 0; i < p->notes.len; i++) {
+            textcolor(p->notes[i], g->pal->dim);
+        }
+        ImGui::Spacing();
+        textcolor("  \xe2\x80\xa2 Windows asks for your consent once for each installer.", g->pal->dim);
+        textcolor("  \xe2\x80\xa2 Each shows only its progress window, and makes its shortcuts "
+                  "as it would by default: on the desktop and in the Start menu.", g->pal->dim);
+        textcolor("  \xe2\x80\xa2 GOG's installers tell Galaxy, if it's installed, about the game.",
+                  g->pal->dim);
+        if (g->fixture) {
+            textcolor("Fixture: the installers are only played, and nothing runs.",
+                      g->pal->tone[TONE_AMBER]);
+        }
+        ImGui::PopTextWrapPos();
+        ImGui::Spacing();
+        b32 cancel = ImGui::Button("Cancel");
+        ImGui::SetItemDefaultFocus();
+        if (cancel) {
+            g->setupdlg = 0;
+            installcancel(t);
+            ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+            return;
+        }
+        ImGui::SameLine();
+        Buf c(&a, 64);
+        print(&c, ICON_PACKAGE "  Install");
+        if (n > 1) {
+            print(&c, " \xc2\xb7 ");
+            print(&c, (i64)n);
+            print(&c, " installers");
+        }
+        if (primarybutton(g, z(g, finish(&c)), n>0)) {
+            if (!installgo(t)) {
+                g->setupdlg = 0;  // its failure, in the notice
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::EndPopup();
+        return;
+    }
+
+    ImGui::PopTextWrapPos();
+    ImGui::Spacing();
+    if (t->stage == IN_RUN) {
+        textcolor("An installer can't be stopped from here: only the rest can be skipped.",
+                  g->pal->dim);
+        ImGui::BeginDisabled(t->cancel);
+        if (ImGui::Button(t->cancel ? "Stopping after this one\xe2\x80\xa6" : "Skip the rest")) {
+            t->cancel = 1;
+        }
+        ImGui::EndDisabled();
+    } else if (ImGui::Button("Close")) {
+        g->setupdlg = 0;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
 static void uiquit(Gui *g)
 {
     if (!beginmodal(g, (char *)"Quit Magog?###quit", &g->quitdlg, 480)) {
         return;
     }
     ImGui::PushTextWrapPos(0);
-    text("Downloads are running. Quitting pauses them, keeping what has "
-         "arrived; they continue the next time Magog starts.");
+    b32 xfer = transferring(g);
+    if (xfer) {
+        text("Downloads are running. Quitting pauses them, keeping what has "
+             "arrived; they continue the next time Magog starts.");
+    }
+    if (installing(g)) {
+        text("An installer is running. It keeps running after Magog quits, "
+             "and any installers after it don't run.");
+    }
     ImGui::PopTextWrapPos();
     ImGui::Spacing();
     b32 dflt = ImGui::Button("Cancel");
@@ -4232,7 +4707,7 @@ static void uiquit(Gui *g)
         ImGui::CloseCurrentPopup();
     }
     ImGui::SameLine();
-    if (ImGui::Button("Pause and quit")) {
+    if (ImGui::Button(xfer ? "Pause and quit" : "Quit")) {
         g->quitdlg = 0;
         g->quit    = 1;
         ImGui::CloseCurrentPopup();
@@ -4451,6 +4926,37 @@ static void uisettings(Gui *g)
     ImGui::EndDisabled();
     textcolor("Every download is checked against GOG's checksums before it "
               "is placed.", g->pal->dim);
+    if (MAGOG_INSTALLS) {
+        ImGui::Spacing();
+        ImGui::TextDisabled("Install folder");
+        Str root = guiinstallroot(g, &a);
+        text(shownpath(&a, root));
+        ImGui::SameLine();
+        ImGui::BeginDisabled(g->lock<0 || g->picking || g->config.err.len || g->fixture);
+        if (ImGui::Button("Change\xe2\x80\xa6##install")) {
+            pickfolder(g, PICK_INSTALL);
+        }
+        ImGui::EndDisabled();
+        if (g->config.installdir.len) {
+            ImGui::SameLine();
+            ImGui::BeginDisabled(g->lock<0 || g->config.err.len);
+            if (ImGui::Button("Default##install")) {
+                Config c = g->config;
+                c.installdir = {};
+                if (saveconfig(g->app, a, c)) {
+                    g->config = c;
+                } else {
+                    notice(g, "Could not save config.json.", TONE_BAD);
+                }
+            }
+            ImGui::EndDisabled();
+        }
+        textcolor("Each game installs into a folder of its own here.", g->pal->dim);
+        if (MAGOG_DEVGUARD) {
+            textcolor("This is a development build: it installs only under %TEMP%.",
+                      g->pal->tone[TONE_AMBER]);
+        }
+    }
     ImGui::Spacing();
     ImGui::TextDisabled("Changes");
     text(writable(g) ? Str("Changes to the folder are allowed.")
@@ -4564,6 +5070,7 @@ static void uiframe(Gui *g)
             uiwould(g, games);
             uiconfirm(g);
             uitrash(g);
+            uiinstall(g);
             uiadopt(g);
             uialias(g);
         } else {

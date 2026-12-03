@@ -55,7 +55,10 @@ enum : i32 {
                    //   if it must be Inno Setup's: run it and wait for
                    //   it and all it starts; status OUT_EXITED with n[0]
                    //   the exit code, OUT_DETACHED if the job was
-                   //   stopped first, or OUT_FAILED (err)
+                   //   stopped first, or OUT_FAILED (err). With n[2]
+                   //   (--fixture, Debug builds), nothing runs: after a
+                   //   while n[0] registers as s[1] "base|name|ver" in
+                   //   the fixture's registry, at s[3]
 };
 
 enum : i32 {
@@ -471,9 +474,44 @@ static b32 innosetup(Os *os, Arena scratch, Str path)
     return find(head, "rDlPtS")>=0 && find(head, "Inno Setup Setup Data")>=0;
 }
 
+#if MAGOG_DEBUG
+static b32 fixinstall(App *, Arena, Str target, i64 id, i64 base, Str name, Str ver);
+#endif
+
+// An installer played for the window's tests (--fixture).
+static void jobsiminstall(Worker *w, Arena *a, JobSpec *j, JobOut *o)
+{
+    for (i32 i = 0; i < 12; i++) {
+        if (jobsleep(w, INSTALL_POLL)) {
+            o->status = OUT_DETACHED;
+            o->ok     = 1;
+            return;
+        }
+    }
+    o->status = OUT_FAILED;
+    o->err    = "no installer is played in this build";
+    #if MAGOG_DEBUG
+    Cut base = cut(j->s[1], '|');
+    Cut name = cut(base.tail, '|');
+    if (fixinstall(w->e->app, *a, j->s[3], j->n[0], parseint(base.head).val,
+                   name.head, name.tail)) {
+        o->status = OUT_EXITED;
+        o->n[0]   = 0;
+        o->ok     = 1;
+        o->err    = {};
+    }
+    #else
+    (void)a;
+    #endif
+}
+
 static void jobinstall(Worker *w, Arena *a, JobSpec *j, JobOut *o)
 {
     Os *os = w->e->app->os;
+    if (j->n[2]) {
+        jobsiminstall(w, a, j, o);
+        return;
+    }
     if (j->n[1] && !innosetup(os, *a, j->s[0])) {
         o->status = OUT_FAILED;
         o->err    = "it isn't an Inno Setup installer";

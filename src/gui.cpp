@@ -13,8 +13,10 @@
 // sync runs, its progress is copied for display on a tick, every
 // TICK_FOCUSED (or TICK_UNFOCUSED), so frames between ticks hash equal.
 //
-// Phase 4 is read-only: nothing here changes a library folder. Writes go
-// to the data folder alone: config.json, gui.ini, the cache.
+// The library folder changes only through the engine's tasks (downloads,
+// recycling). The UI's own writes go to the data folder: config.json,
+// gui.ini, the cache. Installers write where they install, once Windows
+// has asked for consent.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -110,6 +112,11 @@ struct Listing {
     i32       *shown;    // this frame's copy of games
 };
 
+enum : i32 {
+    PICK_LIBRARY,  // the folder picker chooses the library folder
+    PICK_INSTALL,  //   or where games install
+};
+
 struct Gui {
     Os        *os;
     App       *app;
@@ -195,6 +202,7 @@ struct Gui {
     b32        picked;
     b32        pickfailed;
     b32        picking;
+    i32        pickmode;   // PICK_*: what the picker open chooses
     u8         pickbuf[4096];
     iz         picklen;
 
@@ -286,6 +294,12 @@ struct Gui {
     i64          aliasgame;  // the game picked, by id (the library may
                              //   be rebuilt meanwhile), or 0
     i32          trashran;   // files it had run, as last drawn
+    // Installing a game: the check, the plan, then the installers
+    Region      *setupmem;
+    InstallTask *setup;
+    b32          setupdlg;   // the check, the plan, then the run
+    i32          setupseen;  // its stage, as last drawn
+    i64          setupran;   // its step and verify progress, as last drawn
     b32          xfersopen;  // the transfers panel, unfolded
     f32          xfersrows;  // its rows, last frame (folding ones in part)
     Leaving      leaving[8]; // finished lines on their way out
@@ -323,6 +337,12 @@ static b32 syncing(Gui *g)
 static b32 transferring(Gui *g)
 {
     return g->q && g->q->t.pending>0;
+}
+
+// Whether an installer runs, or is about to: magog waits on it.
+static b32 installing(Gui *g)
+{
+    return g->setup && g->setup->stage==IN_RUN;
 }
 
 // Whether the queue holds unfinished work, running or not.
@@ -1190,6 +1210,7 @@ static void syncended(Gui *g)
 static void uipicked(Gui *, Str);   // ui.cpp
 static void notice(Gui *, Str, i32);
 static void pumptrash(Gui *);
+static void pumpinstall(Gui *);
 static void uicheckroot(Gui *);
 
 // Pump the engine: deliver whatever arrived.
@@ -1203,6 +1224,7 @@ static void gui_wake(Gui *g)
     pumpqueue(g);
     pumpscan(g);
     pumptrash(g);
+    pumpinstall(g);
     if (g->sync && g->sync->t.finished) {
         syncended(g);
         scheddirty(&g->sched);
@@ -1270,11 +1292,11 @@ static void gui_minimized(Gui *g, b32 minimized)
     schedminimize(&g->sched, minimized);
 }
 
-// Closing while downloads run asks first: they pause, and continue the
-// next time magog starts.
+// Closing while downloads or an installer run asks first: downloads
+// pause, and continue the next time magog starts; an installer goes on.
 static void gui_close(Gui *g)
 {
-    if (transferring(g)) {
+    if (transferring(g) || installing(g)) {
         g->quitdlg = 1;
         schedforce(&g->sched);
         return;
@@ -1539,6 +1561,7 @@ static void guitimers(Gui *g)
     pumpqueue(g);
     pumpscan(g);
     pumptrash(g);
+    pumpinstall(g);
     pumpalias(g);
     if (g->lock<0 && s->now>=g->lockretry) {
         g->lock      = enginelock(g->app, g->frame);
@@ -1604,7 +1627,7 @@ static void gui_frame(Gui *g)
     // The progress tick: what a sync or a download shows changes only here
     guitimers(g);
     i64 period = g->focused ? TICK_FOCUSED : TICK_UNFOCUSED;
-    b32 ticked = syncing(g) || transferring(g);
+    b32 ticked = syncing(g) || transferring(g) || installing(g);
     if (ticked && s->now-g->lasttick>=period) {
         if (syncing(g)) {
             g->shown.on    = 1;
@@ -1636,7 +1659,7 @@ static void gui_frame(Gui *g)
     u32 busy = uiscan();
     busy |= g->nleaving ? (u32)BUSY_APP : 0;
     uideadlines(g, s);
-    if (syncing(g) || transferring(g)) {
+    if (syncing(g) || transferring(g) || installing(g)) {
         schedat(s, g->lasttick + period, DUE_STREAM);
     }
     guideadlines(g);
@@ -1775,6 +1798,7 @@ static i32 gui_main(App *app, Arena a, Slice<Str> args)
     counts[POOL_AUX]  = 1;
     counts[POOL_XFER] = XFER_MAX;
     counts[POOL_BULK] = 1;
+    counts[POOL_PROC] = 1;
     g->engine = newengine(app, counts, 1);
     if (!g->engine || !addtask(g->engine, &g->task.t, guidone)) {
         print(app->err, "magog: could not start the engine\n");
