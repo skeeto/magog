@@ -1,13 +1,17 @@
-// Installing downloaded games with their own installers (MAGOG_INSTALLS)
+// Installing downloaded games with their own installers, and
+// uninstalling them with theirs (MAGOG_INSTALLS)
 //
 // GOG's offline installers are Inno Setup's, and run unattended with
 // /SILENT: only their progress window shows, and Windows asks for
-// consent (UAC) once each. The planner picks what to run and where; the
+// consent (UAC) once each. The planners pick what to run and where; the
 // task (staged like trash.cpp's) reads the folder and the registrations
 // again, verifies the parts no record vouches for, waits for the go,
-// then runs one installer at a time in JOB_INSTALL. An installer's exit
+// then runs one program at a time in JOB_INSTALL. An installer's exit
 // code says little (GOG's setups crash after a good install), so each
-// step is judged by the registrations it leaves (installs.cpp).
+// step is judged by the registrations it leaves (installs.cpp): made,
+// or for an uninstaller, gone. GOG's uninstallers ask whether to keep
+// saved games despite /SUPPRESSMSGBOXES, and "No" deletes the whole
+// folder, so the plan says so first.
 //
 // magog itself changes nothing here but its own logs folder: the
 // installers write where they're told, once the user consents.
@@ -15,8 +19,13 @@
 // This is free and unencumbered software released into the public domain.
 
 enum : u8 {
-    STEP_GAME,   // the game's own installer
-    STEP_DLC,    // a DLC's, into the game's folder
+    PLAN_INSTALL,
+    PLAN_UNINSTALL,
+};
+
+enum : u8 {
+    STEP_GAME,   // the game's own installer, or uninstaller
+    STEP_DLC,    // a DLC's, into the game's folder, or out of it
     STEP_EXTRA,  // an extra's (classic versions and such), in a folder of its own
 };
 
@@ -31,39 +40,45 @@ enum : u8 {
 };
 
 struct InstallStep {
-    i32 set;      // in the library
-    i32 product;
+    i32 set;      // in the library, or -1 (an uninstaller)
+    i32 product;  //   likewise
     u8  kind;     // STEP_*
     u8  status;   // IS_*
     Str title;    // what it installs: the product's title, or the extra's name
-    Str exe;      // its setup program: absolute, forward slashes
-    Str dir;      // the folder it installs into, likewise
+    Str exe;      // its setup program, or uninstaller: absolute, forward slashes
+    Str dir;      // the folder it installs into, or out of, likewise
     Str lang;     // GOG's name of its language, or null (an extra)
     Str inno;     // Inno's, for /LANG, or null if unknown
     Str ver;
-    i64 bytes;    // its parts' total
+    i64 bytes;    // its parts' total; an uninstall's estimate, or -1
     i32 nparts;
     Str log;      // the log it writes, once it runs
     Str args;     //   and its arguments
     i64 code;     // its exit code, when it ran
-    i64 regid;    // the registration it made, or 0
+    i64 regid;    // the registration it made, or 0; that it removes
     Str note;     // why it failed, or what it registered as
 };
 
 struct InstallPlan {
     Slice<InstallStep> steps;
+    u8         mode;    // PLAN_*
     i32        game;    // in the library
     Str        title;
-    Str        target;  // the folder the first step installs into
+    Str        target;  // the folder the first step installs into, or the
+                        //   install's that the steps remove
     Str        refuse;  // why nothing may run, or null
     Slice<Str> notes;   // what the dialog and the CLI say besides
+    Str        warn;    //   and a warning, or null
+    Str        left;    // a folder an uninstall left behind, once run
 };
 
-// What to install, and where.
+// What to install, and where; or what to uninstall.
 struct InstallAsk {
+    u8         mode;     // PLAN_*
     i32        game;     // in the library
     i32        set;      // a set to install by itself, or -1: the game
-                         //   and its downloaded DLC
+                         //   and its downloaded DLC (installed DLC,
+                         //   uninstalling)
     Slice<Str> langs;    // the languages preferred, GOG's names, in order
     Str        root;     // where games go (installroot)
     Str        datadir;  // never installed into
@@ -209,6 +224,17 @@ static Str setupargs(Arena *a, Str dir, Str inno, Str log)
         print(&b, inno);
     }
     print(&b, " /LOG=\"");
+    print(&b, backslashed(a, log));
+    putbyte(&b, '"');
+    return finish(&b);
+}
+
+// An uninstaller's arguments: unattended, logging to log, which passes
+// innopathok. GOG's still asks about saved games.
+static Str uninstargs(Arena *a, Str log)
+{
+    Buf b(a);
+    print(&b, "/SILENT /SUPPRESSMSGBOXES /NORESTART /LOG=\"");
     print(&b, backslashed(a, log));
     putbyte(&b, '"');
     return finish(&b);
@@ -489,6 +515,137 @@ static InstallPlan planinstall(Arena *perm, View *v, InstallAsk *ask)
     return r;
 }
 
+// Why an install can't be uninstalled by its uninstaller, or null.
+static Str uninstwhy(Arena *a, Install *in, Str title)
+{
+    if (in->kind == INST_GALAXY) {
+        return concat(a, title, " was installed by Galaxy: uninstall it there");
+    } else if (!in->present) {
+        return concat(a, title, "'s folder is gone, and its uninstaller with it");
+    } else if (!in->uninst.len) {
+        return concat(a, title, " has no uninstaller its registration and "
+                                "Inno Setup's agree on");
+    }
+    return {};
+}
+
+// A step running an install's uninstaller.
+static InstallStep unstep(Library *lib, i32 game, Install *in)
+{
+    i32 p = in->base ? instproduct(lib, game, in) : lib->games[game].product;
+    InstallStep r = {};
+    r.set     = -1;
+    r.product = p;
+    r.kind    = in->base ? STEP_DLC : STEP_GAME;
+    r.title   = p>=0 ? lib->products[p].title : in->name;
+    r.exe     = in->uninst;
+    r.dir     = in->path;
+    r.ver     = in->ver;
+    r.bytes   = in->size;
+    r.regid   = in->id;
+    return r;
+}
+
+// Plan uninstalling a game: its installed DLC first, the last installed
+// (the highest uninstaller number) first, then the game, each with its
+// own uninstaller. v must carry the registrations.
+static InstallPlan planuninstall(Arena *perm, View *v, InstallAsk *ask)
+{
+    InstallPlan r   = {};
+    Library    *lib = v->lib;
+    Installs   *ins = v->inst;
+    Game       *g   = &lib->games[ask->game];
+    r.mode  = PLAN_UNINSTALL;
+    r.game  = ask->game;
+    r.title = g->title;
+    if (!ins) {
+        r.refuse = "the installed games couldn't be read";
+        return r;
+    }
+    i32 at = findinstall(ins, g->id);
+    if (at < 0) {
+        r.refuse = concat(perm, g->title, " isn't installed");
+        return r;
+    }
+    Install *in = &ins->list[at];
+    if ((r.refuse = uninstwhy(perm, in, g->title)).len) {
+        return r;
+    }
+    r.target = clone(perm, in->path);  // the snapshot goes after the run
+
+    // Its DLC, the highest number first; any registered must go first
+    Slice<Install *> dlc = {};
+    for (iz i = 0; i < ins->list.len; i++) {
+        Install *d = &ins->list[i];
+        if (d->base != g->id) {
+            continue;
+        }
+        Str name = d->name.len ? d->name : idkey(perm, d->id);
+        if ((r.refuse = uninstwhy(perm, d, name)).len) {
+            r.refuse = concat(perm, "its DLC ", r.refuse);
+            return r;
+        }
+        dlc = push(perm, dlc, d);
+        for (iz k = dlc.len-1; k>0 && dlc[k-1]->unnum<dlc[k]->unnum; k--) {
+            Install *s = dlc[k];
+            dlc[k]   = dlc[k-1];
+            dlc[k-1] = s;
+        }
+    }
+    for (iz i = 0; i < dlc.len; i++) {
+        InstallStep st = unstep(lib, ask->game, dlc[i]);
+        st.exe   = clone(perm, st.exe);
+        st.dir   = clone(perm, st.dir);
+        st.ver   = clone(perm, st.ver);
+        st.title = clone(perm, st.title);
+        r.steps  = push(perm, r.steps, st);
+    }
+    InstallStep st = unstep(lib, ask->game, in);
+    st.exe   = clone(perm, st.exe);
+    st.dir   = r.target;
+    st.ver   = clone(perm, st.ver);
+    st.title = clone(perm, st.title);
+    r.steps  = push(perm, r.steps, st);
+
+    // An uninstaller may delete its whole folder: never a drive, the
+    // library or the data folder
+    if (r.target.len <= 3) {
+        r.refuse = "its folder is a drive's root";
+        return r;
+    }
+    Str library = instpath(perm, v->scan->root);
+    Str data    = instpath(perm, ask->datadir);
+    if ((library.len && (pathunder(r.target, library) || pathunder(library, r.target))) ||
+            (data.len && (pathunder(r.target, data) || pathunder(data, r.target)))) {
+        r.refuse = "its folder holds, or is in, the library or the data folder";
+        return r;
+    }
+    #if MAGOG_DEVGUARD
+    Str tmp = instpath(perm, ask->tempdir);
+    if (!tmp.len || !pathunder(r.target, tmp) || r.target.len==tmp.len) {
+        r.refuse = concat(perm, "a development build uninstalls only under ",
+                          shownpath(perm, ask->tempdir));
+        return r;
+    }
+    #endif
+    for (iz i = 0; i < r.steps.len; i++) {
+        if (!innopathok(r.steps[i].exe)) {
+            r.refuse = "an uninstaller's path has a character it can't take";
+            return r;
+        }
+    }
+
+    note(perm, &r, "GOG's uninstaller asks whether to keep saved games. "
+                   "Yes keeps the folder, with the saves and every file it "
+                   "didn't install; No deletes the whole folder.");
+    if (in->saves.len && pathunder(in->saves, in->path)) {
+        r.warn = concat(perm, concat(perm, "Its saved games are in ",
+                        shownpath(perm, in->saves)),
+                        ", inside that folder: answer Yes to keep them.");
+    }
+    return r;
+}
+
 
 // The task
 
@@ -580,12 +737,13 @@ static void installcheck(InstallTask *t)
     if (p->refuse.len) {
         return;
     }
-    if (t->busy) {
+    b32 un = p->mode == PLAN_UNINSTALL;
+    if (t->busy && !un) {
         p->refuse = "the queue has unfinished downloads of this game";
         return;
     }
     Arena a     = carve(t->perm, (iz)1<<20);  // apart: results go in perm
-    b32   fresh = p->steps.len && p->steps[0].kind!=STEP_DLC;
+    b32   fresh = !un && p->steps.len && p->steps[0].kind!=STEP_DLC;
     Stat st   = os_stat(os, a, p->target);
     if (fresh && st.exists && !os_isempty(os, a, p->target)) {
         p->refuse = concat(t->perm, shownpath(&a, p->target), " is already there, and not empty");
@@ -606,6 +764,9 @@ static void installcheck(InstallTask *t)
     Library *lib = t->view.lib;
     Scan    *sc  = t->view.scan;
     for (iz i = 0; i < p->steps.len; i++) {
+        if (p->steps[i].set < 0) {
+            continue;  // an uninstaller
+        }
         FileSet *s = &lib->sets[p->steps[i].set];
         for (i32 m = 0; m < s->nmember; m++) {
             i32        fi  = lib->members[s->member+m];
@@ -654,6 +815,25 @@ static void judge(InstallTask *t, InstallStep *st, Installs *was, Installs *now)
     Library *lib = t->view.lib;
     i64      id  = lib->games[t->plan.game].id;
     i32      hit = -1;
+    if (t->plan.mode == PLAN_UNINSTALL) {
+        // Done once its registration is gone, whatever the code
+        if (findinstall(now, st->regid) < 0) {
+            st->status = IS_DONE;
+            Stat fs = os_stat(t->app->os, *a, st->dir);
+            if (st->kind==STEP_GAME && fs.exists) {
+                t->plan.left = st->dir;
+                st->note = "its folder stays, with what the uninstaller kept";
+            }
+        } else if (st->code==2 || st->code==5) {
+            st->status = IS_CANCELLED;
+            st->note   = st->code==2 ? Str{"cancelled, or consent declined"} : Str{"cancelled"};
+        } else {
+            st->status = IS_FAILED;
+            st->note   = concat(a, "still registered; the uninstaller exited with ",
+                                exitcode(a, st->code));
+        }
+        return;
+    }
     for (iz i = 0; i < now->list.len; i++) {
         Install *in = &now->list[i];
         if (!in->present) {
@@ -731,7 +911,10 @@ static void installfeed(InstallTask *t)
     spec.s[2] = t->ask.tempdir;
     spec.s[3] = st->dir;
     spec.n[1] = st->kind == STEP_EXTRA;
-    if (t->fakeinst.len) {
+    if (t->fakeinst.len && t->plan.mode==PLAN_UNINSTALL) {
+        spec.n[0] = st->regid;  // its registration goes; the folder stays
+        spec.n[2] = 2;
+    } else if (t->fakeinst.len) {
         // Registered as the fixture's are: a DLC under its game's id
         i64 id   = t->view.lib->games[t->plan.game].id;
         i64 base = st->kind==STEP_DLC ? id : 0;
@@ -800,7 +983,9 @@ static void installdone(Task *task, JobDone *d)
             t->inst       = o->snap;
             t->marks.inst = &t->inst->inst;
             t->view = computeview(t->perm, &t->lib->lib, &t->scan->scan, &t->vf, &t->marks);
-            t->plan = planinstall(t->perm, &t->view, &t->ask);
+            t->plan = t->ask.mode==PLAN_UNINSTALL
+                    ? planuninstall(t->perm, &t->view, &t->ask)
+                    : planinstall(t->perm, &t->view, &t->ask);
             installcheck(t);
             if (t->plan.refuse.len || !t->verifyfirst || !t->verify.len) {
                 t->stage = IN_READY;
@@ -939,7 +1124,7 @@ static InstallTask *startinstall(Engine *e, Arena *perm, Fs *fs, Str aliases,
 static void installpick(InstallTask *t, iz step, b32 on)
 {
     InstallStep *st = t->plan.steps.data + step;
-    if (t->stage==IN_READY && st->kind==STEP_DLC &&
+    if (t->stage==IN_READY && st->kind==STEP_DLC && t->plan.mode==PLAN_INSTALL &&
             (st->status==IS_READY || st->status==IS_OFF)) {
         st->status = on ? IS_READY : IS_OFF;
     }
@@ -959,7 +1144,7 @@ static b32 installlogs(InstallTask *t, Str logs)
         print(&b, logs);
         putbyte(&b, '/');
         print(&b, g->slug.len ? g->slug : idkey(t->perm, g->id));
-        putbyte(&b, '-');
+        print(&b, t->plan.mode==PLAN_UNINSTALL ? Str("-uninstall-") : Str("-"));
         printpad(&b, c.year, 4);
         printpad(&b, c.month, 2);
         printpad(&b, c.day, 2);
@@ -971,7 +1156,9 @@ static b32 installlogs(InstallTask *t, Str logs)
         print(&b, (i64)i+1);
         print(&b, ".log");
         st->log  = finish(&b);
-        st->args = setupargs(t->perm, st->dir, st->inno, st->log);
+        st->args = t->plan.mode==PLAN_UNINSTALL
+                 ? uninstargs(t->perm, st->log)
+                 : setupargs(t->perm, st->dir, st->inno, st->log);
         if (!innopathok(st->log)) {
             return 0;
         }
@@ -1012,12 +1199,13 @@ static void installcancel(InstallTask *t)
 }
 
 // What a step's status says, in a word.
-static Str stepword(u8 status)
+static Str stepword(u8 status, u8 mode = PLAN_INSTALL)
 {
+    b32 un = mode == PLAN_UNINSTALL;
     switch (status) {
-    case IS_READY:     return "install";
+    case IS_READY:     return un ? Str("uninstall") : Str("install");
     case IS_OFF:       return "left out";
-    case IS_DONE:      return "installed";
+    case IS_DONE:      return un ? Str("uninstalled") : Str("installed");
     case IS_CANCELLED: return "cancelled";
     case IS_FAILED:    return "FAILED";
     case IS_SKIPPED:   return "skipped";

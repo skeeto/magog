@@ -1828,10 +1828,15 @@ static void printstep(Out *out, Arena scratch, InstallStep *st, b32 cmdline)
         print(out, " \xc2\xb7 ");
         print(out, st->ver);
     }
-    print(out, " \xc2\xb7 ");
-    print(out, (i64)st->nparts);
-    print(out, st->nparts==1 ? Str(" file, ") : Str(" files, "));
-    printsize(out, st->bytes);
+    if (st->set >= 0) {
+        print(out, " \xc2\xb7 ");
+        print(out, (i64)st->nparts);
+        print(out, st->nparts==1 ? Str(" file, ") : Str(" files, "));
+        printsize(out, st->bytes);
+    } else if (st->bytes >= 0) {
+        print(out, " \xc2\xb7 about ");  // an uninstall, as Inno estimated it
+        printsize(out, st->bytes);
+    }
     putbyte(out, '\n');
     if (cmdline) {
         print(out, "           \"");
@@ -1842,12 +1847,15 @@ static void printstep(Out *out, Arena scratch, InstallStep *st, b32 cmdline)
     }
 }
 
-// Install a game with its downloaded DLC, or one installer: the plan
-// and its command lines, and with --yes, each installer in turn.
-static i32 cmdinstall(App *app, Arena scratch, Opts *o)
+// Install a game with its downloaded DLC, or one installer; or
+// uninstall a game with its DLC: the plan and its command lines, and
+// with --yes, each program in turn.
+static i32 runinstall(App *app, Arena scratch, Opts *o, u8 mode)
 {
-    if (o->args.len != 1) {
-        complain(app, "usage: magog install SEL [--dir DIR] [--yes]");
+    b32 un = mode == PLAN_UNINSTALL;
+    if (o->args.len!=1 || (un && o->dir.len)) {
+        complain(app, un ? Str("usage: magog uninstall GAME [--yes]")
+                         : Str("usage: magog install SEL [--dir DIR] [--yes]"));
         return 1;
     } else if (!MAGOG_INSTALLS) {
         complain(app, "games are installed on Windows only");
@@ -1862,7 +1870,11 @@ static i32 cmdinstall(App *app, Arena scratch, Opts *o)
     Str      sel = o->args[0];
     i32      gi  = findgame(lib, scratch, sel);
     i32      set = -1;
-    if (gi < 0) {
+    if (gi<0 && un) {
+        complain(app, sel, " is no game of the library");
+        closesession(s);
+        return 1;
+    } else if (gi < 0) {
         Slice<i32> fs = lookupname(lib, scratch, sel);
         if (fs.len) {
             set = lib->files[fs[0]].set;
@@ -1876,6 +1888,7 @@ static i32 cmdinstall(App *app, Arena scratch, Opts *o)
     }
 
     InstallAsk ask = {};
+    ask.mode    = mode;
     ask.game    = gi;
     ask.set     = set;
     ask.langs   = s->flt.langs;
@@ -1887,7 +1900,7 @@ static i32 cmdinstall(App *app, Arena scratch, Opts *o)
                                   &s->flt, s->marks, s->lib, ask, busy, o->yes);
     t->canlog = s->lock >= 0;
     Out *out = app->out;
-    if (o->yes) {
+    if (o->yes && !un) {
         print(out, "==> Checking the installers first\n");
         flush(out);
     }
@@ -1911,13 +1924,14 @@ static i32 cmdinstall(App *app, Arena scratch, Opts *o)
     print(out, p->title);
     putbyte(out, '\n');
     if (p->refuse.len) {
-        complain(app, "cannot install ", p->title, concat(&scratch, ": ", p->refuse));
+        complain(app, un ? Str("cannot uninstall ") : Str("cannot install "),
+                 p->title, concat(&scratch, ": ", p->refuse));
         installcancel(t);
         closesession(s);
         return 1;
     }
     installlogs(t, concat(&scratch, app->datadir, "/logs"));  // as named when run
-    print(out, "    into ");
+    print(out, un ? Str("    from ") : Str("    into "));
     print(out, shownpath(&scratch, p->target));
     putbyte(out, '\n');
     for (iz i = 0; i < p->steps.len; i++) {
@@ -1928,7 +1942,19 @@ static i32 cmdinstall(App *app, Arena scratch, Opts *o)
         print(out, p->notes[i]);
         putbyte(out, '\n');
     }
-    if (!o->yes) {
+    if (p->warn.len) {
+        print(out, "    warning: ");
+        print(out, p->warn);
+        putbyte(out, '\n');
+    }
+    if (!o->yes && un) {
+        print(out, "nothing changed; to go ahead: magog uninstall ");
+        print(out, sel);
+        print(out, " --yes\n");
+        installcancel(t);
+        closesession(s);
+        return 0;
+    } else if (!o->yes) {
         if (t->nunverified) {
             print(out, "    ");
             print(out, (i64)t->nunverified);
@@ -1952,13 +1978,16 @@ static i32 cmdinstall(App *app, Arena scratch, Opts *o)
         return 0;
     }
 
-    print(out, "==> Installing: Windows asks for consent to each installer\n");
+    print(out, un ? Str("==> Uninstalling: Windows asks for consent to each uninstaller,"
+                        " and GOG's asks about saved games\n")
+                  : Str("==> Installing: Windows asks for consent to each installer\n"));
     flush(out);
     installgo(t);
     i32 seen = -1;
     while (t->stage != IN_DONE) {
         if (os_interrupted(app->os) && !t->cancel) {
-            print(out, "==> Stopping after this installer (magog never stops one)\n");
+            print(out, un ? Str("==> Stopping after this uninstaller (magog never stops one)\n")
+                          : Str("==> Stopping after this installer (magog never stops one)\n"));
             flush(out);
             installcancel(t);
         }
@@ -1984,7 +2013,7 @@ static i32 cmdinstall(App *app, Arena scratch, Opts *o)
             continue;
         }
         print(out, "    ");
-        print(out, stepword(st->status));
+        print(out, stepword(st->status, mode));
         print(out, "  ");
         print(out, st->title);
         if (st->note.len) {
@@ -1999,6 +2028,21 @@ static i32 cmdinstall(App *app, Arena scratch, Opts *o)
         }
         r |= st->status != IS_DONE;
     }
+    if (p->left.len) {
+        print(out, "    its folder stays: ");
+        print(out, shownpath(&scratch, p->left));
+        putbyte(out, '\n');
+    }
     closesession(s);
     return r;
+}
+
+static i32 cmdinstall(App *app, Arena scratch, Opts *o)
+{
+    return runinstall(app, scratch, o, PLAN_INSTALL);
+}
+
+static i32 cmduninstall(App *app, Arena scratch, Opts *o)
+{
+    return runinstall(app, scratch, o, PLAN_UNINSTALL);
 }

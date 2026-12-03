@@ -1505,7 +1505,9 @@ int main()
     test_installjob(&t);
     test_installnames(&t);
     test_planinstall(&t);
+    test_planuninstall(&t);
     test_installtask(&t);
+    test_uninstalltask(&t);
     char *cache = getenv("MAGOG_CACHE");
     if (cache) {
         test_realcache(&t, Str{(u8 *)cache, (iz)__builtin_strlen(cache)});

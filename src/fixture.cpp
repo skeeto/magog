@@ -592,6 +592,41 @@ static b32 fixinstall(App *app, Arena a, Str target, i64 id, i64 base, Str name,
            savefile(app, a, rpath, finish(&b));
 }
 
+// Play an uninstaller for the window's tests under --fixture: id's
+// registration leaves the fixture's registry.json, and its folder stays,
+// as GOG's uninstaller leaves it when saved games are kept. Only below
+// the temporary folder. 0 on failure.
+static b32 fixuninstall(App *app, Arena a, Str target, i64 id)
+{
+    Os *os  = app->os;
+    Str tmp = os_tempdir(os, &a);
+    if (!belowdir(target, tmp)) {
+        return 0;
+    }
+    Str     rpath = concat(&a, app->datadir, "/registry.json");
+    JsonDoc doc   = jsonparse(&a, os_read(os, &a, rpath, 1<<24));
+    Str     sid   = idkey(&a, id);
+    Str     gkey  = concat(&a, "SOFTWARE\\GOG.com\\Games\\", sid);
+    Str     ikey  = concat(&a, concat(&a,
+        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\", sid), "_is1");
+    if (!doc.root) {
+        return 0;
+    }
+    Arena   ba = carve(&a, (iz)1<<20);  // the JSON grows apart from a
+    Buf     b(&ba);
+    JsonOut w = {&b};
+    putobject(&w);
+    for (Json *m = doc.root->child; m; m = m->next) {
+        if (!equalfold(m->key, gkey) && !equalfold(m->key, ikey)) {
+            putkey(&w, m->key);
+            putjson(&w, m);
+        }
+    }
+    putend(&w);
+    putbyte(&b, '\n');
+    return savefile(app, a, rpath, finish(&b));
+}
+
 static i32 cmdfixture(App *app, Arena a, Slice<Str> args)
 {
     if (args.len != 3) {

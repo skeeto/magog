@@ -391,6 +391,107 @@ static void test_planinstall(Test *t)
            "refused: Omega: The Return\xe2\x84\xa2 was installed by Galaxy: install its DLC there");
 }
 
+static void test_planuninstall(Test *t)
+{
+    Arena a   = t->perm;
+    App  *app = newapp(&a);
+    Os   *os  = app->os;
+    tomega(app, &a);
+    Library    lib  = fixbuild(app, &a);
+    Filter     none = {};
+    Arena      tmp  = carve(&a, 1<<20);
+    Scan       s    = scanfolder(os, &a, tmp, &lib, &none, "/lib");
+    ViewFilter flt  = defaultfilter(&a);
+    Installs   ins  = {};
+    Marks      mk   = {};
+    mk.inst = &ins;
+    View v = computeview(&a, &lib, &s, &flt, &mk);
+
+    InstallAsk ask = {};
+    ask.mode    = PLAN_UNINSTALL;
+    ask.game    = 0;
+    ask.set     = -1;
+    ask.datadir = "C:/Data/magog";
+    ask.tempdir = "C:/Temp";
+    InstallPlan p = planuninstall(&a, &v, &ask);
+    expect(t, "unplan.none", tplanstr(&a, &p),
+           "refused: Omega: The Return\xe2\x84\xa2 isn't installed");
+
+    // The game and two DLC, by id, their uninstallers out of that order
+    Install list[3] = {};
+    Str     dir     = "C:/Temp/GOG Games/Om";
+    for (i32 i = 0; i < 3; i++) {
+        list[i].id      = i ? 2000+i : 1;
+        list[i].base    = i ? 1 : 0;
+        list[i].kind    = INST_OFFLINE;
+        list[i].present = 1;
+        list[i].path    = dir;
+        list[i].ver     = "2";
+        list[i].size    = 1024;
+        list[i].unnum   = i==1 ? 2 : i==2 ? 1 : 0;
+        list[i].uninst  = concat(&a, dir, i==1 ? Str("/unins002.exe")
+                                        : i==2 ? Str("/unins001.exe") : Str("/unins000.exe"));
+    }
+    list[0].name = "Omega: The Return";
+    list[1].name = "Omega Bonus";
+    list[2].name = "Omega Extra";
+    ins.list = {list, 3, 3};
+    p = planuninstall(&a, &v, &ask);
+    expect(t, "unplan.all", tplanstr(&a, &p),
+        "dlc Omega Bonus > C:/Temp/GOG Games/Om 0p 1024b; "
+        "dlc Omega Extra > C:/Temp/GOG Games/Om 0p 1024b; "
+        "game Omega: The Return\xe2\x84\xa2 > C:/Temp/GOG Games/Om 0p 1024b"
+        " | GOG's uninstaller asks whether to keep saved games. Yes keeps the folder, "
+        "with the saves and every file it didn't install; No deletes the whole folder.");
+    expect(t, "unplan.exe", p.steps[0].exe, "C:/Temp/GOG Games/Om/unins002.exe");
+    expect(t, "unplan.regid", istr(&a, p.steps[0].regid), "2001");
+    expect(t, "unplan.copied", istr(&a, p.target.data!=dir.data &&
+                                        p.steps[2].exe.data!=list[0].uninst.data), "1");
+    expect(t, "unplan.nowarn", p.warn, {});
+
+    // Saves inside the folder
+    list[0].saves = "C:/Temp/GOG Games/Om/saves";
+    p = planuninstall(&a, &v, &ask);
+    expect(t, "unplan.saves", p.warn,
+           "Its saved games are in C:\\Temp\\GOG Games\\Om\\saves, inside that folder: "
+           "answer Yes to keep them.");
+    list[0].saves = {};
+
+    // Refused
+    struct { i32 which; Str path; i32 kind; b32 present; b32 uninst; Str want; } bad[] = {
+        {0, dir, INST_GALAXY, 1, 1,
+         "refused: Omega: The Return\xe2\x84\xa2 was installed by Galaxy: uninstall it there"},
+        {0, dir, INST_OFFLINE, 0, 1,
+         "refused: Omega: The Return\xe2\x84\xa2's folder is gone, and its uninstaller with it"},
+        {0, dir, INST_OFFLINE, 1, 0,
+         "refused: Omega: The Return\xe2\x84\xa2 has no uninstaller its registration and "
+         "Inno Setup's agree on"},
+        {2, dir, INST_OFFLINE, 1, 0,
+         "refused: its DLC Omega Extra has no uninstaller its registration and "
+         "Inno Setup's agree on"},
+        {0, "C:/", INST_OFFLINE, 1, 1, "refused: its folder is a drive's root"},
+        {0, "C:/Data/magog/Om", INST_OFFLINE, 1, 1,
+         "refused: its folder holds, or is in, the library or the data folder"},
+        {0, "C:/Data", INST_OFFLINE, 1, 1,
+         "refused: its folder holds, or is in, the library or the data folder"},
+        #if MAGOG_DEVGUARD
+        {0, "D:/Games/Om", INST_OFFLINE, 1, 1,
+         "refused: a development build uninstalls only under C:\\Temp"},
+        #endif
+    };
+    for (iz i = 0; i < countof(bad); i++) {
+        Install keep = list[bad[i].which];
+        Install *in  = list + bad[i].which;
+        in->path    = bad[i].path;
+        in->kind    = bad[i].kind;
+        in->present = bad[i].present;
+        in->uninst  = bad[i].uninst ? in->uninst : Str{};
+        p = planuninstall(&a, &v, &ask);
+        expect(t, concat(&a, "unplan.refused ", istr(&a, i)), tplanstr(&a, &p), bad[i].want);
+        *in = keep;
+    }
+}
+
 // Plays the installers: each registers as GOG's would.
 struct TiHook {
     App *app;
@@ -569,4 +670,145 @@ static void test_installtask(Test *t)
     release(lib);
     enginequit(e);
     expect(t, "installtask.regions", istr(&a, app->regions), "0");
+}
+
+// Omega installed with its Bonus DLC, as GOG's installers leave them.
+static void tomegainstalled(Os *os, Arena a)
+{
+    Str dir = "C:\\Temp\\GOG Games\\Omega - The Return";
+    vmkdir(os, "C:/Temp/GOG Games/Omega - The Return");
+    struct { Str id, base, name, unins; } regs[] = {
+        {"1",    {},  "Omega: The Return", "unins000.exe"},
+        {"2001", "1", "Omega Bonus",       "unins001.exe"},
+    };
+    for (iz i = 0; i < countof(regs); i++) {
+        Str exe = concat(&a, concat(&a, dir, "\\"), regs[i].unins);
+        treg(os, a, regs[i].id, "path", dir);
+        treg(os, a, regs[i].id, "gameName", regs[i].name);
+        treg(os, a, regs[i].id, "ver", "2");
+        treg(os, a, regs[i].id, "uninstallCommand", exe);
+        if (regs[i].base.len) {
+            treg(os, a, regs[i].id, "dependsOn", regs[i].base);
+        }
+        tinno(os, a, regs[i].id, exe, 1);
+        vput(os, concat(&a, "C:/Temp/GOG Games/Omega - The Return/", regs[i].unins), "x");
+    }
+}
+
+// Plays the uninstallers: spawn N removes the registration gone[N].
+struct TuHook {
+    Str gone[4];
+};
+
+static void tuhook(Os *os, i32 event, iz n)
+{
+    TuHook *h = (TuHook *)os->hookctx;
+    if (event!=HOOK_SPAWN || n>=countof(h->gone) || !h->gone[n].len) {
+        return;
+    }
+    Arena a = carve(&os->mem, 1<<12);  // apart: the registry keeps its own
+    vregdel(os, concat(&a, "SOFTWARE\\GOG.com\\Games\\", h->gone[n]));
+    vregdel(os, concat(&a, concat(&a,
+        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\", h->gone[n]), "_is1"));
+}
+
+static InstallTask *tustart(Arena *a, Engine *e, Fs *fs, Snapshot *lib)
+{
+    ViewFilter flt = defaultfilter(a);
+    Marks      mk  = {};
+    InstallAsk ask = {};
+    ask.mode    = PLAN_UNINSTALL;
+    ask.set     = -1;
+    ask.root    = "C:/Temp/GOG Games";
+    ask.datadir = e->app->datadir;
+    ask.tempdir = "C:/Temp";
+    InstallTask *t = startinstall(e, a, fs, {}, &flt, &mk, lib, ask, 0, 1);
+    t->canlog = 1;
+    while (t->stage<IN_READY && enginepump(e, 0)) {
+        installstep(t);
+    }
+    return t;
+}
+
+static Str tunsteps(Arena *a, InstallTask *t)
+{
+    Buf b(a);
+    for (iz i = 0; i < t->plan.steps.len; i++) {
+        InstallStep *s = t->plan.steps.data + i;
+        print(&b, i ? Str{"; "} : Str{});
+        print(&b, stepword(s->status, t->plan.mode));
+        if (s->note.len) {
+            print(&b, " (");
+            print(&b, s->note);
+            print(&b, ")");
+        }
+    }
+    return finish(&b);
+}
+
+static void test_uninstalltask(Test *t)
+{
+    Arena a   = t->perm;
+    App  *app = newapp(&a);
+    Os   *os  = app->os;
+    tomega(app, &a);
+    Fs  *fs = fixfs(app, &a);
+    i32  counts[POOL_COUNT] = {};
+    counts[POOL_DISK] = 1;
+    counts[POOL_AUX]  = 1;
+    counts[POOL_BULK] = 1;
+    counts[POOL_PROC] = 1;
+    Engine *e = newengine(app, counts, 0);
+    JobSpec lj = {};
+    lj.kind = JOB_LIBRARY;
+    lj.n[0] = I64MAX;
+    Snapshot *lib = runone(e, &a, POOL_AUX, lj).snap;
+    TuHook h = {};
+    os->hook    = tuhook;
+    os->hookctx = &h;
+
+    // Not installed
+    InstallTask *it = tustart(&a, e, fs, lib);
+    expect(t, "untask.none", it->plan.refuse, "Omega: The Return\xe2\x84\xa2 isn't installed");
+    installcancel(it);
+
+    // Both go, the DLC first; the folder stays behind
+    tomegainstalled(os, a);
+    h.gone[0] = "2001";
+    h.gone[1] = "1";
+    it = tustart(&a, e, fs, lib);
+    expect(t, "untask.ready", istr(&a, it->stage), istr(&a, IN_READY));
+    expect(t, "untask.refuse", it->plan.refuse, {});
+    expect(t, "untask.verify", istr(&a, it->nunverified), "0");
+    tirun(e, it);
+    expect(t, "untask.done", tunsteps(&a, it),
+           "uninstalled; uninstalled (its folder stays, with what the uninstaller kept)");
+    expect(t, "untask.left", it->plan.left, "C:/Temp/GOG Games/Omega - The Return");
+    Str spawns = vspawns(os);
+    expect(t, "untask.spawn0", cut(spawns, '|').head,
+           "C:/Temp/GOG Games/Omega - The Return/unins001.exe");
+    Str want = "|/SILENT /SUPPRESSMSGBOXES /NORESTART /LOG=\"\\data\\logs\\omega-uninstall-";
+    expect(t, "untask.args0", istr(&a, find(spawns, want)>0), "1");
+    expect(t, "untask.target", istr(&a, find(spawns, ".log\"|C:/Temp|C:/Temp/GOG Games/Omega - The Return\n")>0), "1");
+
+    // Declined: the game's skipped
+    tomegainstalled(os, a);
+    h.gone[2] = {};
+    os->spawncode[2] = 2;
+    it = tustart(&a, e, fs, lib);
+    tirun(e, it);
+    expect(t, "untask.declined", tunsteps(&a, it),
+           "cancelled (cancelled, or consent declined); skipped");
+    expect(t, "untask.declined.left", it->plan.left, {});
+
+    // Ran, yet still registered
+    InstallTask *again = tustart(&a, e, fs, lib);
+    tirun(e, again);
+    expect(t, "untask.failed", tunsteps(&a, again),
+           "FAILED (still registered; the uninstaller exited with 0); skipped");
+
+    os->hook = 0;
+    release(lib);
+    enginequit(e);
+    expect(t, "untask.regions", istr(&a, app->regions), "0");
 }

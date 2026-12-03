@@ -58,7 +58,8 @@ enum : i32 {
                    //   stopped first, or OUT_FAILED (err). With n[2]
                    //   (--fixture, Debug builds), nothing runs: after a
                    //   while n[0] registers as s[1] "base|name|ver" in
-                   //   the fixture's registry, at s[3]
+                   //   the fixture's registry, at s[3]; with n[2] 2,
+                   //   n[0]'s registration goes instead
 };
 
 enum : i32 {
@@ -462,10 +463,6 @@ static void jobinstalls(Worker *w, Arena *a, JobSpec *j, JobOut *o)
     o->snap = s;
 }
 
-// A program held in a job with all it starts, which magog never ends:
-// a stop, quitting included, only stops the watching. An installer's
-// exit code says little (GOG's setups crash after a good install), so
-// the caller judges by the registration.
 // Whether a program is an Inno Setup installer: its loader's offset
 // table (Inno 5.1.5 and later) early in the file.
 static b32 innosetup(Os *os, Arena scratch, Str path)
@@ -476,6 +473,7 @@ static b32 innosetup(Os *os, Arena scratch, Str path)
 
 #if MAGOG_DEBUG
 static b32 fixinstall(App *, Arena, Str target, i64 id, i64 base, Str name, Str ver);
+static b32 fixuninstall(App *, Arena, Str target, i64 id);
 #endif
 
 // An installer played for the window's tests (--fixture).
@@ -493,8 +491,11 @@ static void jobsiminstall(Worker *w, Arena *a, JobSpec *j, JobOut *o)
     #if MAGOG_DEBUG
     Cut base = cut(j->s[1], '|');
     Cut name = cut(base.tail, '|');
-    if (fixinstall(w->e->app, *a, j->s[3], j->n[0], parseint(base.head).val,
-                   name.head, name.tail)) {
+    b32 ok   = j->n[2]==2
+             ? fixuninstall(w->e->app, *a, j->s[3], j->n[0])
+             : fixinstall(w->e->app, *a, j->s[3], j->n[0], parseint(base.head).val,
+                          name.head, name.tail);
+    if (ok) {
         o->status = OUT_EXITED;
         o->n[0]   = 0;
         o->ok     = 1;
@@ -505,6 +506,10 @@ static void jobsiminstall(Worker *w, Arena *a, JobSpec *j, JobOut *o)
     #endif
 }
 
+// A program held in a job with all it starts, which magog never ends:
+// a stop, quitting included, only stops the watching. An installer's
+// exit code says little (GOG's setups crash after a good install), so
+// the caller judges by the registration.
 static void jobinstall(Worker *w, Arena *a, JobSpec *j, JobOut *o)
 {
     Os *os = w->e->app->os;

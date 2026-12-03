@@ -38,6 +38,8 @@ static void usage(Out *o)
         "  install SEL       install a game (slug or id) with its downloaded\n"
         "                    DLC, or one installer (a file name); --dir DIR\n"
         "                    puts it in DIR, not C:\\GOG Games; --yes does it\n"
+        "  uninstall GAME    uninstall a game (slug or id) and its DLC with\n"
+        "                    their uninstallers; --yes does it\n"
         #endif
         "  alias [FOLDER GAME]  list folders matching no game, or confirm\n"
         "                    FOLDER as GAME's (slug or id); --undo forgets it\n"
@@ -925,6 +927,8 @@ static i32 app_main(Os *os, Arena a, Slice<Str> args)
         r = cmdrun(&app, a, &o);
     } else if (cmd == "install") {
         r = cmdinstall(&app, a, &o);
+    } else if (cmd == "uninstall") {
+        r = cmduninstall(&app, a, &o);
     #if MAGOG_DEBUG
     } else if (cmd == "fixture") {
         r = cmdfixture(&app, a, args);
