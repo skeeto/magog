@@ -95,6 +95,7 @@ extern "C" int       w32gui_findother(unsigned short const *cls);
 #include <windows.h>
 #include <objbase.h>
 #include <shellapi.h>
+#include <shlobj.h>    // SHOpenFolderAndSelectItems
 #include <shobjidl.h>  // IFileOpenDialog
 #include <dwmapi.h>
 #include <d3d11.h>
@@ -1153,6 +1154,18 @@ extern "C" int w32gui_opendir(void *p, unsigned short const *title,
 // "Game" folder next to "Game.bat"), or one found on the PATH.
 extern "C" int w32gui_reveal(unsigned short const *dir)
 {
+    // A file: its folder, with it selected (a "Folder" open of a file
+    // does nothing)
+    DWORD attr = GetFileAttributesW((wchar_t const *)dir);
+    if (attr!=INVALID_FILE_ATTRIBUTES && !(attr&FILE_ATTRIBUTE_DIRECTORY)) {
+        PIDLIST_ABSOLUTE id = ILCreateFromPathW((wchar_t const *)dir);
+        if (!id) {
+            return 0;
+        }
+        HRESULT hr = SHOpenFolderAndSelectItems(id, 0, 0, 0);
+        ILFree(id);
+        return SUCCEEDED(hr);
+    }
     SHELLEXECUTEINFOW e = {};
     e.cbSize  = sizeof(e);
     e.fMask   = SEE_MASK_CLASSNAME;
@@ -1380,6 +1393,7 @@ static void os_guititle(Os *os, Str title)
 
 static b32 os_guireveal(Os *, Arena scratch, Str dir)
 {
+    dir = clone(&scratch, dir);  // not the caller's to change
     for (iz i = 0; i < dir.len; i++) {
         dir.data[i] = dir.data[i]=='/' ? '\\' : dir.data[i];
     }
