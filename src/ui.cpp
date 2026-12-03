@@ -1042,6 +1042,58 @@ static i32 gamebyid(Gui *g, i64 id)
     return -1;
 }
 
+// Upgrade all, so far: "N upgraded; M skipped, title: reason; K not
+// tried".
+static void upqtally(Buf *b, Gui *g)
+{
+    print(b, (i64)g->upqdone);
+    print(b, " upgraded");
+    if (g->upqskip) {
+        print(b, "; ");
+        print(b, (i64)g->upqskip);
+        print(b, " skipped, ");
+        print(b, Str{g->upqwhy, g->upqwhylen});
+    }
+    i32 left = g->upqn - g->upqi + g->upqmore;
+    if (left) {
+        print(b, "; ");
+        print(b, (i64)left);
+        print(b, " not tried");
+    }
+}
+
+// Upgrade all: stop, after the notice of the one that stopped it (if
+// any), with how far it got.
+static void upqstop(Gui *g)
+{
+    g->upqrun = 0;
+    Arena a    = g->frame;
+    Str   lead = clone(&a, g->notice);
+    i32   tone = lead.len ? g->noticetone : TONE_AMBER;
+    Buf   b(&a, 1024);
+    print(&b, lead);
+    if (lead.len) {
+        print(&b, lead[lead.len-1]=='.' ? Str(" ") : Str(". "));
+    }
+    print(&b, "Upgrade all stopped: ");
+    upqtally(&b, g);
+    notice(g, finish(&b), tone);
+}
+
+// Upgrade all: a game skipped, its reason kept if first.
+static void upqskipped(Gui *g, Str title, Str why)
+{
+    g->upqskip++;
+    if (!g->upqwhylen) {
+        Arena a = g->frame;
+        Str   s = concat(&a, concat(&a, title, ": "), why);
+        g->upqwhylen = (i32)(s.len<countof(g->upqwhy) ? s.len : countof(g->upqwhy));
+        for (i32 i = 0; i < g->upqwhylen; i++) {
+            g->upqwhy[i] = s[i];
+        }
+    }
+}
+
 // Upgrade all: the next game's upgrade, once the last is over; at the
 // end, how it went.
 static void upqnext(Gui *g)
@@ -1049,24 +1101,28 @@ static void upqnext(Gui *g)
     if (!g->upqrun || g->setup) {
         return;
     }
-    Arena a   = g->frame;
-    Str   why = installwhy(g);
+    Str why = installwhy(g);
     if (why.len && !g->instsnap) {
         return;  // the installs, being read again: then the next
     } else if (why.len) {
-        g->upqrun = 0;
-        notice(g, concat(&a, "Upgrade all stopped: ", why), TONE_AMBER);
+        g->notice = {};
+        notice(g, why, TONE_AMBER);
+        upqstop(g);
         return;
     }
     while (g->upqi < g->upqn) {
-        i32 gi = gamebyid(g, g->upq[g->upqi++]);
+        i64 id = g->upq[g->upqi++];
+        i32 gi = gamebyid(g, id);
         if (gi >= 0) {
             openinstall(g, gi, -1, PLAN_UPGRADE);
             return;
         }
+        Arena a = g->frame;
+        upqskipped(g, idkey(&a, id), "it's no longer in the library");
     }
     g->upqrun = 0;
-    Buf b(&a, 512);
+    Arena a = g->frame;
+    Buf   b(&a, 1024);
     print(&b, "Upgraded ");
     print(&b, (i64)g->upqdone);
     print(&b, g->upqdone==1 ? Str(" game") : Str(" games"));
@@ -1076,21 +1132,12 @@ static void upqnext(Gui *g)
         print(&b, " skipped, ");
         print(&b, Str{g->upqwhy, g->upqwhylen});
     }
-    notice(g, finish(&b), g->upqskip ? TONE_AMBER : TONE_OK);
-}
-
-// Upgrade all: a plan refused is skipped, its reason kept if first.
-static void upqskipped(Gui *g, InstallTask *t)
-{
-    g->upqskip++;
-    if (!g->upqwhylen) {
-        Arena a = g->frame;
-        Str   s = concat(&a, concat(&a, t->plan.title, ": "), t->plan.refuse);
-        g->upqwhylen = (i32)(s.len<countof(g->upqwhy) ? s.len : countof(g->upqwhy));
-        for (i32 i = 0; i < g->upqwhylen; i++) {
-            g->upqwhy[i] = s[i];
-        }
+    if (g->upqmore) {
+        print(&b, "; ");
+        print(&b, (i64)g->upqmore);
+        print(&b, " more wait for the next Upgrade all");
     }
+    notice(g, finish(&b), g->upqskip||g->upqmore ? TONE_AMBER : TONE_OK);
 }
 
 // Move the install along, and report once it's over.
@@ -1116,16 +1163,18 @@ static void pumpinstall(Gui *g)
     }
     installstep(t);
     if (g->upqrun && t->stage==IN_READY && g->setupdlg) {
-        if (t->plan.refuse.len) {
-            upqskipped(g, t);  // and on to the next
-            installcancel(t);
+        // A Reinstall wasn't asked for: the game is already GOG's
+        // version (another upgraded it since the list was made)
+        if (t->plan.refuse.len || t->plan.mode!=PLAN_UPGRADE) {
+            upqskipped(g, t->plan.title, t->plan.refuse.len ? t->plan.refuse
+                                         : Str("it's already GOG's version"));
+            installcancel(t);  // and on to the next
             g->setup    = 0;
             g->setupdlg = 0;
             scheddirty(&g->sched);
             return;
-        } else if (!installgo(t)) {
-            g->upqrun = 0;  // its failure, in the notice
         }
+        installgo(t);  // a failure ends the task, and so the chain
     }
     i64 ran = (i64)t->next<<40 | t->nextv<<20 | (t->vtotal ? t->vdone*1000/t->vtotal : 0);
     if (t->stage==g->setupseen && ran==g->setupran) {
@@ -1140,6 +1189,9 @@ static void pumpinstall(Gui *g)
     if (t->stage != IN_DONE) {
         return;
     }
+    if (g->upqrun) {
+        g->notice = {};  // installnotice's, else none, to lead the chain's
+    }
     b32 bad = installnotice(g, t);
     if (g->upqrun) {
         InstallStep *gs = 0;
@@ -1147,7 +1199,7 @@ static void pumpinstall(Gui *g)
             gs = t->plan.steps[i].kind==STEP_GAME ? t->plan.steps.data+i : gs;
         }
         if (bad || t->cancel || t->fail.data || !gs || gs->status!=IS_DONE) {
-            g->upqrun = 0;  // the first that doesn't succeed stops the rest
+            upqstop(g);  // the first that doesn't succeed stops the rest
         } else {
             g->upqdone++;
         }
@@ -2773,10 +2825,14 @@ static void openaction(Gui *g, Slice<i32> games)
         if (installwhy(g).len || g->upqrun) {
             return;
         }
-        g->upqn = 0;
-        for (iz i = 0; i<games.len && g->upqn<countof(g->upq); i++) {
-            if (upgradable(&g->view, games[i])) {
+        g->upqn    = 0;
+        g->upqmore = 0;
+        for (iz i = 0; i < games.len; i++) {
+            b32 up = upgradable(&g->view, games[i]);
+            if (up && g->upqn<countof(g->upq)) {
                 g->upq[g->upqn++] = g->view.lib->games[games[i]].id;
+            } else {
+                g->upqmore += up;
             }
         }
         g->upqdlg = g->upqn > 0;
@@ -4964,6 +5020,11 @@ static void uiupgradeall(Gui *g)
     print(&h, (i64)g->upqn);
     print(&h, g->upqn==1 ? Str(" game") : Str(" games"));
     print(&h, ", one after another");
+    if (g->upqmore) {
+        print(&h, "; ");
+        print(&h, (i64)g->upqmore);
+        print(&h, " more wait for the next Upgrade all");
+    }
     text(finish(&h));
     ImGui::Spacing();
     f32 row  = ImGui::GetTextLineHeightWithSpacing();

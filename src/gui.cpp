@@ -302,8 +302,9 @@ struct Gui {
     i32          setupseen;  // its stage, as last drawn
     i64          setupran;   // its step and verify progress, as last drawn
     // Upgrade all: the games, by id, one task after another
-    i64          upq[256];
+    i64          upq[4096];
     i32          upqn;
+    i32          upqmore;    // upgradable, but past upq: left for next time
     i32          upqi;       // the next to start
     b32          upqdlg;     // its confirmation
     b32          upqrun;     // running: each plan goes ahead unasked

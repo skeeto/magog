@@ -552,6 +552,26 @@ static Str innoname(Str s)
     return s;
 }
 
+// A note on n installed DLC that stay as they are, because they have
+// what, or (null) are already GOG's version.
+static void dlcnote(Arena *perm, InstallPlan *r, i32 n, Str what)
+{
+    if (!n) {
+        return;
+    }
+    Buf b(perm);
+    print(&b, (i64)n);
+    if (!what.data) {
+        print(&b, n==1 ? Str{" installed DLC is"} : Str{" installed DLCs are"});
+        print(&b, " already GOG's version");
+    } else {
+        print(&b, n==1 ? Str{" installed DLC has"} : Str{" installed DLCs have"});
+        print(&b, what);
+    }
+    print(&b, n==1 ? Str(", and stays as it is.") : Str(", and stay as they are."));
+    note(perm, r, finish(&b));
+}
+
 // The installed games that Upgrade or Reinstall covers: the game, if
 // GOG's installer in its installed language is another version (or
 // for Reinstall, the same), and each of its installed DLC likewise,
@@ -603,6 +623,8 @@ static InstallPlan planupgrade(Arena *perm, View *v, InstallAsk *ask)
     Str lang     = setlang(lib, gv->upset);
     i32 nmissing = 0;
     i32 nsame    = 0;
+    i32 nnone    = 0;
+    i32 nmany    = 0;
     for (iz i = 0; i < ins->list.len; i++) {
         Install *d = &ins->list[i];
         if (d->base!=g->id || !d->present) {
@@ -620,21 +642,29 @@ static InstallPlan planupgrade(Arena *perm, View *v, InstallAsk *ask)
                                   " isn't in the library, and stays as it is."));
             continue;
         }
-        i32 ready = -1;
-        b32 any   = 0;
+        // Like the game's set: its installed version's, else the only one
+        i32 same = -1, only = -1, n = 0;
         for (i32 k = v->setbeg[ask->game]; k < v->setbeg[ask->game+1]; k++) {
-            FileSet *s = &lib->sets[k];
+            FileSet *s  = &lib->sets[k];
+            LibFile *f  = &lib->files[lib->members[s->member]];
             if (s->product!=p || s->kind!=KIND_INSTALLER || s->os!=OS_WINDOWS ||
-                    setlang(lib, k)!=lang) {
+                    (f->lang.len && f->lang!=lang &&
+                     !langmatch(f->lang, d->lang, d->code))) {
                 continue;
             }
-            any = 1;
-            if (ready<0 && setready(v, k)) {
-                ready = k;
-            }
+            same = same<0 && f->version==d->ver ? k : same;
+            only = k;
+            n++;
         }
-        if (ready < 0) {
-            nmissing += any;
+        i32 ready = same>=0 ? same : n==1 ? only : -1;
+        if (!n) {
+            nnone++;
+            continue;
+        } else if (ready < 0) {
+            nmany++;
+            continue;
+        } else if (!setready(v, ready)) {
+            nmissing++;
             continue;
         }
         InstallStep ds = setstep(perm, v, ready, r.target);
@@ -644,23 +674,15 @@ static InstallPlan planupgrade(Arena *perm, View *v, InstallAsk *ask)
         }
         ds.kind  = STEP_DLC;
         ds.regid = d->id;
-        ds.inno  = st.inno;
+        Str dinno = innoname(d->lang);
+        ds.inno  = dinno.len ? clone(perm, dinno) : st.inno;
         r.steps  = push(perm, r.steps, ds);
     }
-    if (nmissing) {
-        Buf b(perm);
-        print(&b, (i64)nmissing);
-        print(&b, nmissing==1 ? Str{" installed DLC has"} : Str{" installed DLCs have"});
-        print(&b, " no downloaded installer, and stays as it is.");
-        note(perm, &r, finish(&b));
-    }
-    if (nsame) {
-        Buf b(perm);
-        print(&b, (i64)nsame);
-        print(&b, nsame==1 ? Str{" installed DLC is"} : Str{" installed DLCs are"});
-        print(&b, " already GOG's version, and stays as it is.");
-        note(perm, &r, finish(&b));
-    }
+    dlcnote(perm, &r, nnone, " no Windows installer from GOG in its language");
+    dlcnote(perm, &r, nmany, " more than one Windows installer from GOG in its "
+                             "language, none of its version");
+    dlcnote(perm, &r, nmissing, " no downloaded installer");
+    dlcnote(perm, &r, nsame, Str{});
     note(perm, &r, r.mode==PLAN_UPGRADE
         ? Str("It installs over the install, into its folder: saved games, settings "
               "and files the installer doesn't ship stay, and the files it ships are "
@@ -1183,6 +1205,13 @@ static void judge(InstallTask *t, InstallStep *st, Installs *was, Installs *now)
             st->note   = concat(a, "still registered; the uninstaller exited with ",
                                 exitcode(a, st->code));
         }
+        return;
+    }
+    if (!now->ok) {
+        st->status = IS_FAILED;
+        st->note   = concat(a, "it ran, but the registrations couldn't be read "
+                               "afterwards; the installer exited with ",
+                            exitcode(a, st->code));
         return;
     }
     for (iz i = 0; i < now->list.len; i++) {

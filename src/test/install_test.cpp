@@ -1071,6 +1071,31 @@ static void test_planupgrade(Test *t)
             list[k] = keep[k];
         }
     }
+
+    // In German, which GOG lists none of the DLC in: each is told of
+    vput(os, "/lib/omega/setup_omega_de.exe", nbytes(&a, 100));
+    s = scanfolder(os, &a, tmp, &lib, &none, "/lib");
+    for (i32 k = 0; k < 3; k++) {
+        list[k].lang = "german";
+        list[k].code = "de-DE";
+    }
+    v = computeview(&a, &lib, &s, &flt, &mk);
+    p = planupgrade(&a, &v, &ask);
+    expect(t, "upplan.dlcnone", tplanstr(&a, &p), concat(&a,
+        "game Omega: The Return\xe2\x84\xa2 > C:/Temp/GOG Games/Om /LANG=german 1p 100b"
+        " | 2 installed DLCs have no Windows installer from GOG in its language, "
+        "and stay as they are. | ", upnote));
+
+    // A DLC installed in English keeps its own language's installer
+    list[1].lang = "english";
+    list[1].code = "en-US";
+    v = computeview(&a, &lib, &s, &flt, &mk);
+    p = planupgrade(&a, &v, &ask);
+    expect(t, "upplan.dlcownlang", tplanstr(&a, &p), concat(&a,
+        "game Omega: The Return\xe2\x84\xa2 > C:/Temp/GOG Games/Om /LANG=german 1p 100b; "
+        "dlc Omega Bonus > C:/Temp/GOG Games/Om /LANG=english 1p 20b"
+        " | 1 installed DLC has no Windows installer from GOG in its language, "
+        "and stays as it is. | ", upnote));
 }
 
 // Plays installers over an install: spawn N writes ver[N] into the

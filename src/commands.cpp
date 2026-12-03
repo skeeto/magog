@@ -1903,7 +1903,7 @@ static i32 runinstall(App *app, Arena scratch, Opts *o, u8 mode)
         print(&again, q ? Str("\"") : Str(""));
     }
     print(&again, " --yes");
-    i32 r = runplan(app, scratch, s, o, mode, gi, set, finish(&again));
+    i32 r = !!runplan(app, scratch, s, o, mode, gi, set, finish(&again));
     closesession(s);
     return r;
 }
@@ -1956,7 +1956,7 @@ static i32 runplan(App *app, Arena scratch, Session *s, Opts *o, u8 mode, i32 gi
         complain(app, concat(&scratch, concat(&scratch, "cannot ", stepword(IS_READY, p->mode)), " "),
                  p->title, concat(&scratch, ": ", p->refuse));
         installcancel(t);
-        return 1;
+        return 2;  // refused: nothing ran
     }
     installlogs(t, concat(&scratch, app->datadir, "/logs"));  // as named when run
     print(out, un ? Str("    from ") : p->mode!=PLAN_INSTALL ? Str("    in ") : Str("    into "));
@@ -2068,10 +2068,20 @@ static i32 cmduninstall(App *app, Arena scratch, Opts *o)
     return runinstall(app, scratch, o, PLAN_UNINSTALL);
 }
 
+static b32 hasgame(Slice<i32> games, i32 g)
+{
+    for (iz i = 0; i < games.len; i++) {
+        if (games[i] == g) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // Upgrade games, each in its turn: GOG's installer over the install,
 // or the same version's again (Reinstall). "all" is each game with an
-// upgrade ready. With --yes, the first that doesn't succeed stops the
-// rest.
+// upgrade ready. With --yes, the first that runs and doesn't succeed
+// stops the rest; a refused one is passed over.
 static i32 cmdupgrade(App *app, Arena scratch, Opts *o)
 {
     if (!o->args.len || o->dir.len) {
@@ -2093,7 +2103,9 @@ static i32 cmdupgrade(App *app, Arena scratch, Opts *o)
         if (o->args[i] == "all") {
             all = 1;
             for (i32 g = 0; g < (i32)lib->games.len; g++) {
-                games = upgradable(&s->view, g) ? push(&scratch, games, g) : games;
+                if (upgradable(&s->view, g) && !hasgame(games, g)) {
+                    games = push(&scratch, games, g);
+                }
             }
             continue;
         }
@@ -2103,7 +2115,7 @@ static i32 cmdupgrade(App *app, Arena scratch, Opts *o)
             closesession(s);
             return 1;
         }
-        games = push(&scratch, games, g);
+        games = hasgame(games, g) ? games : push(&scratch, games, g);
     }
     if (!games.len && all) {
         print(app->out, "no installed game has an upgrade ready\n");
@@ -2120,14 +2132,21 @@ static i32 cmdupgrade(App *app, Arena scratch, Opts *o)
     print(&again, " --yes");
     Str go = finish(&again);
 
+    // A refused game is passed over, as in the window, but one that
+    // ran and didn't succeed, or Ctrl+C, stops the rest
     i32 r = 0;
-    for (iz i = 0; i < games.len && !os_interrupted(app->os); i++) {
+    iz  i = 0;
+    for (; i < games.len && !os_interrupted(app->os); i++) {
         i32 one = runplan(app, scratch, s, o, PLAN_UPGRADE, games[i], -1, go);
-        r |= one;
-        if (one && o->yes && i+1<games.len) {
-            print(app->out, "==> Stopping: the rest aren't upgraded\n");
+        r |= !!one;
+        if (one==1 && o->yes) {
+            i++;
             break;
         }
+    }
+    if (i < games.len) {
+        print(app->out, "==> Stopping: the rest aren't upgraded\n");
+        r = 1;
     }
     closesession(s);
     return r;
