@@ -704,6 +704,16 @@ t16() {
     check "nothing is left in !Temp" nofiles
 }
 
+t17() {
+    begin 17 "installed games, read from the registry"
+    run inst installed
+    check "installed succeeds" [ $RC = 0 ]
+    run all installed --all
+    check "installed --all succeeds" [ $RC = 0 ]
+    check "--all lists at least as many" [ "$(grep -c . "$OUT/all")" -ge "$(grep -c . "$OUT/inst")" ]
+    check "nothing was made in the library" [ -z "$(ls -A "$L")" ]
+}
+
 # Signed URLs and the token never reach disk or logs.
 privacy() {
     CUR=privacy
@@ -713,7 +723,7 @@ privacy() {
     check "none found" [ -z "$hits" ]
 }
 
-tests=${*:-"1 2 3 4 5 6 7 8 9 10 11 11b 12 13 13r 14 15 16"}
+tests=${*:-"1 2 3 4 5 6 7 8 9 10 11 11b 12 13 13r 14 15 16 17"}
 for t in $tests; do
     t$t
 done

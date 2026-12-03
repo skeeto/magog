@@ -49,6 +49,7 @@ enum : i32 {
                    //   those empty, innermost first, unless Galaxy runs
                    //   (err, n[0] 1); data: those still there, one per
                    //   line; not ok if one was refused
+    JOB_INSTALLS,  // the games installed (installs.cpp), as a snapshot
 };
 
 // What a JOB_API returns in data, comma-separated
@@ -429,6 +430,15 @@ static void jobscan(Worker *w, Arena *a, JobSpec *j, JobOut *o)
     o->snap = s;
 }
 
+static void jobinstalls(Worker *w, Arena *a, JobOut *o)
+{
+    Snapshot *s = jobsnapshot(w, SNAP_INSTALLS, o);
+    if (!s) return;
+    s->inst = readinstalls(w->e->app->os, &s->mem, *a);
+    o->ok   = 1;
+    o->snap = s;
+}
+
 // Only GOG's image servers, over https: https://images-N.gog-statics.com/
 static b32 iconurlok(Str url)
 {
@@ -523,6 +533,7 @@ static JobOut runjob(Worker *w, Arena *a, JobSpec *j)
     case JOB_TRASHSTAT:jobtrashstat(w, a, j, &o);break;
     case JOB_TRASH:   jobtrash(w, a, j, &o);   break;
     case JOB_SWEEP:   jobsweep(w, a, j, &o);   break;
+    case JOB_INSTALLS:jobinstalls(w, a, &o);   break;
     case JOB_LOGIN:
         o.err = tokenlogin(app, *a, j->s[0]);
         o.err = o.err.data ? o.err : Str{};

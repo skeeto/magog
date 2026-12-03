@@ -103,8 +103,19 @@ struct VEnv {
     Str   value;
 };
 
+// A registry value, or with a null name a key that exists, of
+// HKEY_LOCAL_MACHINE's 32-bit view (os_regread).
+struct VReg {
+    VReg *next;
+    Str   key;
+    Str   name;
+    Str   text;
+    i64   num;   // -1 for a string
+};
+
 struct Os {
     Arena    mem;       // file contents and names live here
+    VReg    *reg;       // newest first
     VFile   *files;     // newest first
     VRoute  *routes;
     VEnv    *env;
@@ -918,6 +929,88 @@ static void os_keepawake(Os *os, b32 on)
     os->awake += on ? 1 : -1;
 }
 
+// Set a string value, replacing one of the same name; a null name only
+// makes the key.
+static void vreg(Os *os, Str key, Str name, Str text)
+{
+    for (VReg *r = os->reg; r && name.data; r = r->next) {
+        if (equalfold(r->key, key) && r->name.data && equalfold(r->name, name)) {
+            r->text = clone(&os->mem, text);
+            r->num  = -1;
+            return;
+        }
+    }
+    VReg *r = alloc<VReg>(&os->mem);
+    r->key  = clone(&os->mem, key);
+    r->name = name.data ? clone(&os->mem, name) : Str{};
+    r->text = clone(&os->mem, text);
+    r->num  = -1;
+    r->next = os->reg;
+    os->reg = r;
+}
+
+static void vregnum(Os *os, Str key, Str name, i64 num)
+{
+    vreg(os, key, name, {});
+    for (VReg *r = os->reg; r; r = r->next) {
+        if (equalfold(r->key, key) && r->name.data && equalfold(r->name, name)) {
+            r->text = {};
+            r->num  = num;
+        }
+    }
+}
+
+// Remove a key, its values and its subkeys.
+static void vregdel(Os *os, Str key)
+{
+    for (VReg **p = &os->reg; *p;) {
+        Str k = (*p)->key;
+        if (equalfold(k, key) || (k.len>key.len && k[key.len]=='\\' &&
+                equalfold(takehead(k, key.len), key))) {
+            *p = (*p)->next;
+        } else {
+            p = &(*p)->next;
+        }
+    }
+}
+
+static RegKey os_regread(Os *os, Arena *a, Str key)
+{
+    RegKey r = {};
+    RegValue **tail = &r.values;
+    // Oldest first, as a key lists them in the order they were made
+    iz    n   = 0;
+    for (VReg *v = os->reg; v; v = v->next) n++;
+    VReg **all = alloc<VReg *>(a, n);
+    n = 0;
+    for (VReg *v = os->reg; v; v = v->next) all[n++] = v;
+    for (iz i = n-1; i >= 0; i--) {
+        VReg *v = all[i];
+        Str   k = v->key;
+        if (equalfold(k, key)) {
+            r.ok = 1;
+            if (v->name.data) {
+                RegValue *rv = alloc<RegValue>(a);
+                rv->name = clone(a, v->name);
+                rv->text = v->num<0 ? clone(a, v->text) : Str{};
+                rv->text.data = v->num<0 && !rv->text.data ? (u8 *)"" : rv->text.data;
+                rv->num  = v->num;
+                *tail = rv;
+                tail  = &rv->next;
+            }
+        } else if (k.len>key.len && k[key.len]=='\\' && equalfold(takehead(k, key.len), key)) {
+            r.ok = 1;
+            Str sub = cut(cuthead(k, key.len+1), '\\').head;
+            b32 dup = 0;
+            for (iz s = 0; s < r.subs.len; s++) {
+                dup |= equalfold(r.subs[s], sub);
+            }
+            r.subs = dup ? r.subs : push(a, r.subs, clone(a, sub));
+        }
+    }
+    return r;
+}
+
 static b32 os_openurl(Os *, Arena, Str) { return 0; }
 static u32 os_clipseq(Os *) { return 0; }
 static Str os_clipboard(Os *, Arena *) { return {}; }
@@ -1254,6 +1347,7 @@ static Str istr(Arena *a, i64 v)
 #include "test/queue_test.cpp"
 #include "test/trash_test.cpp"
 #include "test/alias_test.cpp"
+#include "test/installs_test.cpp"
 
 int main()
 {
@@ -1314,6 +1408,8 @@ int main()
     test_longpath(&t);
     test_bytesleft(&t);
     test_queue(&t);
+    test_installs(&t);
+    test_instpaths(&t);
     char *cache = getenv("MAGOG_CACHE");
     if (cache) {
         test_realcache(&t, Str{(u8 *)cache, (iz)__builtin_strlen(cache)});

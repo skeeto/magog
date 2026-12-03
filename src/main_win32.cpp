@@ -58,6 +58,8 @@ enum : i32 {
     GetFileExInfoStandard          = 0,
     HRESULT_CANCELLED              = (i32)0x800704c7,  // from ERROR_CANCELLED
     KEY_QUERY_VALUE                = 1,
+    KEY_READ                       = 0x20019,
+    KEY_WOW64_32KEY                = 0x200,
     KEY_WOW64_64KEY                = 0x100,
     INVALID_FILE_ATTRIBUTES        = -1,
     MAXIMUM_REPARSE_DATA_BUFFER_SIZE = 16*1024,
@@ -71,6 +73,10 @@ enum : i32 {
     OPEN_EXISTING                  = 3,
     PAGE_READWRITE                 = 4,
     REG_DWORD                      = 4,
+    REG_EXPAND_SZ                  = 2,
+    REG_SZ                         = 1,
+    ERROR_MORE_DATA                = 234,
+    ERROR_NO_MORE_ITEMS            = 259,
     SIGDN_FILESYSPATH              = (i32)0x80058000,
     SW_SHOWNORMAL                  = 1,
     TH32CS_SNAPPROCESS             = 2,
@@ -270,7 +276,10 @@ W32(b32,    QueryPerformanceCounter(i64 *));
 W32(b32,    QueryPerformanceFrequency(i64 *));
 W32(b32,    ReadFile(uz, u8 *, i32, i32 *, Overlapped *));
 W32(i32,    RegCloseKey(uz));
+W32(i32,    RegEnumKeyExW(uz, u32, c16 *, u32 *, u32 *, c16 *, u32 *, Filetime *));
+W32(i32,    RegEnumValueW(uz, u32, c16 *, u32 *, u32 *, u32 *, u8 *, u32 *));
 W32(i32,    RegOpenKeyExW(uz, c16 *, u32, i32, uz *));
+W32(i32,    RegQueryInfoKeyW(uz, c16 *, u32 *, u32 *, u32 *, u32 *, u32 *, u32 *, u32 *, u32 *, u32 *, Filetime *));
 W32(i32,    RegQueryValueExW(uz, c16 *, u32 *, u32 *, void *, u32 *));
 W32(b32,    RemoveDirectoryW(c16 *));
 W32(b32,    SetEvent(uz));
@@ -2033,6 +2042,87 @@ static i32 os_running(Os *, Arena scratch, Slice<Str> exes)
     }
     CloseHandle(snap);
     return found;
+}
+
+// Names and data are sized by RegQueryInfoKeyW, and grown if a value
+// changes between that and its reading (ERROR_MORE_DATA).
+static RegKey os_regread(Os *, Arena *a, Str key)
+{
+    RegKey r = {};
+    if (!key.len || hasnul(key)) {
+        return r;
+    }
+    Str16 w = towide(a, key);
+    for (iz i = 0; i < w.len; i++) {
+        w.data[i] = w.data[i]=='/' ? '\\' : w.data[i];
+    }
+    uz k = 0;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, w.data, 0, KEY_READ|KEY_WOW64_32KEY, &k)) {
+        return r;
+    }
+    u32 maxsub = 0, maxname = 0, maxdata = 0;
+    if (RegQueryInfoKeyW(k, 0, 0, 0, 0, &maxsub, 0, 0, &maxname, &maxdata, 0, 0)) {
+        RegCloseKey(k);
+        return r;
+    }
+    u32  namecap = (maxsub>maxname ? maxsub : maxname) + 1;
+    u32  datacap = maxdata + 2;
+    c16 *name    = alloc<c16>(a, namecap);
+    u8  *data    = (u8 *)alloc<c16>(a, datacap/2 + 1);
+    b32  ok      = 1;
+    for (u32 i = 0; ok;) {
+        u32 len = namecap;
+        i32 err = RegEnumKeyExW(k, i, name, &len, 0, 0, 0, 0);
+        if (err == ERROR_NO_MORE_ITEMS) {
+            break;
+        } else if (err==ERROR_MORE_DATA && namecap<(1<<15)) {
+            namecap *= 2;
+            name     = alloc<c16>(a, namecap);
+            continue;
+        }
+        ok   = !err;
+        r.subs = ok ? push(a, r.subs, fromwide(a, name, len)) : r.subs;
+        i++;
+    }
+    RegValue **tail = &r.values;
+    for (u32 i = 0; ok;) {
+        u32 len  = namecap;
+        u32 size = datacap;
+        u32 type = 0;
+        i32 err  = RegEnumValueW(k, i, name, &len, 0, &type, data, &size);
+        if (err == ERROR_NO_MORE_ITEMS) {
+            break;
+        } else if (err==ERROR_MORE_DATA && namecap<(1<<15) && datacap<(1<<24)) {
+            namecap *= 2;
+            datacap  = size>datacap ? size+2 : datacap*2;
+            name     = alloc<c16>(a, namecap);
+            data     = (u8 *)alloc<c16>(a, datacap/2 + 1);
+            continue;
+        }
+        ok = !err;
+        if (ok) {
+            RegValue *v = alloc<RegValue>(a);
+            v->name = fromwide(a, name, len);
+            v->num  = -1;
+            if (type==REG_SZ || type==REG_EXPAND_SZ) {
+                iz  n = size / 2;
+                c16 *u = (c16 *)data;
+                for (; n && !u[n-1]; n--) {}
+                v->text = fromwide(a, u, n);
+                v->text.data = v->text.data ? v->text.data : (u8 *)name;
+            } else if (type==REG_DWORD && size==4) {
+                u32 d = 0;
+                copybytes(&d, data, 4);
+                v->num = d;
+            }
+            *tail = v;
+            tail  = &v->next;
+        }
+        i++;
+    }
+    RegCloseKey(k);
+    r.ok = ok;
+    return r;
 }
 
 [[noreturn]] static void os_exit(Os *, i32 code)

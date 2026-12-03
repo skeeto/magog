@@ -449,6 +449,24 @@ static void stmisc(Selftest *s, Arena a, Str self)
     check(s, "running finds this program", os_running(os, a, {exes, 2, 2}) == 1);
     check(s, "running finds no other", os_running(os, a, {exes, 1, 1}) == -1);
 
+    if (MAGOG_INSTALLS) {
+        // A key every Windows has, in the 32-bit view the installers use
+        RegKey cv  = os_regread(os, &a, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion");
+        b32    sub = 0;
+        for (iz i = 0; i < cv.subs.len; i++) {
+            sub |= equalfold(cv.subs[i], "Uninstall");
+        }
+        check(s, "registry key read", cv.ok && sub);
+        check(s, "registry string read", regtext(&cv, "programfilesdir").len > 3);
+        check(s, "registry missing key", !os_regread(os, &a, "SOFTWARE\\magog-no-such-key").ok);
+        Installs in = readinstalls(os, &a, a);
+        iz bad = 0;
+        for (iz i = 0; i < in.list.len; i++) {
+            bad += in.list[i].id <= 0;
+        }
+        check(s, "installed games read", !bad);
+    }
+
     // Producers on threads, blocking for room in a small mailbox
     Mailbox *m = newmailbox(&a, 1<<10, 0, 0);
     StMail   p[4] = {};

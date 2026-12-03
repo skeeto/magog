@@ -85,6 +85,7 @@ enum : i32 {
     SNAP_LIBRARY = 1,
     SNAP_SCAN,
     SNAP_BLOB,
+    SNAP_INSTALLS,
 };
 
 struct Snapshot {
@@ -102,6 +103,7 @@ struct Snapshot {
     i64       iconsmtime;
     Str       owned;     // cache/owned.json as read, or null
     Str       blob;      // SNAP_BLOB: bytes to save
+    Installs  inst;      // SNAP_INSTALLS
 };
 
 // A snapshot with one reference, or null without address space.

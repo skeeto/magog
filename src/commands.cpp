@@ -17,6 +17,7 @@ struct Session {
     QueueTask *q;
     Snapshot  *lib;
     Snapshot  *scan;
+    Snapshot  *inst;  // SESS_INSTALLS: the games installed
     View       view;
     ViewFilter flt;   // the view's
     Marks     *marks; //   and what else it knows
@@ -48,6 +49,7 @@ static void closesession(Session *s)
             complain(s->app, "could not save queue.json");
         }
     }
+    release(s->inst);
     release(s->scan);
     release(s->lib);
     if (s->lock >= 0) {
@@ -59,6 +61,7 @@ enum : i32 {
     SESS_WRITE = 1,  // take engine.lock
     SESS_VIEW  = 2,  // load the library and scan the folder
     SESS_NET   = 4,  // sign in: the session may renew the token
+    SESS_INSTALLS = 8,  // read the games installed (installs.cpp)
 };
 
 // The view's filter from the command's -o, -l and -x.
@@ -157,6 +160,18 @@ static Session *opensession(App *app, Arena *perm, Opts *o, i32 flags)
         complain(app, err);
         closesession(s);
         return 0;
+    }
+
+    if (flags & SESS_INSTALLS) {
+        JobSpec ij = {};
+        ij.kind = JOB_INSTALLS;
+        JobOut io = runone(s->e, perm, POOL_AUX, ij);
+        s->inst = io.snap;
+        if (!s->inst) {
+            complain(app, io.err);
+            closesession(s);
+            return 0;
+        }
     }
 
     if (flags & SESS_VIEW) {
@@ -1571,4 +1586,111 @@ static i32 cmdignore(App *app, Arena scratch, Opts *o)
     }
     closesession(s);
     return !ok;
+}
+
+
+// Installed games
+
+struct InstRow {
+    Str key;   // the title, case-folded, to sort by
+    Str title;
+    i32 inst;  // in Installs.list
+};
+
+static b32 instrowless(InstRow *a, InstRow *b)
+{
+    i32 c = compare(a->key, b->key);
+    return c ? c<0 : a->inst<b->inst;
+}
+
+// What a registration is, in a word.
+static Str inststate(Install *in)
+{
+    if (!in->present) {
+        return in->kind==INST_GALAXY ? Str("leftover") : Str("gone");
+    }
+    return in->kind==INST_GALAXY ? Str("galaxy") : Str("installed");
+}
+
+static void printinstall(Out *out, Arena scratch, Install *in, Str title, Str indent)
+{
+    print(out, indent);
+    print(out, in->id);
+    print(out, "  ");
+    print(out, inststate(in));
+    print(out, "  ");
+    print(out, title.len ? title : in->name);
+    print(out, "  ");
+    print(out, in->ver.len ? in->ver : Str("(no version)"));
+    print(out, "  ");
+    print(out, in->path.len ? shownpath(&scratch, in->path) : Str("(no folder)"));
+    putbyte(out, '\n');
+}
+
+// The games of the library installed here, each with its id, state,
+// version and folder; with --all, their DLCs too, and the registrations
+// of games outside the library, and those whose folders are gone.
+static i32 cmdinstalled(App *app, Arena scratch, Opts *o)
+{
+    if (o->args.len) {
+        complain(app, "usage: magog installed [--all]");
+        return 1;
+    } else if (!MAGOG_INSTALLS) {
+        complain(app, "installed games are found on Windows only");
+        return 1;
+    }
+    Session *s = opensession(app, &scratch, o, SESS_VIEW|SESS_INSTALLS);
+    if (!s) {
+        return 1;
+    }
+    Out      *out  = app->out;
+    Library  *lib  = &s->lib->lib;
+    Installs *ins  = &s->inst->inst;
+    iz        n    = ins->list.len;
+    b32      *done = alloc<b32>(&scratch, n);
+    InstRow  *rows = alloc<InstRow>(&scratch, n);
+    iz        nrow = 0;
+    for (iz i = 0; i < n; i++) {
+        Install *in = &ins->list[i];
+        i32      g  = instgame(lib, in);
+        if (!in->base && g>=0 && (in->present || o->all)) {
+            InstRow *r = rows + nrow++;
+            r->title = lib->games[g].title;
+            r->key   = foldcase(&scratch, r->title);
+            r->inst  = (i32)i;
+        }
+    }
+    sort(rows, nrow, instrowless, scratch);
+    for (iz i = 0; i < nrow; i++) {
+        Install *in = &ins->list[rows[i].inst];
+        printinstall(out, scratch, in, rows[i].title, "");
+        done[rows[i].inst] = 1;
+        for (iz k = 0; o->all && k < n; k++) {
+            Install *d = &ins->list[k];
+            if (d->base == in->id) {
+                i32 g = instgame(lib, d);
+                i32 p = instproduct(lib, g, d);
+                printinstall(out, scratch, d, p>=0 ? lib->products[p].title : Str{}, "    ");
+                done[k] = 1;
+            }
+        }
+    }
+    iz rest = 0;
+    for (iz i = 0; i < n; i++) {
+        rest += !done[i];
+    }
+    if (rest && o->all) {
+        print(out, "Not in the library as last synced, or DLCs without their game:\n");
+        for (iz i = 0; i < n; i++) {
+            if (!done[i]) {
+                printinstall(out, scratch, &ins->list[i], {}, "    ");
+            }
+        }
+    } else if (rest) {
+        print(out, rest);
+        print(out, rest==1 ? Str(" more registration") : Str(" more registrations"));
+        print(out, " (DLCs, Galaxy's leftovers, games outside the library): magog installed --all\n");
+    }
+    closesession(s);
+    return 0;
 }

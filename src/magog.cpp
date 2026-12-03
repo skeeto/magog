@@ -69,6 +69,11 @@
 #ifndef MAGOG_DATAHOME
 #  define MAGOG_DATAHOME "LOCALAPPDATA/magog" // the default data folder
 #endif
+// Whether installed games can be found: GOG's installers register them
+// in Windows' registry (os_regread), which other platforms lack
+#ifndef MAGOG_INSTALLS
+#  define MAGOG_INSTALLS 1
+#endif
 // Galaxy's programs, as os_running names them (on Linux, Galaxy runs only
 // under Wine, as these same names)
 #ifndef MAGOG_GALAXY
@@ -175,6 +180,21 @@ enum : i32 {
 enum : i32 {
     TRASHF_SINKONLY = 1,  // skip the size and nuke pre-checks: the
                           //   selftest's only, on a held file
+};
+
+// A registry value, as os_regread reads it.
+struct RegValue {
+    RegValue *next;
+    Str       name;
+    Str       text;  // a string (REG_SZ, or REG_EXPAND_SZ unexpanded),
+                     //   without its terminator, else null
+    i64       num;   // a REG_DWORD, else -1
+};
+
+struct RegKey {
+    Slice<Str> subs;    // its subkeys' names
+    RegValue  *values;  // in the registry's order
+    b32        ok;      // it exists and was read
 };
 
 struct HttpReq {
@@ -304,6 +324,10 @@ static Str        os_getenv(Os *, Arena *, Str name);
 // Which of these programs is running, by index: the first one found,
 // -1 if none, or 0 if processes can't be listed (fails closed).
 static i32        os_running(Os *, Arena, Slice<Str> exes);
+// A key of HKEY_LOCAL_MACHINE, read only, in the 32-bit view, where
+// 32-bit installers write (WOW6432Node on 64-bit Windows): its subkeys'
+// names and its values. Not ok where there is no registry.
+static RegKey     os_regread(Os *, Arena *, Str key);
 // End the process at once: no flushing, nothing more written. Only for
 // the fault plan's "exit", which stands in for a crash.
 [[noreturn]] static void os_exit(Os *, i32 code);
@@ -481,6 +505,7 @@ struct App {
 #include "gog.cpp"
 #include "library.cpp"
 #include "scan.cpp"
+#include "installs.cpp"
 #include "image.cpp"
 #include "engine.cpp"
 #include "transfer.cpp"

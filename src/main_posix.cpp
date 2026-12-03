@@ -67,6 +67,7 @@ extern "C" int _NSGetExecutablePath(char *, unsigned *);
 #define MAGOG_BIN  "Trash"
 #define MAGOG_EXE  ""
 #define MAGOG_SEP  '/'
+#define MAGOG_INSTALLS 0  // no registry: installed games aren't found
 #ifdef __APPLE__
 #  define MAGOG_HOSTOS   OS_MAC
 #  define MAGOG_HOSTNAME "mac"
@@ -1672,6 +1673,11 @@ static Str progname(Str path)
     iz i = path.len;
     for (; i>0 && path[i-1]!='/' && path[i-1]!='\\'; i--) {}
     return cuthead(path, i);
+}
+
+static RegKey os_regread(Os *, Arena *, Str)
+{
+    return {};
 }
 
 // Fails closed: if the processes can't be listed, it is running. The
