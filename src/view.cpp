@@ -855,6 +855,15 @@ static b32 upgradable(View *v, i32 game)
            v->inst->list[gv->inst].uninst.len;
 }
 
+// Whether Reinstall can install the installed version's set over it
+// again, as upgradable but for the version.
+static b32 reinstallable(View *v, i32 game)
+{
+    GameView *gv = v->games + game;
+    return gv->inst>=0 && gv->upset>=0 && !gv->upgrade && gv->upready &&
+           v->inst->list[gv->inst].uninst.len;
+}
+
 // What the view's primary action takes from these games: Update all
 // (Reissue, Unverified and New version sets), Download all missing (New
 // sets), Upgrade all (each game's upset), or for the others nothing by

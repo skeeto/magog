@@ -776,12 +776,13 @@ static void tuhook(Os *os, i32 event, iz n)
         "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\", h->gone[n]), "_is1"));
 }
 
-static InstallTask *tustart(Arena *a, Engine *e, Fs *fs, Snapshot *lib, Slice<Str> keep = {})
+static InstallTask *tustart(Arena *a, Engine *e, Fs *fs, Snapshot *lib, Slice<Str> keep = {},
+                            u8 mode = PLAN_UNINSTALL)
 {
     ViewFilter flt = defaultfilter(a);
     Marks      mk  = {};
     InstallAsk ask = {};
-    ask.mode    = PLAN_UNINSTALL;
+    ask.mode    = mode;
     ask.set     = -1;
     ask.root    = "C:/Temp/GOG Games";
     ask.datadir = e->app->datadir;
@@ -935,4 +936,243 @@ static void test_uninstalltask(Test *t)
     release(lib);
     enginequit(e);
     expect(t, "untask.regions", istr(&a, app->regions), "0");
+}
+
+static void test_planupgrade(Test *t)
+{
+    Arena a   = t->perm;
+    App  *app = newapp(&a);
+    Os   *os  = app->os;
+    tomega(app, &a);
+    Library    lib  = fixbuild(app, &a);
+    Filter     none = {};
+    Arena      tmp  = carve(&a, 1<<20);
+    Scan       s    = scanfolder(os, &a, tmp, &lib, &none, "/lib");
+    ViewFilter flt  = defaultfilter(&a);
+    Installs   ins  = {};
+    ins.ok = 1;
+    Marks      mk   = {};
+    mk.inst = &ins;
+
+    InstallAsk ask = {};
+    ask.mode    = PLAN_UPGRADE;
+    ask.game    = 0;
+    ask.set     = -1;
+    ask.root    = "C:/Temp/GOG Games";
+    ask.datadir = "C:/Data/magog";
+    ask.tempdir = "C:/Temp";
+    View v = computeview(&a, &lib, &s, &flt, &mk);
+    InstallPlan p = planupgrade(&a, &v, &ask);
+    expect(t, "upplan.none", tplanstr(&a, &p),
+           "refused: Omega: The Return\xe2\x84\xa2 isn't installed");
+
+    // The game at 1, its two DLC at 1: GOG lists 2 for all, the Extra's
+    // not downloaded
+    Install list[3] = {};
+    Str     dir     = "C:/Temp/GOG Games/Om";
+    for (i32 i = 0; i < 3; i++) {
+        list[i].id      = i ? 2000+i : 1;
+        list[i].base    = i ? 1 : 0;
+        list[i].kind    = INST_OFFLINE;
+        list[i].present = 1;
+        list[i].path    = dir;
+        list[i].ver     = "1";
+        list[i].lang    = "english";
+        list[i].code    = "en-US";
+        list[i].unnum   = i;
+        list[i].uninst  = concat(&a, dir, i==1 ? Str("/unins001.exe")
+                                        : i==2 ? Str("/unins002.exe") : Str("/unins000.exe"));
+    }
+    list[0].name = "Omega: The Return";
+    list[1].name = "Omega Bonus";
+    list[2].name = "Omega Extra";
+    ins.list = {list, 3, 3};
+    Str upnote = "It installs over the install, into its folder: saved games, settings "
+                 "and files the installer doesn't ship stay, and the files it ships are "
+                 "replaced. Files the old version had and the new one doesn't stay too.";
+    v = computeview(&a, &lib, &s, &flt, &mk);
+    p = planupgrade(&a, &v, &ask);
+    expect(t, "upplan.all", tplanstr(&a, &p), concat(&a,
+        "game Omega: The Return\xe2\x84\xa2 > C:/Temp/GOG Games/Om /LANG=english 2p 300b; "
+        "dlc Omega Bonus > C:/Temp/GOG Games/Om /LANG=english 1p 20b"
+        " | 1 installed DLC has no downloaded installer, and stays as it is. | ", upnote));
+    expect(t, "upplan.mode", istr(&a, p.mode), istr(&a, PLAN_UPGRADE));
+    expect(t, "upplan.regid", concat(&a, istr(&a, p.steps[0].regid), concat(&a, " ",
+                                     istr(&a, p.steps[1].regid))), "1 2001");
+    expect(t, "upplan.copied", istr(&a, p.target.data!=dir.data), "1");
+
+    // A DLC already at GOG's version isn't run again
+    list[1].ver = "2";
+    v = computeview(&a, &lib, &s, &flt, &mk);
+    p = planupgrade(&a, &v, &ask);
+    expect(t, "upplan.dlcsame", tplanstr(&a, &p), concat(&a,
+        "game Omega: The Return\xe2\x84\xa2 > C:/Temp/GOG Games/Om /LANG=english 2p 300b"
+        " | 1 installed DLC has no downloaded installer, and stays as it is."
+        " | 1 installed DLC is already GOG's version, and stays as it is. | ", upnote));
+
+    // The same version: Reinstall, DLC and all
+    list[0].ver = "2";
+    v = computeview(&a, &lib, &s, &flt, &mk);
+    p = planupgrade(&a, &v, &ask);
+    expect(t, "upplan.reinstall", istr(&a, p.mode), istr(&a, PLAN_REINSTALL));
+    expect(t, "upplan.reinstall.steps", istr(&a, p.steps.len), "2");
+    list[0].ver = "1";
+    list[1].ver = "1";
+
+    // The registration's Inno name, when it's one
+    list[0].lang = "german";
+    list[0].code = "en-US";  // the code decides the set
+    v = computeview(&a, &lib, &s, &flt, &mk);
+    p = planupgrade(&a, &v, &ask);
+    expect(t, "upplan.inno", p.steps[0].inno, "german");
+    list[0].lang = "eng lish";
+    v = computeview(&a, &lib, &s, &flt, &mk);
+    p = planupgrade(&a, &v, &ask);
+    expect(t, "upplan.innobad", p.steps[0].inno, "english");
+    list[0].lang = "english";
+
+    // Refused
+    struct { i32 which; Str path; i32 kind; b32 uninst; Str code; Str want; } bad[] = {
+        {0, dir, INST_GALAXY, 1, "en-US",
+         "refused: Omega: The Return\xe2\x84\xa2 was installed by Galaxy: update it there"},
+        {0, dir, INST_OFFLINE, 0, "en-US",
+         "refused: Omega: The Return\xe2\x84\xa2 has no uninstaller its registration and "
+         "Inno Setup's agree on, so it may not be an install of GOG's installer"},
+        {0, dir, INST_OFFLINE, 1, "de-DE",
+         "refused: GOG's installer of it isn't wholly downloaded"},
+        {0, dir, INST_OFFLINE, 1, "fr-FR",
+         "refused: GOG lists no one Windows installer of it in its installed "
+         "language to install over it, or the game is ignored"},
+        {1, "C:/Temp/GOG Games/Old Om", INST_OFFLINE, 1, "en-US",
+         "refused: its DLC Omega Bonus is registered in another folder"},
+        {0, "C:/Data/magog/Om", INST_OFFLINE, 1, "en-US",
+         "refused: it would go into the library, the data folder or Galaxy's"},
+        #if MAGOG_DEVGUARD
+        {0, "D:/Games/Om", INST_OFFLINE, 1, "en-US",
+         "refused: a development build installs only under C:\\Temp"},
+        #endif
+    };
+    for (iz i = 0; i < countof(bad); i++) {
+        Install keep[3];
+        for (i32 k = 0; k < 3; k++) {
+            keep[k] = list[k];
+            list[k].path = bad[i].which ? list[k].path : bad[i].path;
+        }
+        Install *in = list + bad[i].which;
+        in->path   = bad[i].path;
+        in->kind   = bad[i].kind;
+        in->uninst = bad[i].uninst ? in->uninst : Str{};
+        list[0].code = bad[i].code;
+        list[0].lang = bad[i].code=="en-US" ? Str("english") : Str("x");
+        v = computeview(&a, &lib, &s, &flt, &mk);
+        p = planupgrade(&a, &v, &ask);
+        expect(t, concat(&a, "upplan.refused ", istr(&a, i)), tplanstr(&a, &p), bad[i].want);
+        for (i32 k = 0; k < 3; k++) {
+            list[k] = keep[k];
+        }
+    }
+}
+
+// Plays installers over an install: spawn N writes ver[N] into the
+// registration id[N], with a date of its own, as GOG's setup would.
+struct TupHook {
+    Str id[8];
+    Str ver[8];
+};
+
+static void tuphook(Os *os, i32 event, iz n)
+{
+    TupHook *h = (TupHook *)os->hookctx;
+    if (event!=HOOK_SPAWN || n>=countof(h->id) || !h->id[n].len) {
+        return;
+    }
+    Arena a = carve(&os->mem, 1<<16);  // apart: the registry keeps its own
+    Buf   d(&a, 32);
+    print(&d, "2026-12-04 10:00:");
+    printpad(&d, n, 2);
+    treg(os, a, h->id[n], "ver", h->ver[n]);
+    treg(os, a, h->id[n], "INSTALLDATE", finish(&d));
+}
+
+static void test_upgradetask(Test *t)
+{
+    Arena a   = t->perm;
+    App  *app = newapp(&a);
+    Os   *os  = app->os;
+    tomega(app, &a);
+    Fs  *fs = fixfs(app, &a);
+    i32  counts[POOL_COUNT] = {};
+    counts[POOL_DISK] = 1;
+    counts[POOL_AUX]  = 1;
+    counts[POOL_BULK] = 1;
+    counts[POOL_PROC] = 1;
+    Engine *e = newengine(app, counts, 0);
+    JobSpec lj = {};
+    lj.kind = JOB_LIBRARY;
+    lj.n[0] = I64MAX;
+    Snapshot *lib = runone(e, &a, POOL_AUX, lj).snap;
+    TupHook h = {};
+    os->hook    = tuphook;
+    os->hookctx = &h;
+
+    // Omega and its Bonus at 1, a day old; GOG lists 2
+    tomegainstalled(os, a);
+    for (i32 i = 0; i < 2; i++) {
+        Str id = i ? Str("2001") : Str("1");
+        treg(os, a, id, "ver", "1");
+        treg(os, a, id, "INSTALLDATE", "2026-12-03 09:00:00");
+        treg(os, a, id, "installer_language", "english");
+        treg(os, a, id, "lang_code", "en-US");
+    }
+    h.id[0] = "1";    h.ver[0] = "2";
+    h.id[1] = "2001"; h.ver[1] = "2";
+    InstallTask *it = tustart(&a, e, fs, lib, {}, PLAN_UPGRADE);
+    expect(t, "uptask.refuse", it->plan.refuse, {});
+    expect(t, "uptask.mode", istr(&a, it->plan.mode), istr(&a, PLAN_UPGRADE));
+    tirun(e, it);
+    expect(t, "uptask.done", tunsteps(&a, it), "upgraded; upgraded");
+    Str spawns = vspawns(os);
+    expect(t, "uptask.dir", istr(&a, find(spawns,
+        "/DIR=\"C:\\Temp\\GOG Games\\Omega - The Return\" /LANG=english /LOG=")>0), "1");
+    expect(t, "uptask.log", istr(&a, find(spawns, "omega-upgrade-")>0), "1");
+
+    // Declined: the registration stays as it was, so nothing's done
+    treg(os, a, "1", "ver", "1");
+    treg(os, a, "2001", "ver", "1");
+    os->spawncode[2] = 2;
+    it = tustart(&a, e, fs, lib, {}, PLAN_UPGRADE);
+    tirun(e, it);
+    expect(t, "uptask.declined", tunsteps(&a, it),
+           "cancelled (cancelled, or consent declined); skipped");
+
+    // Ran, crashed and changed nothing
+    os->spawncode[3] = -1073740771;
+    it = tustart(&a, e, fs, lib, {}, PLAN_UPGRADE);
+    tirun(e, it);
+    expect(t, "uptask.unchanged", tunsteps(&a, it),
+           "FAILED (its registration didn't change; the installer exited with "
+           "0xc000041d); skipped");
+
+    // The same version: a new date is what tells
+    treg(os, a, "1", "ver", "2");
+    treg(os, a, "2001", "ver", "2");
+    h.id[4] = "1";    h.ver[4] = "2";
+    h.id[5] = "2001"; h.ver[5] = "2";
+    it = tustart(&a, e, fs, lib, {}, PLAN_UPGRADE);
+    expect(t, "uptask.remode", istr(&a, it->plan.mode), istr(&a, PLAN_REINSTALL));
+    tirun(e, it);
+    expect(t, "uptask.reinstalled", tunsteps(&a, it), "reinstalled; reinstalled");
+
+    // Moved while the plan waited: nothing runs
+    it = tustart(&a, e, fs, lib, {}, PLAN_UPGRADE);
+    treg(os, a, "1", "path", "C:\\Temp\\GOG Games\\Elsewhere");
+    tirun(e, it);
+    expect(t, "uptask.moved", tunsteps(&a, it),
+           "FAILED (its registration changed since the plan; look again); skipped");
+    expect(t, "uptask.moved.spawns", istr(&a, os->spawns), "6");
+
+    os->hook = 0;
+    release(lib);
+    enginequit(e);
+    expect(t, "uptask.regions", istr(&a, app->regions), "0");
 }

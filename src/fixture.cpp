@@ -549,7 +549,20 @@ static b32 fixinstall(App *app, Arena a, Str target, i64 id, i64 base, Str name,
     putstrkey(&w, "ver", ver);
     putstrkey(&w, "installer_language", "english");
     putstrkey(&w, "lang_code", "en-US");
-    putstrkey(&w, "INSTALLDATE", "2026-12-03 12:00:00");
+    {
+        // Now, as setup writes it: a reinstall is told by its date. To
+        // the millisecond, since a test may install twice in a second.
+        Arena t  = a;
+        i64   ms = os_time(os);
+        Buf   d(&t, 32);
+        printiso(&d, ms);
+        d.len--;  // no Z
+        putbyte(&d, '.');
+        printpad(&d, ms%1000, 3);
+        Str date = finish(&d);
+        date.data[10] = ' ';
+        putstrkey(&w, "INSTALLDATE", date);
+    }
     putstrkey(&w, "uninstallCommand", fixwin(&a, unins));
     if (base) {
         putstrkey(&w, "dependsOn", idkey(&a, base));
@@ -586,9 +599,11 @@ static b32 fixinstall(App *app, Arena a, Str target, i64 id, i64 base, Str name,
     }
     putend(&iw);
     putend(&iw);
-    return fixwrite(os, a, info, 0, 0, finish(&ib)) &&
-           fixwrite(os, a, unins, 0, 0, {}) &&
-           (base || fixwrite(os, a, concat(&a, concat(&a, target, "/"), exe), 0, 0, {})) &&
+    // Over an install, as an upgrade, its files are already there
+    Str gexe = concat(&a, concat(&a, target, "/"), exe);
+    return (os_stat(os, a, info).exists  || fixwrite(os, a, info, 0, 0, finish(&ib))) &&
+           (os_stat(os, a, unins).exists || fixwrite(os, a, unins, 0, 0, {})) &&
+           (base || os_stat(os, a, gexe).exists || fixwrite(os, a, gexe, 0, 0, {})) &&
            savefile(app, a, rpath, finish(&b));
 }
 

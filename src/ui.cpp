@@ -931,12 +931,35 @@ static void openinstall(Gui *g, i32 game, i32 set, u8 mode = PLAN_INSTALL)
 
 // The notice an install's end leaves: what it installed, or why not.
 // Whether a step failed or was cancelled.
+// An install task's mode: its plan's, which tells an upgrade from a
+// reinstall, once there's a plan; else what was asked.
+static u8 taskmode(InstallTask *t)
+{
+    return t->plan.title.len ? t->plan.mode : t->ask.mode;
+}
+
+// A mode's word: install, uninstall, upgrade, reinstall; or its -ing,
+// or -ed form; capitalized for a heading.
+enum : u8 { MW_DO, MW_ING, MW_DONE };
+static Str modeword(u8 mode, u8 form, b32 cap)
+{
+    Str w[][6] = {
+        {"install",   "installing",   "installed",   "Install",   "Installing",   "Installed"},
+        {"uninstall", "uninstalling", "uninstalled", "Uninstall", "Uninstalling", "Uninstalled"},
+        {"upgrade",   "upgrading",    "upgraded",    "Upgrade",   "Upgrading",    "Upgraded"},
+        {"reinstall", "reinstalling", "reinstalled", "Reinstall", "Reinstalling", "Reinstalled"},
+    };
+    mode = mode<countof(w) ? mode : (u8)PLAN_INSTALL;
+    return w[mode][form + 3*!!cap];
+}
+
 static b32 installnotice(Gui *g, InstallTask *t)
 {
-    Arena a  = g->frame;
-    b32   un = t->ask.mode == PLAN_UNINSTALL;
+    Arena a    = g->frame;
+    u8    mode = taskmode(t);
+    b32   un   = mode == PLAN_UNINSTALL;
     if (t->fail.data) {
-        notice(g, concat(&a, un ? Str("Nothing uninstalled: ") : Str("Nothing installed: "),
+        notice(g, concat(&a, concat(&a, concat(&a, "Nothing ", modeword(mode, MW_DONE, 0)), ": "),
                          t->fail), TONE_BAD);
         return 0;
     }
@@ -974,9 +997,19 @@ static b32 installnotice(Gui *g, InstallTask *t)
         print(&b, "Uninstalled ");
         print(&b, (i64)done);
         print(&b, done==1 ? Str(" DLC") : Str(" DLCs"));
+    } else if (done && mode!=PLAN_INSTALL && !(game && game->status==IS_DONE)) {
+        print(&b, modeword(mode, MW_DONE, 1));
+        print(&b, " ");
+        print(&b, (i64)done);
+        print(&b, done==1 ? Str(" DLC") : Str(" DLCs"));
     } else if (done) {
-        print(&b, "Installed ");
+        print(&b, modeword(mode, MW_DONE, 1));
+        print(&b, " ");
         print(&b, t->plan.title);
+        if (mode==PLAN_UPGRADE && game && game->ver.len) {
+            print(&b, " to ");
+            print(&b, game->ver);
+        }
         if (done > 1) {
             print(&b, " with ");
             print(&b, (i64)done-1);
@@ -987,7 +1020,7 @@ static b32 installnotice(Gui *g, InstallTask *t)
         print(&b, b.len ? Str("; ") : Str(""));
         print(&b, bad->title);
         print(&b, ": ");
-        print(&b, bad->note.len ? bad->note : stepword(bad->status, t->ask.mode));
+        print(&b, bad->note.len ? bad->note : stepword(bad->status, mode));
     }
     if (left) {
         print(&b, b.len ? Str("; ") : Str(""));
@@ -997,11 +1030,77 @@ static b32 installnotice(Gui *g, InstallTask *t)
     return bad != 0;
 }
 
+// The library's game of an id, or -1.
+static i32 gamebyid(Gui *g, i64 id)
+{
+    Library *lib = &g->libsnap->lib;
+    for (i32 i = 0; i < (i32)lib->games.len; i++) {
+        if (lib->games[i].id == id) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// Upgrade all: the next game's upgrade, once the last is over; at the
+// end, how it went.
+static void upqnext(Gui *g)
+{
+    if (!g->upqrun || g->setup) {
+        return;
+    }
+    Arena a   = g->frame;
+    Str   why = installwhy(g);
+    if (why.len && !g->instsnap) {
+        return;  // the installs, being read again: then the next
+    } else if (why.len) {
+        g->upqrun = 0;
+        notice(g, concat(&a, "Upgrade all stopped: ", why), TONE_AMBER);
+        return;
+    }
+    while (g->upqi < g->upqn) {
+        i32 gi = gamebyid(g, g->upq[g->upqi++]);
+        if (gi >= 0) {
+            openinstall(g, gi, -1, PLAN_UPGRADE);
+            return;
+        }
+    }
+    g->upqrun = 0;
+    Buf b(&a, 512);
+    print(&b, "Upgraded ");
+    print(&b, (i64)g->upqdone);
+    print(&b, g->upqdone==1 ? Str(" game") : Str(" games"));
+    if (g->upqskip) {
+        print(&b, "; ");
+        print(&b, (i64)g->upqskip);
+        print(&b, " skipped, ");
+        print(&b, Str{g->upqwhy, g->upqwhylen});
+    }
+    notice(g, finish(&b), g->upqskip ? TONE_AMBER : TONE_OK);
+}
+
+// Upgrade all: a plan refused is skipped, its reason kept if first.
+static void upqskipped(Gui *g, InstallTask *t)
+{
+    g->upqskip++;
+    if (!g->upqwhylen) {
+        Arena a = g->frame;
+        Str   s = concat(&a, concat(&a, t->plan.title, ": "), t->plan.refuse);
+        g->upqwhylen = (i32)(s.len<countof(g->upqwhy) ? s.len : countof(g->upqwhy));
+        for (i32 i = 0; i < g->upqwhylen; i++) {
+            g->upqwhy[i] = s[i];
+        }
+    }
+}
+
 // Move the install along, and report once it's over.
 static void pumpinstall(Gui *g)
 {
     InstallTask *t = g->setup;
-    if (!t || g->quit) {
+    if (g->quit) {
+        return;
+    } else if (!t) {
+        upqnext(g);
         return;
     } else if (t->stage==IN_DONE && g->setupseen==IN_DONE) {
         if (!g->setupdlg) {
@@ -1016,6 +1115,18 @@ static void pumpinstall(Gui *g)
         t->cancel = 1;  // closed however (Esc, its X): stops after this one
     }
     installstep(t);
+    if (g->upqrun && t->stage==IN_READY && g->setupdlg) {
+        if (t->plan.refuse.len) {
+            upqskipped(g, t);  // and on to the next
+            installcancel(t);
+            g->setup    = 0;
+            g->setupdlg = 0;
+            scheddirty(&g->sched);
+            return;
+        } else if (!installgo(t)) {
+            g->upqrun = 0;  // its failure, in the notice
+        }
+    }
     i64 ran = (i64)t->next<<40 | t->nextv<<20 | (t->vtotal ? t->vdone*1000/t->vtotal : 0);
     if (t->stage==g->setupseen && ran==g->setupran) {
         return;
@@ -1030,6 +1141,17 @@ static void pumpinstall(Gui *g)
         return;
     }
     b32 bad = installnotice(g, t);
+    if (g->upqrun) {
+        InstallStep *gs = 0;
+        for (iz i = 0; i < t->plan.steps.len; i++) {
+            gs = t->plan.steps[i].kind==STEP_GAME ? t->plan.steps.data+i : gs;
+        }
+        if (bad || t->cancel || t->fail.data || !gs || gs->status!=IS_DONE) {
+            g->upqrun = 0;  // the first that doesn't succeed stops the rest
+        } else {
+            g->upqdone++;
+        }
+    }
     if (t->next > 0) {
         os_guiflash(g->os);  // the installers took the foreground
         startinstalls(g);
@@ -1061,10 +1183,10 @@ static Str actionlabel(Gui *g, Slice<i32> games, b32 *enabled)
         *enabled = s.sets > 0;
     } else if (g->tab == VIEW_INSTALLED) {
         ActionSum s = actionsum(&g->view, games, VIEW_INSTALLED);
-        print(&b, ICON_DOWNLOAD "  Upgrade all \xc2\xb7 ");
+        print(&b, ICON_PACKAGE "  Upgrade all \xc2\xb7 ");
         print(&b, (i64)s.games);
         print(&b, s.games==1 ? Str(" game") : Str(" games"));
-        *enabled = 0;  // not yet
+        *enabled = s.games>0 && !installwhy(g).len && !g->upqrun;
     } else if (g->tab == VIEW_OLD) {
         // From the frame arena itself: oldselected takes scratch copies
         // of it, which would overlap a copy's allocations
@@ -1112,7 +1234,9 @@ static void uitoolbar(Gui *g, Slice<i32> games)
             openaction(g, games);
         }
         tooltip(g->tab==VIEW_OLD ? Str("Check with GOG, then confirm (" MAGOG_CTRL "D)")
-                : g->tab==VIEW_INSTALLED ? Str("Upgrading isn't available yet")
+                : g->tab==VIEW_INSTALLED && installwhy(g).len ? installwhy(g)
+                : g->tab==VIEW_INSTALLED ? Str("Install GOG's installer over each, "
+                                               "one after another (" MAGOG_CTRL "D)")
                 : writable(g) ? Str("Confirm, then download (" MAGOG_CTRL "D)")
                 : Str("Read-only: shows what it would do (" MAGOG_CTRL "D)"));
         if (g->tab!=VIEW_OLD && g->tab!=VIEW_INSTALLED && selectionsum(g, games).sets) {
@@ -2054,7 +2178,24 @@ static void rowmenu(Gui *g, Row *r)
             os_guireveal(g->os, *a, reg->path);
         }
         if (reg->kind == INST_OFFLINE) {  // Galaxy's keep only Play
-            Str why = installwhy(g);
+            Str why  = installwhy(g);
+            Str cant = why.len ? why
+                     : !reg->uninst.len ? Str("Its registration and Inno Setup's don't agree "
+                                              "on an uninstaller, so it may not be an install "
+                                              "of GOG's installer.")
+                     : gv->upset<0 ? Str("GOG lists no one Windows installer of it in its "
+                                         "installed language, or it's ignored.")
+                     : !gv->upready ? Str("GOG's installer of it isn't downloaded.")
+                     : Str{};
+            ImGui::BeginDisabled(cant.len > 0);
+            if (ImGui::MenuItem(gv->upgrade ? ICON_PACKAGE "  Upgrade\xe2\x80\xa6"
+                                            : ICON_PACKAGE "  Reinstall\xe2\x80\xa6")) {
+                openinstall(g, r->game, -1, PLAN_UPGRADE);
+            }
+            ImGui::EndDisabled();
+            if (cant.len) {
+                tooltip(cant);
+            }
             ImGui::BeginDisabled(why.len > 0);
             if (ImGui::MenuItem(ICON_TRASH "  Uninstall\xe2\x80\xa6")) {
                 openinstall(g, r->game, -1, PLAN_UNINSTALL);
@@ -2626,8 +2767,20 @@ static void openconfirm(Gui *g, Slice<i32> sets, b32 anyfile)
 // show what it would do.
 static void openaction(Gui *g, Slice<i32> games)
 {
-    if (!g->hasview || g->tab==VIEW_INSTALLED) {
-        return;  // Upgrade all: not yet
+    if (!g->hasview) {
+        return;
+    } else if (g->tab == VIEW_INSTALLED) {
+        if (installwhy(g).len || g->upqrun) {
+            return;
+        }
+        g->upqn = 0;
+        for (iz i = 0; i<games.len && g->upqn<countof(g->upq); i++) {
+            if (upgradable(&g->view, games[i])) {
+                g->upq[g->upqn++] = g->view.lib->games[games[i]].id;
+            }
+        }
+        g->upqdlg = g->upqn > 0;
+        return;
     } else if (g->tab == VIEW_OLD) {
         opentrash(g, oldpicked(g, &g->frame, games), 0);
         return;
@@ -3377,8 +3530,8 @@ static i32 ilines(Gui *g, InstallTask *t, i32 id)
         ImGui::TableSetColumnIndex(XC_STATE);
         pushsmall(g);
         b32 now = st->status==IS_READY && t->stage==IN_RUN && i==t->next;
-        Str ing = t->ask.mode==PLAN_UNINSTALL ? Str("uninstalling") : Str("installing");
-        textcolor(now ? ing : stepword(st->status, t->ask.mode),
+        Str ing = modeword(taskmode(t), MW_ING, 0);
+        textcolor(now ? ing : stepword(st->status, taskmode(t)),
                   st->status==IS_FAILED ? g->pal->tone[TONE_BAD] : g->pal->dim);
         popfont();
         ImGui::PopID();
@@ -3475,8 +3628,14 @@ static void uixfers(Gui *g)
         print(&hb, " verifying");
     }
     if (installing(g)) {
-        print(&hb, g->setup->ask.mode==PLAN_UNINSTALL ? Str(" \xc2\xb7 uninstalling")
-                                                       : Str(" \xc2\xb7 installing"));
+        print(&hb, " \xc2\xb7 ");
+        print(&hb, modeword(taskmode(g->setup), MW_ING, 0));
+        if (g->upqrun) {
+            print(&hb, " ");
+            print(&hb, (i64)g->upqi);
+            print(&hb, " of ");
+            print(&hb, (i64)g->upqn);
+        }
     }
     if (fetching && g->rate>0) {
         print(&hb, " \xc2\xb7 ");
@@ -4586,8 +4745,11 @@ static void uiinstall(Gui *g)
 {
     InstallTask *t    = g->setup;
     b32          open = g->setupdlg && t;
-    b32          un   = t && t->ask.mode==PLAN_UNINSTALL;
-    if (!beginmodal(g, un ? (char *)"Uninstall###install" : (char *)"Install###install",
+    u8           mode = t ? taskmode(t) : (u8)PLAN_INSTALL;
+    b32          un   = mode == PLAN_UNINSTALL;
+    b32          up   = mode==PLAN_UPGRADE || mode==PLAN_REINSTALL;
+    Arena        fa   = g->frame;
+    if (!beginmodal(g, z(g, concat(&fa, modeword(mode, MW_DO, 1), "###install")),
                     &open, 680, 1)) {
         g->setupdlg = open;
         return;
@@ -4628,8 +4790,8 @@ static void uiinstall(Gui *g)
     }
 
     if (t->stage==IN_READY && p->refuse.len) {
-        textcolor(concat(&a, un ? Str("Can't uninstall ") : Str("Can't install "), p->title),
-                  g->pal->tone[TONE_AMBER]);
+        textcolor(concat(&a, concat(&a, concat(&a, "Can't ", modeword(mode, MW_DO, 0)), " "),
+                         p->title), g->pal->tone[TONE_AMBER]);
         ImGui::Spacing();
         text(concat(&a, concat(&a, "Because ", p->refuse), "."));
         ImGui::PopTextWrapPos();
@@ -4645,13 +4807,21 @@ static void uiinstall(Gui *g)
     }
 
     // The plan, the run, or the results
-    Str verb = un ? Str("Uninstall") : Str("Install");
-    Str head = t->stage==IN_READY ? concat(&a, concat(&a, verb, " "), p->title)
-             : t->stage==IN_RUN   ? concat(&a, concat(&a, concat(&a, verb, "ing "), p->title),
-                                           "\xe2\x80\xa6")
+    Str head = t->stage==IN_READY ? concat(&a, concat(&a, modeword(mode, MW_DO, 1), " "), p->title)
+             : t->stage==IN_RUN   ? concat(&a, concat(&a, concat(&a, modeword(mode, MW_ING, 1),
+                                                              " "), p->title), "\xe2\x80\xa6")
              :                      p->title;
+    if (g->upqrun) {
+        Buf c(&a, 32);
+        print(&c, " \xc2\xb7 ");
+        print(&c, (i64)g->upqi);
+        print(&c, " of ");
+        print(&c, (i64)g->upqn);
+        head = concat(&a, head, finish(&c));
+    }
     text(head);
-    textcolor(concat(&a, un ? Str("From ") : Str("Into "), shownpath(&a, p->target)), g->pal->dim);
+    textcolor(concat(&a, un ? Str("From ") : up ? Str("In ") : Str("Into "),
+                     shownpath(&a, p->target)), g->pal->dim);
     ImGui::Spacing();
     i32 n = 0;
     for (iz i = 0; i < p->steps.len; i++) {
@@ -4672,10 +4842,11 @@ static void uiinstall(Gui *g)
             text(stepline(&a, st));
             Str now  = un ? Str("uninstalling: Windows may be asking for consent, "
                                 "then GOG's uninstaller about saved games")
+                     : up ? Str("installing over it: Windows may be asking for consent")
                           : Str("installing: Windows may be asking for consent");
             Str what = st->status==IS_READY && t->stage==IN_RUN && i==t->next
                      ? now
-                     : st->note.len ? st->note : stepword(st->status, t->ask.mode);
+                     : st->note.len ? st->note : stepword(st->status, mode);
             ImGui::Indent(px(g, 24));
             pushsmall(g);
             textcolor(what, st->status==IS_FAILED ? g->pal->tone[TONE_BAD] : g->pal->dim);
@@ -4737,7 +4908,8 @@ static void uiinstall(Gui *g)
         }
         ImGui::SameLine();
         Buf c(&a, 64);
-        print(&c, un ? Str(ICON_TRASH "  Uninstall") : Str(ICON_PACKAGE "  Install"));
+        print(&c, un ? Str(ICON_TRASH "  ") : Str(ICON_PACKAGE "  "));
+        print(&c, modeword(mode, MW_DO, 1));
         if (n > 1) {
             print(&c, " \xc2\xb7 ");
             print(&c, (i64)n);
@@ -4774,6 +4946,73 @@ static void uiinstall(Gui *g)
     } else if (ImGui::Button("Close")) {
         g->setupdlg = 0;
         ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
+// Upgrade all: the games and what each would become, then each upgrade
+// in its turn, going ahead unasked, until one doesn't succeed.
+static void uiupgradeall(Gui *g)
+{
+    if (!beginmodal(g, (char *)"Upgrade all###upgradeall", &g->upqdlg, 680, 1)) {
+        return;
+    }
+    Arena a = g->frame;
+    ImGui::PushTextWrapPos(0);
+    Buf h(&a, 64);
+    print(&h, "Upgrade ");
+    print(&h, (i64)g->upqn);
+    print(&h, g->upqn==1 ? Str(" game") : Str(" games"));
+    print(&h, ", one after another");
+    text(finish(&h));
+    ImGui::Spacing();
+    f32 row  = ImGui::GetTextLineHeightWithSpacing();
+    i32 rows = g->upqn<8 ? g->upqn : 8;
+    ImGui::BeginChild("games", ImVec2(0, row*(f32)rows + px(g, 4)));
+    for (i32 i = 0; i < g->upqn; i++) {
+        i32 gi = gamebyid(g, g->upq[i]);
+        if (gi < 0) {
+            continue;
+        }
+        Str title = g->view.lib->games[gi].title;
+        text(concat(&a, concat(&a, concat(&a, ICON_PACKAGE "  ", title), " \xc2\xb7 "),
+                    instline(&a, &g->view, gi)));
+    }
+    ImGui::EndChild();
+    ImGui::Spacing();
+    textcolor("  \xe2\x80\xa2 Each installs GOG's installer over its install, in its "
+              "folder, with its installed DLC: saved games and settings stay.", g->pal->dim);
+    textcolor("  \xe2\x80\xa2 Windows asks for your consent once for each installer.", g->pal->dim);
+    textcolor("  \xe2\x80\xa2 Each plan goes ahead without asking; one that can't is "
+              "skipped. The first that doesn't succeed stops the rest.", g->pal->dim);
+    if (g->fixture) {
+        textcolor("Fixture: the installers are only played, and nothing runs.",
+                  g->pal->tone[TONE_AMBER]);
+    }
+    ImGui::PopTextWrapPos();
+    ImGui::Spacing();
+    b32 cancel = ImGui::Button("Cancel");
+    ImGui::SetItemDefaultFocus();
+    if (cancel) {
+        g->upqdlg = 0;
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
+    ImGui::SameLine();
+    Buf c(&a, 64);
+    print(&c, ICON_PACKAGE "  Upgrade \xc2\xb7 ");
+    print(&c, (i64)g->upqn);
+    print(&c, g->upqn==1 ? Str(" game") : Str(" games"));
+    if (primarybutton(g, z(g, finish(&c)), g->upqn>0 && !installwhy(g).len)) {
+        g->upqdlg    = 0;
+        g->upqi      = 0;
+        g->upqdone   = 0;
+        g->upqskip   = 0;
+        g->upqwhylen = 0;
+        g->upqrun    = 1;
+        ImGui::CloseCurrentPopup();
+        upqnext(g);
     }
     ImGui::EndPopup();
 }
@@ -5180,6 +5419,7 @@ static void uiframe(Gui *g)
             uiconfirm(g);
             uitrash(g);
             uiinstall(g);
+            uiupgradeall(g);
             uiadopt(g);
             uialias(g);
         } else {

@@ -21,6 +21,8 @@
 enum : u8 {
     PLAN_INSTALL,
     PLAN_UNINSTALL,
+    PLAN_UPGRADE,    // another version over the install, in its folder
+    PLAN_REINSTALL,  //   or the same one again
 };
 
 enum : u8 {
@@ -373,6 +375,45 @@ static Str registeredwhy(Arena *a, Install *in, InstallPlan *p)
 // Plan installing a game (with its downloaded DLC in its language), or
 // one set by itself: a DLC into its installed game's folder, an extra
 // into a folder of its own. v must carry the registrations.
+// The checks every install plan ends with: where it all goes, and what
+// installers can take. Sets r->refuse, or adds notes.
+static void plantail(Arena *perm, View *v, InstallAsk *ask, InstallPlan *r)
+{
+    Installs *ins = v->inst;
+    Str library = instpath(perm, v->scan->root);
+    Str data    = instpath(perm, ask->datadir);
+    if ((library.len && (pathunder(r->target, library) || pathunder(library, r->target))) ||
+            (data.len && pathunder(r->target, data)) ||
+            (ins->galaxy.len && pathunder(r->target, ins->galaxy))) {
+        r->refuse = "it would go into the library, the data folder or Galaxy's";
+        return;
+    }
+    if (!innopathok(r->target)) {
+        r->refuse = "its folder's path has a character installers can't take";
+        return;
+    }
+    #if MAGOG_DEVGUARD
+    Str tmp = instpath(perm, ask->tempdir);
+    if (!tmp.len || !pathunder(r->target, tmp) || r->target.len==tmp.len) {
+        r->refuse = concat(perm, "a development build installs only under ",
+                           shownpath(perm, ask->tempdir));
+        return;
+    }
+    #endif
+    for (iz i = 0; i < r->steps.len; i++) {
+        InstallStep *st = r->steps.data + i;
+        if (!innopathok(st->exe)) {
+            r->refuse = "an installer's path has a character it can't take";
+            return;
+        }
+        if (st->lang.len && !st->inno.len) {
+            note(perm, r, concat(perm, langenglish(st->lang),
+                 " has no name in Inno Setup: the installer picks its language."));
+            break;
+        }
+    }
+}
+
 static InstallPlan planinstall(Arena *perm, View *v, InstallAsk *ask)
 {
     InstallPlan r   = {};
@@ -495,39 +536,139 @@ static InstallPlan planinstall(Arena *perm, View *v, InstallAsk *ask)
         r.steps = push(perm, r.steps, st);
     }
 
-    // Where it all goes
-    Str library = instpath(perm, v->scan->root);
-    Str data    = instpath(perm, ask->datadir);
-    if ((library.len && (pathunder(r.target, library) || pathunder(library, r.target))) ||
-            (data.len && pathunder(r.target, data)) ||
-            (ins->galaxy.len && pathunder(r.target, ins->galaxy))) {
-        r.refuse = "it would go into the library, the data folder or Galaxy's";
+    plantail(perm, v, ask, &r);
+    return r;
+}
+
+// Inno's name of a language as a registration has it, or null if it
+// isn't one /LANG can take unquoted.
+static Str innoname(Str s)
+{
+    for (iz i = 0; i < s.len; i++) {
+        if (s[i]<'a' || s[i]>'z') {
+            return {};
+        }
+    }
+    return s;
+}
+
+// The installed games that Upgrade or Reinstall covers: the game, if
+// GOG's installer in its installed language is another version (or
+// for Reinstall, the same), and each of its installed DLC likewise,
+// all into its folder. Nothing new is installed, and nothing removed.
+static InstallPlan planupgrade(Arena *perm, View *v, InstallAsk *ask)
+{
+    InstallPlan r   = {};
+    Library    *lib = v->lib;
+    Installs   *ins = v->inst;
+    Game       *g   = &lib->games[ask->game];
+    GameView   *gv  = v->games + ask->game;
+    r.mode  = PLAN_UPGRADE;
+    r.game  = ask->game;
+    r.title = g->title;
+    if (!ins) {
+        r.refuse = "the installed games couldn't be read";
+        return r;
+    } else if (gv->inst < 0) {
+        r.refuse = concat(perm, g->title, " isn't installed");
         return r;
     }
-    if (!innopathok(r.target)) {
-        r.refuse = "its folder's path has a character installers can't take";
+    Install *in = &ins->list[gv->inst];
+    if (in->kind == INST_GALAXY) {
+        r.refuse = concat(perm, g->title, " was installed by Galaxy: update it there");
+        return r;
+    } else if (!in->uninst.len) {
+        r.refuse = concat(perm, g->title, " has no uninstaller its registration and "
+                                          "Inno Setup's agree on, so it may not be "
+                                          "an install of GOG's installer");
+        return r;
+    } else if (gv->upset < 0) {
+        r.refuse = "GOG lists no one Windows installer of it in its installed "
+                   "language to install over it, or the game is ignored";
+        return r;
+    } else if (!setready(v, gv->upset)) {
+        r.refuse = "GOG's installer of it isn't wholly downloaded";
         return r;
     }
-    #if MAGOG_DEVGUARD
-    Str tmp = instpath(perm, ask->tempdir);
-    if (!tmp.len || !pathunder(r.target, tmp) || r.target.len==tmp.len) {
-        r.refuse = concat(perm, "a development build installs only under ",
-                          shownpath(perm, ask->tempdir));
-        return r;
-    }
-    #endif
-    for (iz i = 0; i < r.steps.len; i++) {
-        InstallStep *st = r.steps.data + i;
-        if (!innopathok(st->exe)) {
-            r.refuse = "an installer's path has a character it can't take";
+    r.mode   = gv->upgrade ? PLAN_UPGRADE : PLAN_REINSTALL;
+    r.target = clone(perm, in->path);  // the snapshot goes after the run
+    InstallStep st = setstep(perm, v, gv->upset, r.target);
+    st.kind  = STEP_GAME;
+    st.regid = in->id;
+    Str inno = innoname(in->lang);
+    st.inno  = inno.len ? clone(perm, inno) : st.inno;
+    r.steps  = push(perm, r.steps, st);
+
+    // Its installed DLC, in the game's set's language
+    Str lang     = setlang(lib, gv->upset);
+    i32 nmissing = 0;
+    i32 nsame    = 0;
+    for (iz i = 0; i < ins->list.len; i++) {
+        Install *d = &ins->list[i];
+        if (d->base!=g->id || !d->present) {
+            continue;
+        }
+        Str name = d->name.len ? d->name : idkey(perm, d->id);
+        if (!equalfold(d->path, in->path)) {
+            r.refuse = concat(perm, concat(perm, "its DLC ", name),
+                              " is registered in another folder");
             return r;
         }
-        if (st->lang.len && !st->inno.len) {
-            note(perm, &r, concat(perm, langenglish(st->lang),
-                 " has no name in Inno Setup: the installer picks its language."));
-            break;
+        i32 p = instproduct(lib, ask->game, d);
+        if (p < 0) {
+            note(perm, &r, concat(perm, concat(perm, "Its DLC ", name),
+                                  " isn't in the library, and stays as it is."));
+            continue;
         }
+        i32 ready = -1;
+        b32 any   = 0;
+        for (i32 k = v->setbeg[ask->game]; k < v->setbeg[ask->game+1]; k++) {
+            FileSet *s = &lib->sets[k];
+            if (s->product!=p || s->kind!=KIND_INSTALLER || s->os!=OS_WINDOWS ||
+                    setlang(lib, k)!=lang) {
+                continue;
+            }
+            any = 1;
+            if (ready<0 && setready(v, k)) {
+                ready = k;
+            }
+        }
+        if (ready < 0) {
+            nmissing += any;
+            continue;
+        }
+        InstallStep ds = setstep(perm, v, ready, r.target);
+        if (r.mode==PLAN_UPGRADE && ds.ver==d->ver) {
+            nsame++;  // already GOG's: no need to ask for consent again
+            continue;
+        }
+        ds.kind  = STEP_DLC;
+        ds.regid = d->id;
+        ds.inno  = st.inno;
+        r.steps  = push(perm, r.steps, ds);
     }
+    if (nmissing) {
+        Buf b(perm);
+        print(&b, (i64)nmissing);
+        print(&b, nmissing==1 ? Str{" installed DLC has"} : Str{" installed DLCs have"});
+        print(&b, " no downloaded installer, and stays as it is.");
+        note(perm, &r, finish(&b));
+    }
+    if (nsame) {
+        Buf b(perm);
+        print(&b, (i64)nsame);
+        print(&b, nsame==1 ? Str{" installed DLC is"} : Str{" installed DLCs are"});
+        print(&b, " already GOG's version, and stays as it is.");
+        note(perm, &r, finish(&b));
+    }
+    note(perm, &r, r.mode==PLAN_UPGRADE
+        ? Str("It installs over the install, into its folder: saved games, settings "
+              "and files the installer doesn't ship stay, and the files it ships are "
+              "replaced. Files the old version had and the new one doesn't stay too.")
+        : Str("It installs the same version over the install, into its folder: "
+              "saved games, settings and files the installer doesn't ship stay, and "
+              "the files it ships are replaced."));
+    plantail(perm, v, ask, &r);
     return r;
 }
 
@@ -751,7 +892,18 @@ struct InstallTask {
     b32         retrying;
     b32         reread;    // the registrations, read again before the
                            //   first uninstaller
+    Arena       scratch;   // apart from perm, for checks before each step
 };
+
+// Scratch for the checks before a step, apart from perm, where their
+// notes go. Carved once: each step takes a copy.
+static Arena stepscratch(InstallTask *t)
+{
+    if (!t->scratch.beg) {
+        t->scratch = carve(t->perm, (iz)1<<20);
+    }
+    return t->scratch;
+}
 
 static void installfinish(InstallTask *t, Str fail)
 {
@@ -931,7 +1083,7 @@ static void installcheck(InstallTask *t)
         return;
     }
     Arena a     = carve(t->perm, (iz)1<<20);  // apart: results go in perm
-    b32   fresh = !un && p->steps.len && p->steps[0].kind!=STEP_DLC;
+    b32   fresh = p->mode==PLAN_INSTALL && p->steps.len && p->steps[0].kind!=STEP_DLC;
     Stat st   = os_stat(os, a, p->target);
     if (fresh && st.exists && !os_isempty(os, a, p->target)) {
         p->refuse = concat(t->perm, shownpath(&a, p->target), " is already there, and not empty");
@@ -1040,12 +1192,14 @@ static void judge(InstallTask *t, InstallStep *st, Installs *was, Installs *now)
         }
         i32      w   = findinstall(was, in->id);
         Install *old = w>=0 ? &was->list[w] : 0;
-        b32 fresh = !old || !old->present || old->date!=in->date ||
-                    old->ver!=in->ver || !equalfold(old->path, in->path);
+        // Changed by this step: a registration that was there before,
+        // even one whose folder was gone, must have been written anew
+        b32 fresh = !old || old->date!=in->date || old->ver!=in->ver ||
+                    !equalfold(old->path, in->path);
         b32 here  = equalfold(in->path, st->dir);
         switch (st->kind) {
         case STEP_GAME:
-            hit = in->id==id && here ? (i32)i : hit;
+            hit = fresh && in->id==id && here ? (i32)i : hit;
             break;
         case STEP_DLC:
             if (fresh && here && in->base==id &&
@@ -1079,10 +1233,34 @@ static void judge(InstallTask *t, InstallStep *st, Installs *was, Installs *now)
     } else if (st->code==2 || st->code==5) {
         st->status = IS_CANCELLED;
         st->note   = st->code==2 ? Str{"cancelled, or consent declined"} : Str{"cancelled"};
+    } else if (t->plan.mode != PLAN_INSTALL) {
+        st->status = IS_FAILED;
+        st->note   = concat(a, "its registration didn't change; the installer exited with ",
+                            exitcode(a, st->code));
     } else {
         st->status = IS_FAILED;
         st->note   = concat(a, "not registered; the installer exited with ", exitcode(a, st->code));
     }
+}
+
+// Why an upgrade's step mustn't run now, or null: its registration
+// still where the plan saw it, and nothing running from its folder.
+static Str upstepwhy(InstallTask *t, Arena a, InstallStep *st)
+{
+    Installs *ins = &t->inst->inst;
+    i32       at  = findinstall(ins, st->regid);
+    if (!ins->ok) {
+        return "the registrations couldn't be read";
+    } else if (at<0 || !ins->list[at].present || !equalfold(ins->list[at].path, st->dir)) {
+        return "its registration changed since the plan; look again";
+    }
+    ProcList pl = os_procsunder(t->app->os, &a, st->dir);
+    if (!pl.ok) {
+        return "the programs running couldn't be listed";
+    } else if (pl.paths.len) {
+        return concat(t->perm, shownpath(&a, pl.paths[0]), " is running: close it first");
+    }
+    return {};
 }
 
 static void skiprest(InstallTask *t)
@@ -1121,8 +1299,21 @@ static void installfeed(InstallTask *t)
             installfeed(t);
             return;
         }
-        Arena scratch = carve(t->perm, (iz)1<<20);  // apart: notes go in perm
+        Arena scratch = stepscratch(t);
         Str   why     = unstepwhy(t, scratch, st, at<0 ? 0 : &ins->list[at]);
+        if (why.len) {
+            st->status = IS_FAILED;
+            st->note   = why;
+            t->nfailed++;
+            skiprest(t);
+            t->next++;
+            installfinish(t, {});
+            return;
+        }
+    }
+    if (t->plan.mode==PLAN_UPGRADE || t->plan.mode==PLAN_REINSTALL) {
+        Arena scratch = stepscratch(t);
+        Str   why     = upstepwhy(t, scratch, st);
         if (why.len) {
             st->status = IS_FAILED;
             st->note   = why;
@@ -1154,7 +1345,8 @@ static void installfeed(InstallTask *t)
         putbyte(&b, '|');
         print(&b, st->ver.len ? st->ver : Str{"1.0"});
         spec.s[1] = finish(&b);
-        spec.n[0] = st->kind==STEP_GAME ? id : id + 10000*(st->kind==STEP_DLC ? 1 : 2) +
+        spec.n[0] = st->regid>0 ? st->regid  // over its registration
+                  : st->kind==STEP_GAME ? id : id + 10000*(st->kind==STEP_DLC ? 1 : 2) +
                     (st->product - t->view.lib->games[t->plan.game].product);
         spec.n[2] = 1;
     }
@@ -1208,9 +1400,11 @@ static void installdone(Task *task, JobDone *d)
             t->inst       = o->snap;
             t->marks.inst = &t->inst->inst;
             t->view = computeview(t->perm, &t->lib->lib, &t->scan->scan, &t->vf, &t->marks);
-            t->plan = t->ask.mode==PLAN_UNINSTALL
-                    ? planuninstall(t->perm, &t->view, &t->ask)
-                    : planinstall(t->perm, &t->view, &t->ask);
+            switch (t->ask.mode) {
+            case PLAN_UNINSTALL: t->plan = planuninstall(t->perm, &t->view, &t->ask); break;
+            case PLAN_UPGRADE:   t->plan = planupgrade(t->perm, &t->view, &t->ask);   break;
+            default:             t->plan = planinstall(t->perm, &t->view, &t->ask);
+            }
             installcheck(t);
             if (t->plan.refuse.len || !t->verifyfirst || !t->verify.len) {
                 t->stage = IN_READY;
@@ -1354,7 +1548,7 @@ static InstallTask *startinstall(Engine *e, Arena *perm, Fs *fs, Str aliases,
 static void installpick(InstallTask *t, iz step, b32 on)
 {
     InstallStep *st = t->plan.steps.data + step;
-    if (t->stage==IN_READY && st->kind==STEP_DLC && t->plan.mode==PLAN_INSTALL &&
+    if (t->stage==IN_READY && st->kind==STEP_DLC && t->plan.mode!=PLAN_UNINSTALL &&
             (st->status==IS_READY || st->status==IS_OFF)) {
         st->status = on ? IS_READY : IS_OFF;
     }
@@ -1374,7 +1568,12 @@ static b32 installlogs(InstallTask *t, Str logs)
         print(&b, logs);
         putbyte(&b, '/');
         print(&b, g->slug.len ? g->slug : idkey(t->perm, g->id));
-        print(&b, t->plan.mode==PLAN_UNINSTALL ? Str("-uninstall-") : Str("-"));
+        switch (t->plan.mode) {
+        case PLAN_UNINSTALL: print(&b, "-uninstall-"); break;
+        case PLAN_UPGRADE:   print(&b, "-upgrade-");   break;
+        case PLAN_REINSTALL: print(&b, "-reinstall-"); break;
+        default:             print(&b, "-");
+        }
         printpad(&b, c.year, 4);
         printpad(&b, c.month, 2);
         printpad(&b, c.day, 2);
@@ -1411,7 +1610,7 @@ static b32 installgo(InstallTask *t)
         return 0;
     }
     t->stage = IN_RUN;
-    if (t->ask.mode == PLAN_UNINSTALL) {
+    if (t->plan.mode != PLAN_INSTALL) {
         t->reread = 1;  // the plan may be old: see how things stand now
         readinstallsagain(t);
     } else {
@@ -1436,11 +1635,17 @@ static void installcancel(InstallTask *t)
 // What a step's status says, in a word.
 static Str stepword(u8 status, u8 mode = PLAN_INSTALL)
 {
-    b32 un = mode == PLAN_UNINSTALL;
+    Str verbs[][2] = {
+        {"install",   "installed"},
+        {"uninstall", "uninstalled"},
+        {"upgrade",   "upgraded"},
+        {"reinstall", "reinstalled"},
+    };
+    mode = mode<countof(verbs) ? mode : (u8)PLAN_INSTALL;
     switch (status) {
-    case IS_READY:     return un ? Str("uninstall") : Str("install");
+    case IS_READY:     return verbs[mode][0];
     case IS_OFF:       return "left out";
-    case IS_DONE:      return un ? Str("uninstalled") : Str("installed");
+    case IS_DONE:      return verbs[mode][1];
     case IS_CANCELLED: return "cancelled";
     case IS_FAILED:    return "FAILED";
     case IS_SKIPPED:   return "skipped";

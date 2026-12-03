@@ -1847,6 +1847,8 @@ static void printstep(Out *out, Arena scratch, InstallStep *st, b32 cmdline)
     }
 }
 
+static i32 runplan(App *, Arena, Session *, Opts *, u8, i32, i32, Str);
+
 // Install a game with its downloaded DLC, or one installer; or
 // uninstall a game with its DLC: the plan and its command lines, and
 // with --yes, each program in turn.
@@ -1887,6 +1889,33 @@ static i32 runinstall(App *app, Arena scratch, Opts *o, u8 mode)
         return 1;
     }
 
+    // The command that goes ahead
+    Buf again(&scratch);
+    print(&again, un ? Str("magog uninstall ") : Str("magog install "));
+    print(&again, sel);
+    if (o->dir.len) {
+        // A trailing backslash would escape the closing quote
+        Str dir = o->dir;
+        for (; dir.len>3 && (dir[dir.len-1]=='\\' || dir[dir.len-1]=='/'); dir.len--) {}
+        b32 q = find(dir, " ") >= 0;
+        print(&again, q ? Str(" --dir \"") : Str(" --dir "));
+        print(&again, dir);
+        print(&again, q ? Str("\"") : Str(""));
+    }
+    print(&again, " --yes");
+    i32 r = runplan(app, scratch, s, o, mode, gi, set, finish(&again));
+    closesession(s);
+    return r;
+}
+
+// One plan, from the session's library: printed, and with --yes, run
+// to its end. again is the command line that goes ahead. Non-zero if
+// it was refused, or a step didn't succeed.
+static i32 runplan(App *app, Arena scratch, Session *s, Opts *o, u8 mode, i32 gi, i32 set,
+                   Str again)
+{
+    Library *lib = &s->lib->lib;
+    b32      un  = mode == PLAN_UNINSTALL;
     InstallAsk ask = {};
     ask.mode    = mode;
     ask.game    = gi;
@@ -1916,7 +1945,6 @@ static i32 runinstall(App *app, Arena scratch, Opts *o, u8 mode)
             installfinish(t, "interrupted");  // its jobs dropped, not reported
         }
         complain(app, t->fail.data ? t->fail : Str("interrupted"));
-        closesession(s);
         return 1;
     }
 
@@ -1925,14 +1953,13 @@ static i32 runinstall(App *app, Arena scratch, Opts *o, u8 mode)
     print(out, p->title);
     putbyte(out, '\n');
     if (p->refuse.len) {
-        complain(app, un ? Str("cannot uninstall ") : Str("cannot install "),
+        complain(app, concat(&scratch, concat(&scratch, "cannot ", stepword(IS_READY, p->mode)), " "),
                  p->title, concat(&scratch, ": ", p->refuse));
         installcancel(t);
-        closesession(s);
         return 1;
     }
     installlogs(t, concat(&scratch, app->datadir, "/logs"));  // as named when run
-    print(out, un ? Str("    from ") : Str("    into "));
+    print(out, un ? Str("    from ") : p->mode!=PLAN_INSTALL ? Str("    in ") : Str("    into "));
     print(out, shownpath(&scratch, p->target));
     putbyte(out, '\n');
     for (iz i = 0; i < p->steps.len; i++) {
@@ -1948,40 +1975,34 @@ static i32 runinstall(App *app, Arena scratch, Opts *o, u8 mode)
         print(out, p->warn);
         putbyte(out, '\n');
     }
-    if (!o->yes && un) {
-        print(out, "nothing changed; to go ahead: magog uninstall ");
-        print(out, sel);
-        print(out, " --yes\n");
-        installcancel(t);
-        closesession(s);
-        return 0;
-    } else if (!o->yes) {
+    if (!o->yes) {
         if (t->nunverified) {
             print(out, "    ");
             print(out, (i64)t->nunverified);
             print(out, t->nunverified==1 ? Str(" part is") : Str(" parts are"));
             print(out, " verified against GOG's checksums first\n");
         }
-        print(out, "nothing changed; to go ahead: magog install ");
-        print(out, sel);
-        if (o->dir.len) {
-            // A trailing backslash would escape the closing quote
-            Str dir = o->dir;
-            for (; dir.len>3 && (dir[dir.len-1]=='\\' || dir[dir.len-1]=='/'); dir.len--) {}
-            b32 q = find(dir, " ") >= 0;
-            print(out, q ? Str(" --dir \"") : Str(" --dir "));
-            print(out, dir);
-            print(out, q ? Str("\"") : Str(""));
-        }
-        print(out, " --yes\n");
+        print(out, "nothing changed; to go ahead: ");
+        print(out, again);
+        putbyte(out, '\n');
         installcancel(t);
-        closesession(s);
         return 0;
     }
 
-    print(out, un ? Str("==> Uninstalling: Windows asks for consent to each uninstaller,"
-                        " and GOG's asks about saved games\n")
-                  : Str("==> Installing: Windows asks for consent to each installer\n"));
+    switch (p->mode) {
+    case PLAN_UNINSTALL:
+        print(out, "==> Uninstalling: Windows asks for consent to each uninstaller,"
+                   " and GOG's asks about saved games\n");
+        break;
+    case PLAN_UPGRADE:
+        print(out, "==> Upgrading: Windows asks for consent to each installer\n");
+        break;
+    case PLAN_REINSTALL:
+        print(out, "==> Reinstalling: Windows asks for consent to each installer\n");
+        break;
+    default:
+        print(out, "==> Installing: Windows asks for consent to each installer\n");
+    }
     flush(out);
     installgo(t);
     i32 seen = -1;
@@ -2014,7 +2035,7 @@ static i32 runinstall(App *app, Arena scratch, Opts *o, u8 mode)
             continue;
         }
         print(out, "    ");
-        print(out, stepword(st->status, mode));
+        print(out, stepword(st->status, p->mode));
         print(out, "  ");
         print(out, st->title);
         if (st->note.len) {
@@ -2034,7 +2055,6 @@ static i32 runinstall(App *app, Arena scratch, Opts *o, u8 mode)
         print(out, shownpath(&scratch, p->left));
         putbyte(out, '\n');
     }
-    closesession(s);
     return r;
 }
 
@@ -2046,4 +2066,69 @@ static i32 cmdinstall(App *app, Arena scratch, Opts *o)
 static i32 cmduninstall(App *app, Arena scratch, Opts *o)
 {
     return runinstall(app, scratch, o, PLAN_UNINSTALL);
+}
+
+// Upgrade games, each in its turn: GOG's installer over the install,
+// or the same version's again (Reinstall). "all" is each game with an
+// upgrade ready. With --yes, the first that doesn't succeed stops the
+// rest.
+static i32 cmdupgrade(App *app, Arena scratch, Opts *o)
+{
+    if (!o->args.len || o->dir.len) {
+        complain(app, "usage: magog upgrade GAME...|all [--yes]");
+        return 1;
+    } else if (!MAGOG_INSTALLS) {
+        complain(app, "games are installed on Windows only");
+        return 1;
+    }
+    i32 flags = SESS_VIEW | SESS_INSTALLS | (o->yes ? SESS_WRITE : 0);
+    Session *s = opensession(app, &scratch, o, flags);
+    if (!s) {
+        return 1;
+    }
+    Library   *lib   = &s->lib->lib;
+    Slice<i32> games = {};
+    b32        all   = 0;
+    for (iz i = 0; i < o->args.len; i++) {
+        if (o->args[i] == "all") {
+            all = 1;
+            for (i32 g = 0; g < (i32)lib->games.len; g++) {
+                games = upgradable(&s->view, g) ? push(&scratch, games, g) : games;
+            }
+            continue;
+        }
+        i32 g = findgame(lib, scratch, o->args[i]);
+        if (g < 0) {
+            complain(app, o->args[i], " is no game of the library");
+            closesession(s);
+            return 1;
+        }
+        games = push(&scratch, games, g);
+    }
+    if (!games.len && all) {
+        print(app->out, "no installed game has an upgrade ready\n");
+        closesession(s);
+        return 0;
+    }
+
+    Buf again(&scratch);
+    print(&again, "magog upgrade");
+    for (iz i = 0; i < o->args.len; i++) {
+        print(&again, " ");
+        print(&again, o->args[i]);
+    }
+    print(&again, " --yes");
+    Str go = finish(&again);
+
+    i32 r = 0;
+    for (iz i = 0; i < games.len && !os_interrupted(app->os); i++) {
+        i32 one = runplan(app, scratch, s, o, PLAN_UPGRADE, games[i], -1, go);
+        r |= one;
+        if (one && o->yes && i+1<games.len) {
+            print(app->out, "==> Stopping: the rest aren't upgraded\n");
+            break;
+        }
+    }
+    closesession(s);
+    return r;
 }

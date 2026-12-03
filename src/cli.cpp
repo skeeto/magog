@@ -40,6 +40,9 @@ static void usage(Out *o)
         "                    puts it in DIR, not C:\\GOG Games; --yes does it\n"
         "  uninstall GAME    uninstall a game (slug or id) and its DLC with\n"
         "                    their uninstallers; --yes does it\n"
+        "  upgrade GAME...   install GOG's installer over each install, in\n"
+        "                    its folder, with its DLC (all: each game with\n"
+        "                    an upgrade ready); --yes does it, in turn\n"
         #endif
         "  alias [FOLDER GAME]  list folders matching no game, or confirm\n"
         "                    FOLDER as GAME's (slug or id); --undo forgets it\n"
@@ -929,6 +932,8 @@ static i32 app_main(Os *os, Arena a, Slice<Str> args)
         r = cmdinstall(&app, a, &o);
     } else if (cmd == "uninstall") {
         r = cmduninstall(&app, a, &o);
+    } else if (cmd == "upgrade") {
+        r = cmdupgrade(&app, a, &o);
     #if MAGOG_DEBUG
     } else if (cmd == "fixture") {
         r = cmdfixture(&app, a, args);

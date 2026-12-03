@@ -301,6 +301,16 @@ struct Gui {
     b32          setupdlg;   // the check, the plan, then the run
     i32          setupseen;  // its stage, as last drawn
     i64          setupran;   // its step and verify progress, as last drawn
+    // Upgrade all: the games, by id, one task after another
+    i64          upq[256];
+    i32          upqn;
+    i32          upqi;       // the next to start
+    b32          upqdlg;     // its confirmation
+    b32          upqrun;     // running: each plan goes ahead unasked
+    i32          upqdone;    // upgraded so far
+    i32          upqskip;    //   and skipped, refused
+    u8           upqwhy[256];// the first refusal: "title: reason"
+    i32          upqwhylen;
     b32          xfersopen;  // the transfers panel, unfolded
     f32          xfersrows;  // its rows, last frame (folding ones in part)
     Leaving      leaving[8]; // finished lines on their way out
