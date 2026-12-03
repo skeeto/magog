@@ -893,8 +893,8 @@ static Str guiinstallroot(Gui *g, Arena *a)
 }
 
 // Check what installing a game (set < 0: with its DLC) or one set
-// would do, then show the plan.
-static void openinstall(Gui *g, i32 game, i32 set)
+// would do, or uninstalling a game with its DLC, then show the plan.
+static void openinstall(Gui *g, i32 game, i32 set, u8 mode = PLAN_INSTALL)
 {
     if (installwhy(g).len) {
         return;
@@ -909,6 +909,7 @@ static void openinstall(Gui *g, i32 game, i32 set)
     mk->ignored  = ignoremarks(&g->config, a);
     mk->verified = loadverified(g->app, a);
     InstallAsk ask = {};
+    ask.mode    = mode;
     ask.game    = game;
     ask.set     = set;
     ask.langs   = g->filter.langs;
@@ -931,9 +932,11 @@ static void openinstall(Gui *g, i32 game, i32 set)
 // Whether a step failed or was cancelled.
 static b32 installnotice(Gui *g, InstallTask *t)
 {
-    Arena a = g->frame;
+    Arena a  = g->frame;
+    b32   un = t->plan.mode == PLAN_UNINSTALL;
     if (t->fail.data) {
-        notice(g, concat(&a, "Nothing installed: ", t->fail), TONE_BAD);
+        notice(g, concat(&a, un ? Str("Nothing uninstalled: ") : Str("Nothing installed: "),
+                         t->fail), TONE_BAD);
         return 0;
     }
     InstallStep *bad  = 0;
@@ -951,7 +954,26 @@ static b32 installnotice(Gui *g, InstallTask *t)
         return 0;  // cancelled before anything ran
     }
     Buf b(&a, 512);
-    if (done) {
+    InstallStep *game = 0;  // the game's step, whichever it is
+    for (iz i = 0; i < t->plan.steps.len; i++) {
+        game = t->plan.steps[i].kind==STEP_GAME ? t->plan.steps.data+i : game;
+    }
+    if (un && game && game->status==IS_DONE) {
+        print(&b, "Uninstalled ");
+        print(&b, t->plan.title);
+        if (done > 1) {
+            print(&b, " with ");
+            print(&b, (i64)done-1);
+            print(&b, done==2 ? Str(" DLC") : Str(" DLCs"));
+        }
+        if (t->plan.left.len) {
+            print(&b, "; its folder stays");
+        }
+    } else if (un && done) {
+        print(&b, "Uninstalled ");
+        print(&b, (i64)done);
+        print(&b, done==1 ? Str(" DLC") : Str(" DLCs"));
+    } else if (done) {
         print(&b, "Installed ");
         print(&b, t->plan.title);
         if (done > 1) {
@@ -964,11 +986,11 @@ static b32 installnotice(Gui *g, InstallTask *t)
         print(&b, b.len ? Str("; ") : Str(""));
         print(&b, bad->title);
         print(&b, ": ");
-        print(&b, bad->note.len ? bad->note : stepword(bad->status));
+        print(&b, bad->note.len ? bad->note : stepword(bad->status, t->plan.mode));
     }
     if (left) {
         print(&b, b.len ? Str("; ") : Str(""));
-        print(&b, "an installer still runs");
+        print(&b, un ? Str("an uninstaller still runs") : Str("an installer still runs"));
     }
     notice(g, finish(&b), bad&&bad->status==IS_FAILED ? TONE_BAD : bad||left ? TONE_AMBER : TONE_OK);
     return bad != 0;
@@ -1011,10 +1033,10 @@ static void pumpinstall(Gui *g)
         os_guiflash(g->os);  // the installers took the foreground
         startinstalls(g);
     }
-    if (!bad || !g->setupdlg) {
+    if ((!bad && !t->plan.left.len) || !g->setupdlg) {
         g->setup    = 0;
         g->setupdlg = 0;
-    }  // else its results stay up, with the log
+    }  // else its results stay up, with the log or the folder left
 }
 
 static Str actionlabel(Gui *g, Slice<i32> games, b32 *enabled)
@@ -2024,6 +2046,17 @@ static void rowmenu(Gui *g, Row *r)
         }
         if (ImGui::MenuItem(ICON_FOLDER "  Show install folder")) {
             os_guireveal(g->os, *a, in->path);
+        }
+        if (in->kind == INST_OFFLINE) {  // Galaxy's keep only Play
+            Str why = installwhy(g);
+            ImGui::BeginDisabled(why.len > 0);
+            if (ImGui::MenuItem(ICON_TRASH "  Uninstall\xe2\x80\xa6")) {
+                openinstall(g, r->game, -1, PLAN_UNINSTALL);
+            }
+            ImGui::EndDisabled();
+            if (why.len) {
+                tooltip(why);
+            }
         }
         ImGui::Separator();
     }
@@ -3264,8 +3297,13 @@ static Str stepline(Arena *a, InstallStep *st)
         print(&b, " \xc2\xb7 ");
         print(&b, st->ver);
     }
-    print(&b, " \xc2\xb7 ");
-    printsize(&b, st->bytes);
+    if (st->set >= 0) {
+        print(&b, " \xc2\xb7 ");
+        printsize(&b, st->bytes);
+    } else if (st->bytes >= 0) {
+        print(&b, " \xc2\xb7 about ");  // an uninstall, as Inno estimated it
+        printsize(&b, st->bytes);
+    }
     return finish(&b);
 }
 
@@ -3333,7 +3371,8 @@ static i32 ilines(Gui *g, InstallTask *t, i32 id)
         ImGui::TableSetColumnIndex(XC_STATE);
         pushsmall(g);
         b32 now = st->status==IS_READY && t->stage==IN_RUN && i==t->next;
-        textcolor(now ? Str("installing") : stepword(st->status),
+        Str ing = t->plan.mode==PLAN_UNINSTALL ? Str("uninstalling") : Str("installing");
+        textcolor(now ? ing : stepword(st->status, t->plan.mode),
                   st->status==IS_FAILED ? g->pal->tone[TONE_BAD] : g->pal->dim);
         popfont();
         ImGui::PopID();
@@ -3430,7 +3469,8 @@ static void uixfers(Gui *g)
         print(&hb, " verifying");
     }
     if (installing(g)) {
-        print(&hb, " \xc2\xb7 installing");
+        print(&hb, g->setup->plan.mode==PLAN_UNINSTALL ? Str(" \xc2\xb7 uninstalling")
+                                                       : Str(" \xc2\xb7 installing"));
     }
     if (fetching && g->rate>0) {
         print(&hb, " \xc2\xb7 ");
@@ -4533,12 +4573,16 @@ static void uiconfirm(Gui *g)
 static void uiquit(Gui *g);
 
 // Installing: the check, the plan with its DLC to pick, the installers
-// one at a time, and when one fails, what happened.
+// one at a time, and when one fails, what happened. Uninstalling
+// likewise, with what GOG's uninstaller will ask, and the folder it
+// leaves.
 static void uiinstall(Gui *g)
 {
     InstallTask *t    = g->setup;
     b32          open = g->setupdlg && t;
-    if (!beginmodal(g, (char *)"Install###install", &open, 680, 1)) {
+    b32          un   = t && t->plan.mode==PLAN_UNINSTALL;
+    if (!beginmodal(g, un ? (char *)"Uninstall###install" : (char *)"Install###install",
+                    &open, 680, 1)) {
         g->setupdlg = open;
         return;
     }
@@ -4578,7 +4622,8 @@ static void uiinstall(Gui *g)
     }
 
     if (t->stage==IN_READY && p->refuse.len) {
-        textcolor(concat(&a, "Can't install ", p->title), g->pal->tone[TONE_AMBER]);
+        textcolor(concat(&a, un ? Str("Can't uninstall ") : Str("Can't install "), p->title),
+                  g->pal->tone[TONE_AMBER]);
         ImGui::Spacing();
         text(concat(&a, concat(&a, "Because ", p->refuse), "."));
         ImGui::PopTextWrapPos();
@@ -4594,30 +4639,37 @@ static void uiinstall(Gui *g)
     }
 
     // The plan, the run, or the results
-    Str head = t->stage==IN_READY ? concat(&a, "Install ", p->title)
-             : t->stage==IN_RUN   ? concat(&a, concat(&a, "Installing ", p->title), "\xe2\x80\xa6")
+    Str verb = un ? Str("Uninstall") : Str("Install");
+    Str head = t->stage==IN_READY ? concat(&a, concat(&a, verb, " "), p->title)
+             : t->stage==IN_RUN   ? concat(&a, concat(&a, concat(&a, verb, "ing "), p->title),
+                                           "\xe2\x80\xa6")
              :                      p->title;
     text(head);
-    textcolor(concat(&a, "Into ", shownpath(&a, p->target)), g->pal->dim);
+    textcolor(concat(&a, un ? Str("From ") : Str("Into "), shownpath(&a, p->target)), g->pal->dim);
     ImGui::Spacing();
     i32 n = 0;
     for (iz i = 0; i < p->steps.len; i++) {
         InstallStep *st = p->steps.data + i;
         ImGui::PushID((i32)i);
-        if (t->stage==IN_READY && st->kind==STEP_DLC) {
+        if (t->stage==IN_READY && st->kind==STEP_DLC && !un) {
             b32 on = st->status == IS_READY;
             if (checkbox(z(g, concat(&a, "DLC: ", stepline(&a, st))), &on)) {
                 installpick(t, i, on);
             }
         } else if (t->stage == IN_READY) {
-            text(concat(&a, ICON_PACKAGE "  ", stepline(&a, st)));
+            Str dlc = st->kind==STEP_DLC ? Str("DLC: ") : Str("");
+            text(concat(&a, concat(&a, un ? Str(ICON_TRASH "  ") : Str(ICON_PACKAGE "  "), dlc),
+                        stepline(&a, st)));
         } else if (st->status != IS_OFF) {
             stepicon(g, t, i);
             ImGui::SameLine();
             text(stepline(&a, st));
+            Str now  = un ? Str("uninstalling: Windows may be asking for consent, "
+                                "then GOG's uninstaller about saved games")
+                          : Str("installing: Windows may be asking for consent");
             Str what = st->status==IS_READY && t->stage==IN_RUN && i==t->next
-                     ? Str("installing: Windows may be asking for consent")
-                     : st->note.len ? st->note : stepword(st->status);
+                     ? now
+                     : st->note.len ? st->note : stepword(st->status, p->mode);
             ImGui::Indent(px(g, 24));
             pushsmall(g);
             textcolor(what, st->status==IS_FAILED ? g->pal->tone[TONE_BAD] : g->pal->dim);
@@ -4633,7 +4685,23 @@ static void uiinstall(Gui *g)
         ImGui::PopID();
     }
 
-    if (t->stage == IN_READY) {
+    if (t->stage==IN_READY && un) {
+        ImGui::Spacing();
+        textcolor("  \xe2\x80\xa2 Windows asks for your consent once for each uninstaller.", g->pal->dim);
+        for (iz i = 0; i < p->notes.len; i++) {
+            textcolor(concat(&a, "  \xe2\x80\xa2 ", p->notes[i]), g->pal->dim);
+        }
+        textcolor("  \xe2\x80\xa2 Its shortcuts go, and GOG's uninstallers tell Galaxy, "
+                  "if it's installed.", g->pal->dim);
+        if (p->warn.len) {
+            textcolor(p->warn, g->pal->tone[TONE_AMBER]);
+        }
+        if (g->fixture) {
+            textcolor("Fixture: the uninstallers are only played, and nothing runs: "
+                      "the registrations go, and the folders stay.",
+                      g->pal->tone[TONE_AMBER]);
+        }
+    } else if (t->stage == IN_READY) {
         for (iz i = 0; i < p->notes.len; i++) {
             textcolor(p->notes[i], g->pal->dim);
         }
@@ -4648,6 +4716,8 @@ static void uiinstall(Gui *g)
                       "Their checksums aren't compared: the parts are blanks.",
                       g->pal->tone[TONE_AMBER]);
         }
+    }
+    if (t->stage == IN_READY) {
         ImGui::PopTextWrapPos();
         ImGui::Spacing();
         b32 cancel = ImGui::Button("Cancel");
@@ -4661,11 +4731,11 @@ static void uiinstall(Gui *g)
         }
         ImGui::SameLine();
         Buf c(&a, 64);
-        print(&c, ICON_PACKAGE "  Install");
+        print(&c, un ? Str(ICON_TRASH "  Uninstall") : Str(ICON_PACKAGE "  Install"));
         if (n > 1) {
             print(&c, " \xc2\xb7 ");
             print(&c, (i64)n);
-            print(&c, " installers");
+            print(&c, un ? Str(" uninstallers") : Str(" installers"));
         }
         if (primarybutton(g, z(g, finish(&c)), n>0)) {
             if (!installgo(t)) {
@@ -4677,10 +4747,19 @@ static void uiinstall(Gui *g)
         return;
     }
 
+    if (p->left.len) {
+        ImGui::Spacing();
+        textcolor(concat(&a, "Its folder stays, with what the uninstaller kept: ",
+                         shownpath(&a, p->left)), g->pal->dim);
+        if (ImGui::SmallButton(ICON_FOLDER " Show folder")) {
+            os_guireveal(g->os, a, p->left);
+        }
+    }
     ImGui::PopTextWrapPos();
     ImGui::Spacing();
     if (t->stage == IN_RUN) {
-        textcolor("An installer can't be stopped from here: only the rest can be skipped.",
+        textcolor(un ? Str("An uninstaller can't be stopped from here: only the rest can be skipped.")
+                     : Str("An installer can't be stopped from here: only the rest can be skipped."),
                   g->pal->dim);
         ImGui::BeginDisabled(t->cancel);
         if (ImGui::Button(t->cancel ? "Stopping after this one\xe2\x80\xa6" : "Skip the rest")) {
@@ -4713,7 +4792,10 @@ static void uiquit(Gui *g)
         text("Downloads are running. Quitting pauses them, keeping what has "
              "arrived; they continue the next time Magog starts.");
     }
-    if (inst) {
+    if (inst && g->setup->plan.mode==PLAN_UNINSTALL) {
+        text("An uninstaller is running. It keeps running after Magog quits, "
+             "and any uninstallers after it don't run.");
+    } else if (inst) {
         text("An installer is running. It keeps running after Magog quits, "
              "and any installers after it don't run.");
     }
