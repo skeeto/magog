@@ -59,7 +59,9 @@ enum : i32 {
                    //   (--fixture, Debug builds), nothing runs: after a
                    //   while n[0] registers as s[1] "base|name|ver" in
                    //   the fixture's registry, at s[3]; with n[2] 2,
-                   //   n[0]'s registration goes instead
+                   //   n[0]'s registration goes instead. Unless n[3]
+                   //   (its window), the fixture's older setup stops,
+                   //   logging to s[2], and exits with 1
 };
 
 enum : i32 {
@@ -474,6 +476,7 @@ static b32 innosetup(Os *os, Arena scratch, Str path)
 #if MAGOG_DEBUG
 static b32 fixinstall(App *, Arena, Str target, i64 id, i64 base, Str name, Str ver);
 static b32 fixuninstall(App *, Arena, Str target, i64 id);
+static b32 fixstopsilent(App *, Arena, Str exe, Str log);
 #endif
 
 // An installer played for the window's tests (--fixture).
@@ -489,6 +492,13 @@ static void jobsiminstall(Worker *w, Arena *a, JobSpec *j, JobOut *o)
     o->status = OUT_FAILED;
     o->err    = "no installer is played in this build";
     #if MAGOG_DEBUG
+    if (j->n[2]==1 && !j->n[3] && fixstopsilent(w->e->app, *a, j->s[0], j->s[2])) {
+        o->status = OUT_EXITED;
+        o->n[0]   = 1;  // as GOG's older setups exit, unattended
+        o->ok     = 1;
+        o->err    = {};
+        return;
+    }
     Cut base = cut(j->s[1], '|');
     Cut name = cut(base.tail, '|');
     b32 ok   = j->n[2]==2

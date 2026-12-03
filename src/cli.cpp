@@ -37,12 +37,15 @@ static void usage(Out *o)
         "                    --remember makes N its default\n"
         "  install SEL       install a game (slug or id) with its downloaded\n"
         "                    DLC, or one installer (a file name); --dir DIR\n"
-        "                    puts it in DIR, not C:\\GOG Games; --yes does it\n"
+        "                    puts it in DIR, not C:\\GOG Games; --window shows\n"
+        "                    the installer's window (GOG's older installers\n"
+        "                    won't run without); --yes does it\n"
         "  uninstall GAME    uninstall a game (slug or id) and its DLC with\n"
         "                    their uninstallers; --yes does it\n"
         "  upgrade GAME...   install GOG's installer over each install, in\n"
         "                    its folder, with its DLC (all: each game with\n"
-        "                    an upgrade ready); --yes does it, in turn\n"
+        "                    an upgrade ready); --window as for install;\n"
+        "                    --yes does it, in turn\n"
         #endif
         "  alias [FOLDER GAME]  list folders matching no game, or confirm\n"
         "                    FOLDER as GAME's (slug or id); --undo forgets it\n"
@@ -79,6 +82,7 @@ struct Opts {
     b32        force;  // -f
     b32        sure;   // --force
     b32        yes;
+    b32        window; // --window (install, upgrade)
     b32        off;
     b32        undo;
     b32        verbose;
@@ -107,6 +111,8 @@ static Opts parseopts(Arena *a, Out *err, Slice<Str> args)
             o.dir = args[++i];
         } else if (arg == "--yes") {
             o.yes = 1;
+        } else if (arg == "--window") {
+            o.window = 1;
         } else if (arg == "--names") {
             o.names = 1;
         } else if (arg == "--only-copy") {

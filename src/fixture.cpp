@@ -607,6 +607,21 @@ static b32 fixinstall(App *app, Arena a, Str target, i64 id, i64 base, Str name,
            savefile(app, a, rpath, finish(&b));
 }
 
+// Play an older GOG setup run unattended under --fixture: Amber
+// Signal's stops at its license page, as Banished's (Inno 5.5.9) does,
+// and logs so. Whether exe is that setup and it stopped (its log in
+// the data folder).
+static b32 fixstopsilent(App *app, Arena a, Str exe, Str log)
+{
+    if (!endswith(exe, "/setup_amber_signal_1.0.exe") ||
+            !belowdir(log, app->datadir)) {
+        return 0;
+    }
+    Str s = "Current Page: Welcome\r\n"
+            "Failed to proceed to next wizard page; aborting.\r\n";
+    return fixwrite(app->os, a, log, 0, 0, s);
+}
+
 // Play an uninstaller for the window's tests under --fixture: id's
 // registration leaves the fixture's registry.json, and its folder stays,
 // as GOG's uninstaller leaves it when saved games are kept. Only below

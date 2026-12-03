@@ -1902,7 +1902,7 @@ static i32 runinstall(App *app, Arena scratch, Opts *o, u8 mode)
         print(&again, dir);
         print(&again, q ? Str("\"") : Str(""));
     }
-    print(&again, " --yes");
+    print(&again, o->window && !un ? Str(" --window --yes") : Str(" --yes"));
     i32 r = !!runplan(app, scratch, s, o, mode, gi, set, finish(&again));
     closesession(s);
     return r;
@@ -1925,6 +1925,7 @@ static i32 runplan(App *app, Arena scratch, Session *s, Opts *o, u8 mode, i32 gi
     ask.datadir = app->datadir;
     ask.tempdir = os_tempdir(app->os, &scratch);
     ask.keep    = keepclear(&scratch, app, &s->cfg);
+    ask.window  = o->window && !un;
     b32 busy = queuegamebusy(s->q, lib->games[gi].id);
     InstallTask *t = startinstall(s->e, &scratch, s->fs, renderaliases(&scratch, s->lc->aliases),
                                   &s->flt, s->marks, s->lib, ask, busy, o->yes);
@@ -2055,6 +2056,25 @@ static i32 runplan(App *app, Arena scratch, Session *s, Opts *o, u8 mode, i32 gi
         print(out, shownpath(&scratch, p->left));
         putbyte(out, '\n');
     }
+    WindowRetry w = windowretry(t);
+    if (w.ok && w.mode==PLAN_INSTALL && w.set==set) {
+        Str go = again;  // the same, with its --dir
+        go.len -= endswith(go, " --yes") ? 6 : 0;
+        print(out, "    to install with its window: ");
+        print(out, go);
+        print(out, " --window --yes\n");
+    } else if (w.ok && w.mode==PLAN_INSTALL) {
+        FileSet *ws = &lib->sets[w.set];  // a DLC or extra alone
+        print(out, "    to install it with its window: magog install \"");
+        print(out, lib->files[lib->members[ws->member]].filename);
+        print(out, "\" --window --yes\n");
+    } else if (w.ok) {
+        print(out, "    to ");
+        print(out, w.mode==PLAN_UPGRADE ? Str("upgrade") : Str("reinstall"));
+        print(out, " it with its window: magog upgrade ");
+        print(out, lib->games[gi].slug);
+        print(out, " --window --yes\n");
+    }
     return r;
 }
 
@@ -2129,7 +2149,7 @@ static i32 cmdupgrade(App *app, Arena scratch, Opts *o)
         print(&again, " ");
         print(&again, o->args[i]);
     }
-    print(&again, " --yes");
+    print(&again, o->window ? Str(" --window --yes") : Str(" --yes"));
     Str go = finish(&again);
 
     // A refused game is passed over, as in the window, but one that

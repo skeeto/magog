@@ -537,7 +537,8 @@ static void stmisc(Selftest *s, Arena a, Str self)
         check(s, "registry key read", cv.ok && sub);
         check(s, "registry string read", regtext(&cv, "programfilesdir").len > 3);
         check(s, "registry missing key", !os_regread(os, &a, "SOFTWARE\\magog-no-such-key").ok);
-        Installs in = readinstalls(os, &a, a);
+        Arena    tmp = carve(&a, (iz)1<<22);  // apart: scratch copied from perm overlaps it
+        Installs in  = readinstalls(os, &a, tmp);
         iz bad = 0;
         for (iz i = 0; i < in.list.len; i++) {
             bad += in.list[i].id <= 0;

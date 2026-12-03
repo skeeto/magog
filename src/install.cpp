@@ -72,6 +72,10 @@ struct InstallPlan {
     Slice<Str> notes;   // what the dialog and the CLI say besides
     Str        warn;    //   and a warning, or null
     Str        left;    // a folder an uninstall left behind, once run
+    b32        wantwindow;  // a setup stopped, unattended, at its license
+                            //   page: it may go with its window
+    i32        wantset;     //   the first that did, its set
+    b32        wantgame;    //   and whether it was the game's
 };
 
 // What to install, and where; or what to uninstall.
@@ -87,6 +91,8 @@ struct InstallAsk {
     Str        tempdir;  // development builds install only below it
     Slice<Str> keep;     // folders an uninstall's never holds, nor is
                          //   in: every library, the token folder
+    b32        window;   // setups show their windows, for one that
+                         //   won't run unattended (wantwindow)
 };
 
 static Str const INSTALL_ROOT = "C:/GOG Games";  // GOG's own default
@@ -229,12 +235,15 @@ static b32 innopathok(Str p)
     return 1;
 }
 
-// A setup's arguments: unattended, into dir, in Inno's language inno
-// (or setup's own choice), logging to log. Both paths pass innopathok.
-static Str setupargs(Arena *a, Str dir, Str inno, Str log)
+// A setup's arguments: unattended, or with its window (GOG's older
+// setups stop at their license page when silent), into dir, in Inno's
+// language inno (or setup's own choice), logging to log. Both paths
+// pass innopathok.
+static Str setupargs(Arena *a, Str dir, Str inno, Str log, b32 window = 0)
 {
     Buf b(a);
-    print(&b, "/SP- /SILENT /SUPPRESSMSGBOXES /NORESTART /NOCLOSEAPPLICATIONS /DIR=\"");
+    print(&b, window ? Str("/SP- /NORESTART /NOCLOSEAPPLICATIONS /DIR=\"")
+                     : Str("/SP- /SILENT /SUPPRESSMSGBOXES /NORESTART /NOCLOSEAPPLICATIONS /DIR=\""));
     print(&b, backslashed(a, dir));
     putbyte(&b, '"');
     if (inno.len) {
@@ -411,6 +420,10 @@ static void plantail(Arena *perm, View *v, InstallAsk *ask, InstallPlan *r)
                  " has no name in Inno Setup: the installer picks its language."));
             break;
         }
+    }
+    if (ask->window) {
+        note(perm, r, "Each installer shows its window: accept GOG's license there, "
+                      "keep the folder it shows, and click Install.");
     }
 }
 
@@ -1173,6 +1186,16 @@ static void verifyfeed(InstallTask *t)
     t->vtotal = t->view.lib->files[fi].bytes;
 }
 
+// Whether a setup that ran unattended stopped at a page it wouldn't
+// leave, by its log: GOG's older setups (Inno 5.5.9) want their license
+// accepted in their window.
+static b32 stoppedsilent(InstallTask *t, InstallStep *st)
+{
+    Arena scratch = stepscratch(t);
+    Str   log     = os_read(t->app->os, &scratch, st->log, (iz)1<<19);
+    return find(log, "Failed to proceed to next wizard page") >= 0;
+}
+
 // Judge a step that ran by the registrations before and after: the
 // game's id at its folder, a DLC of the game there, or for an extra,
 // whatever registered anew.
@@ -1262,6 +1285,15 @@ static void judge(InstallTask *t, InstallStep *st, Installs *was, Installs *now)
     } else if (st->code==2 || st->code==5) {
         st->status = IS_CANCELLED;
         st->note   = st->code==2 ? Str{"cancelled, or consent declined"} : Str{"cancelled"};
+    } else if (!t->ask.window && stoppedsilent(t, st)) {
+        st->status = IS_FAILED;
+        st->note   = "it won't install unattended: GOG's older installers stop at "
+                     "their license page";
+        if (!t->plan.wantwindow) {
+            t->plan.wantset  = st->set;
+            t->plan.wantgame = st->kind == STEP_GAME;
+        }
+        t->plan.wantwindow = 1;
     } else if (t->plan.mode != PLAN_INSTALL) {
         st->status = IS_FAILED;
         st->note   = concat(a, "its registration didn't change; the installer exited with ",
@@ -1374,6 +1406,8 @@ static void installfeed(InstallTask *t)
         putbyte(&b, '|');
         print(&b, st->ver.len ? st->ver : Str{"1.0"});
         spec.s[1] = finish(&b);
+        spec.s[2] = st->log;  // an older setup's stop, played, goes there
+        spec.n[3] = t->ask.window;
         spec.n[0] = st->regid>0 ? st->regid  // over its registration
                   : st->kind==STEP_GAME ? id : id + 10000*(st->kind==STEP_DLC ? 1 : 2) +
                     (st->product - t->view.lib->games[t->plan.game].product);
@@ -1616,12 +1650,39 @@ static b32 installlogs(InstallTask *t, Str logs)
         st->log  = finish(&b);
         st->args = t->plan.mode==PLAN_UNINSTALL
                  ? uninstargs(t->perm, st->log)
-                 : setupargs(t->perm, st->dir, st->inno, st->log);
+                 : setupargs(t->perm, st->dir, st->inno, st->log, t->ask.window);
         if (!innopathok(st->log)) {
             return 0;
         }
     }
     return 1;
+}
+
+struct WindowRetry {
+    u8  mode;
+    i32 set;  // as InstallAsk's
+    b32 ok;
+};
+
+// The ask that goes again with its windows after a setup stopped at its
+// license page: the same, if it was the game's (nothing of it ran); for
+// a DLC or extra of an install, that one alone (the game's installed
+// now). An upgrade's DLC has none: its own install would be refused.
+static WindowRetry windowretry(InstallTask *t)
+{
+    WindowRetry r = {};
+    if (t->stage!=IN_DONE || !t->plan.wantwindow || t->ask.window) {
+        return r;
+    } else if (t->plan.wantgame) {
+        r.mode = t->ask.mode;
+        r.set  = t->ask.set;
+        r.ok   = 1;
+    } else if (t->ask.mode==PLAN_INSTALL && t->plan.wantset>=0) {
+        r.mode = PLAN_INSTALL;
+        r.set  = t->plan.wantset;
+        r.ok   = 1;
+    }
+    return r;
 }
 
 // Go ahead: each step's log in the data folder's logs, then the steps.

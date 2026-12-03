@@ -576,6 +576,31 @@ static void tihook(Os *os, i32 event, iz n)
     }
 }
 
+// Plays an older GOG setup run unattended: it stops at its license
+// page, and logs so where its /LOG says.
+static void tstophook(Os *os, i32 event, iz)
+{
+    if (event != HOOK_SPAWN) {
+        return;
+    }
+    Arena a    = carve(&os->mem, 1<<12);
+    Str   line = {os->spawnlog.data, os->spawnlog.len};
+    iz    i    = line.len - 1;  // the last line's start
+    for (; i>0 && line[i-1]!='\n'; i--) {}
+    Cut   at   = cut(cuthead(line, i), '|');
+    Str   args = cut(at.tail, '|').head;
+    iz    j    = find(args, "/LOG=\"");
+    if (j < 0) {
+        return;
+    }
+    Str log = clone(&a, cut(cuthead(args, j+6), '"').head);
+    for (iz k = 0; k < log.len; k++) {
+        log[k] = log[k]=='\\' ? '/' : log[k];
+    }
+    vput(os, log, "Current Page: Welcome\r\n"
+                  "Failed to proceed to next wizard page; aborting.\r\n");
+}
+
 static Str tsteps(Arena *a, InstallTask *t)
 {
     Buf b(a);
@@ -592,7 +617,8 @@ static Str tsteps(Arena *a, InstallTask *t)
     return finish(&b);
 }
 
-static InstallTask *tistart(Arena *a, Engine *e, Fs *fs, Snapshot *lib, b32 busy)
+static InstallTask *tistart(Arena *a, Engine *e, Fs *fs, Snapshot *lib, b32 busy,
+                            b32 window = 0)
 {
     ViewFilter flt = defaultfilter(a);
     Marks      mk  = {};
@@ -602,6 +628,7 @@ static InstallTask *tistart(Arena *a, Engine *e, Fs *fs, Snapshot *lib, b32 busy
     ask.root    = "C:/Temp/GOG Games";
     ask.datadir = e->app->datadir;
     ask.tempdir = "C:/Temp";
+    ask.window  = window;
     InstallTask *t = startinstall(e, a, fs, {}, &flt, &mk, lib, ask, busy, 1);
     t->canlog = 1;
     while (t->stage<IN_READY && enginepump(e, 0)) {
@@ -697,6 +724,50 @@ static void test_installtask(Test *t)
     tirun(e, no);
     expect(t, "installtask.declined", tsteps(&a, no),
            "cancelled (cancelled, or consent declined); skipped");
+
+    // An older setup stops at its license page, unattended: it may go
+    // with its window, which shows (no /SILENT), and isn't told so again
+    vspawns(os);
+    os->hook    = tstophook;
+    os->hookctx = 0;
+    os->spawncode[3] = 1;
+    os->spawncode[4] = 1;
+    InstallTask *st = tistart(&a, e, fs, lib, 0);
+    tirun(e, st);
+    expect(t, "installtask.stopped", tsteps(&a, st),
+           "FAILED (it won't install unattended: GOG's older installers stop at "
+           "their license page); skipped");
+    expect(t, "installtask.wantwindow", istr(&a, st->plan.wantwindow), "1");
+    vspawns(os);
+    InstallTask *wt = tistart(&a, e, fs, lib, 0, 1);
+    expect(t, "installtask.window.note", istr(&a, find(tplanstr(&a, &wt->plan),
+           "Each installer shows its window")>0), "1");
+    tirun(e, wt);
+    expect(t, "installtask.window", tsteps(&a, wt),
+           "FAILED (not registered; the installer exited with 1); skipped");
+    expect(t, "installtask.window.want", istr(&a, wt->plan.wantwindow), "0");
+    expect(t, "installtask.window.args", istr(&a, find(vspawns(os),
+           "|/SP- /NORESTART /NOCLOSEAPPLICATIONS /DIR=\"C:\\Temp\\GOG Games\\Omega")>0), "1");
+
+    // Which goes again with its window: the same, if the game's stopped;
+    // a DLC alone, if it stopped after the game installed; else none
+    WindowRetry wr = windowretry(st);
+    expect(t, "windowretry.game", concat(&a, istr(&a, wr.ok), concat(&a, " ",
+           istr(&a, wr.set))), "1 -1");
+    expect(t, "windowretry.windowed", istr(&a, windowretry(wt).ok), "0");
+    st->plan.wantgame = 0;
+    st->plan.wantset  = 7;
+    wr = windowretry(st);
+    expect(t, "windowretry.dlc", concat(&a, istr(&a, wr.ok), concat(&a, " ",
+           istr(&a, wr.set))), "1 7");
+    st->ask.mode = PLAN_UPGRADE;
+    expect(t, "windowretry.updlc", istr(&a, windowretry(st).ok), "0");
+    st->plan.wantgame = 1;
+    wr = windowretry(st);
+    expect(t, "windowretry.upgame", concat(&a, istr(&a, wr.ok), concat(&a, " ",
+           istr(&a, wr.mode))), concat(&a, "1 ", istr(&a, PLAN_UPGRADE)));
+    os->hook    = tihook;
+    os->hookctx = &h;
 
     // Cancelled while verifying: it ends at once, without a failure
     Str vpath = "/data/verify.log";

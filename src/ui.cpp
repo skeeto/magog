@@ -894,7 +894,7 @@ static Str guiinstallroot(Gui *g, Arena *a)
 
 // Check what installing a game (set < 0: with its DLC) or one set
 // would do, or uninstalling a game with its DLC, then show the plan.
-static void openinstall(Gui *g, i32 game, i32 set, u8 mode = PLAN_INSTALL)
+static void openinstall(Gui *g, i32 game, i32 set, u8 mode = PLAN_INSTALL, b32 window = 0)
 {
     if (installwhy(g).len) {
         return;
@@ -917,6 +917,7 @@ static void openinstall(Gui *g, i32 game, i32 set, u8 mode = PLAN_INSTALL)
     ask.datadir = g->app->datadir;
     ask.tempdir = os_tempdir(g->os, a);
     ask.keep    = keepclear(a, g->app, &g->config);
+    ask.window  = window;
     i64 id   = g->libsnap->lib.games[game].id;
     b32 busy = queuegamebusy(g->q, id);
     g->setup = startinstall(g->engine, a, g->fs, rootaliases(a, &g->config, g->root),
@@ -4940,8 +4941,12 @@ static void uiinstall(Gui *g)
         }
         ImGui::Spacing();
         textcolor("  \xe2\x80\xa2 Windows asks for your consent once for each installer.", g->pal->dim);
-        textcolor("  \xe2\x80\xa2 Each shows only its progress window, and makes its shortcuts "
-                  "as it would by default: on the desktop and in the Start menu.", g->pal->dim);
+        textcolor(t->ask.window
+                  ? Str("  \xe2\x80\xa2 Each makes its shortcuts as it would by default: "
+                        "on the desktop and in the Start menu.")
+                  : Str("  \xe2\x80\xa2 Each shows only its progress window, and makes its shortcuts "
+                        "as it would by default: on the desktop and in the Start menu."),
+                  g->pal->dim);
         textcolor("  \xe2\x80\xa2 GOG's installers tell Galaxy, if it's installed, about the game.",
                   g->pal->dim);
         if (g->fixture) {
@@ -4999,9 +5004,42 @@ static void uiinstall(Gui *g)
             t->cancel = 1;
         }
         ImGui::EndDisabled();
-    } else if (ImGui::Button("Close")) {
-        g->setupdlg = 0;
-        ImGui::CloseCurrentPopup();
+    } else {
+        // An older setup stopped at its license page: again, with its
+        // window (windowretry says which)
+        WindowRetry w = windowretry(t);
+        if (w.ok) {
+            g->setup = 0;  // finished: not "another install"
+            w.ok     = !installwhy(g).len;
+            g->setup = t;
+        }
+        b32 close = ImGui::Button("Close");
+        if (w.ok) {
+            ImGui::SameLine();
+            Str what = {};  // a DLC or extra alone: its title
+            for (iz i = 0; w.set!=t->ask.set && i < p->steps.len; i++) {
+                what = p->steps[i].set==w.set ? p->steps[i].title : what;
+            }
+            Buf l(&a, 128);
+            print(&l, ICON_PACKAGE "  ");
+            print(&l, modeword(w.mode, MW_DO, 1));
+            print(&l, what.len ? Str(" ") : Str(""));
+            print(&l, what);
+            print(&l, " with its window\xe2\x80\xa6");
+            if (primarybutton(g, z(g, finish(&l)), 1)) {
+                i32 game = t->ask.game;
+                g->setupdlg = 0;
+                g->setup    = 0;  // its results, read: its memory goes again
+                ImGui::CloseCurrentPopup();
+                ImGui::EndPopup();
+                openinstall(g, game, w.set, w.mode, 1);
+                return;
+            }
+        }
+        if (close) {
+            g->setupdlg = 0;
+            ImGui::CloseCurrentPopup();
+        }
     }
     ImGui::EndPopup();
 }
