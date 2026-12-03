@@ -307,9 +307,19 @@ static Slice<Alias> parsealiases(Arena *a, Str s)
     return r;
 }
 
+// An installed game's remembered program (installs.cpp's Program),
+// found again by its path and arguments, else by its name.
+struct RunChoice {
+    i64 game;  // the registration's id
+    Str name;
+    Str path;
+    Str args;
+};
+
 struct Config {
     Slice<LibConfig> libs;
     Slice<Str>       ignore;  // keys the user ignores (view.cpp's Marks)
+    Slice<RunChoice> run;     // by game, one each
     i32              parallel; // downloads at once, 1 to 6, or 0: the default
     b32              names;   // syncs name every file (the Old view's index)
     Str              err;     // why it couldn't be read, null if it could
@@ -385,7 +395,45 @@ static Config parseconfig(Arena *perm, Str src)
             r.ignore = push(perm, r.ignore, k);
         }
     }
+    for (Json *m = jsonget(doc.root, "run")->child; m; m = m->next) {
+        Int       id = parseint(m->key);
+        RunChoice rc = {};
+        rc.game = id.ok ? id.val : 0;
+        rc.name = jsonstr(jsonget(m, "name"));
+        rc.path = jsonstr(jsonget(m, "path"));
+        rc.args = jsonstr(jsonget(m, "args"));
+        if (rc.game>0 && m->type==JSON_OBJECT && (rc.name.len || rc.path.len)) {
+            r.run = push(perm, r.run, rc);
+        }
+    }
     return r;
+}
+
+// A game's remembered program, or null.
+static RunChoice *findrun(Config *c, i64 game)
+{
+    for (iz i = 0; i < c->run.len; i++) {
+        if (c->run[i].game == game) {
+            return &c->run[i];
+        }
+    }
+    return 0;
+}
+
+// Remember a game's program, in place of any before; with a null
+// name and path, forget it.
+static void setrun(Arena *a, Config *c, RunChoice rc)
+{
+    Slice<RunChoice> keep = {};
+    for (iz i = 0; i < c->run.len; i++) {
+        if (c->run[i].game != rc.game) {
+            keep = push(a, keep, c->run[i]);
+        }
+    }
+    if (rc.name.len || rc.path.len) {
+        keep = push(a, keep, rc);
+    }
+    c->run = keep;
 }
 
 static Str renderconfig(Arena *a, Config c)
@@ -436,6 +484,21 @@ static Str renderconfig(Arena *a, Config c)
         putarray(&w);
         for (iz i = 0; i < c.ignore.len; i++) {
             putstr(&w, c.ignore[i]);
+        }
+        putend(&w);
+    }
+    if (c.run.len) {
+        putkey(&w, "run");
+        putobject(&w);
+        for (iz i = 0; i < c.run.len; i++) {
+            RunChoice *rc = &c.run[i];
+            u8 id[24];
+            putkey(&w, idkeyin(id, rc->game));
+            putobject(&w);
+            putstrkey(&w, "name", rc->name);
+            putstrkey(&w, "path", rc->path);
+            putstrkey(&w, "args", rc->args);
+            putend(&w);
         }
         putend(&w);
     }

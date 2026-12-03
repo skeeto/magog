@@ -565,6 +565,73 @@ static Slice<i32> currentgames(Gui *g)
 // would do anything.
 static void notice(Gui *, Str, i32);
 
+// An installed game's registration if it can be played: present, with
+// a program known.
+static Install *playable(Gui *g, i32 game)
+{
+    View     *v  = &g->view;
+    GameView *gv = v->games + game;
+    if (gv->inst < 0) {
+        return 0;
+    }
+    Install *in = &v->inst->list[gv->inst];
+    return in->progs.len ? in : 0;
+}
+
+static Str progname(Arena *a, Program *p)
+{
+    if (p->name.len) {
+        return p->name;
+    }
+    Str s = p->path;
+    iz  i = s.len;
+    for (; i>0 && s[i-1]!='/'; i--) {}
+    return clone(a, cuthead(s, i));
+}
+
+// Start a program of an installed game, and say so. Under --fixture,
+// only say what would run.
+static void play(Gui *g, Install *in, i32 prog)
+{
+    Program *p    = &in->progs[prog];
+    Arena    a    = g->frame;
+    Str      name = progname(&a, p);
+    if (g->fixture) {
+        Str shown = shownpath(&a, p->path);
+        Buf b(&a, 256);
+        print(&b, "Would run ");
+        print(&b, shown);
+        if (p->args.len) {
+            putbyte(&b, ' ');
+            print(&b, p->args);
+        }
+        notice(g, finish(&b), TONE_DIM);
+    } else if (playprogram(g->os, a, p)) {
+        notice(g, concat(&a, "Started ", name), TONE_DIM);
+    } else {
+        notice(g, concat(&a, "Could not start ", name), TONE_BAD);
+    }
+}
+
+// Remember a program as its game's default, in config.json: its own
+// copy, as the installs it came from are replaced when read again.
+static void setdefault(Gui *g, Install *in, i32 prog)
+{
+    RunChoice rc = runchoice(in, &in->progs[prog]);
+    rc.name = clone(&g->perm, rc.name);
+    rc.path = clone(&g->perm, rc.path);
+    rc.args = clone(&g->perm, rc.args);
+    Config c = g->config;
+    setrun(&g->perm, &c, rc);
+    if (!saveconfig(g->app, g->frame, c)) {
+        notice(g, "Could not save config.json.", TONE_BAD);
+        return;
+    }
+    g->config = c;
+    Arena a = g->frame;
+    notice(g, concat(&a, "Play now runs ", progname(&a, &in->progs[prog])), TONE_DIM);
+}
+
 
 // Recycling and deleting old installers
 
@@ -1234,6 +1301,15 @@ static void gamerow(Gui *g, Row *r, i32 index, f32 h)
     for (i32 si = v->setbeg[r->game]; !inview && si < v->setbeg[r->game+1]; si++) {
         any |= setcheckable(v, si);
     }
+    Install *in = inview ? playable(g, r->game) : 0;
+    if (in) {
+        vcenter(g, ImGui::GetFrameHeight());
+        i32 def = defaultprogram(in, findrun(&g->config, in->id));
+        if (ImGui::Button(ICON_PLAY "##play")) {
+            play(g, in, def);
+        }
+        tooltip(concat(&a, concat(&a, "Play: ", progname(&a, &in->progs[def])), " (Enter)"));
+    }
     if (any) {
         vcenter(g, ImGui::GetFrameHeight());
         if (tricheck((char *)"##check", state)) {
@@ -1732,6 +1808,38 @@ static void rowmenu(Gui *g, Row *r)
     // frame arena, which would overlap a copy held here.
     Arena   *a   = &g->frame;
     GameScan *gs = g->view.scan->games + r->game;
+    Install  *in = r->kind==ROW_GAME ? playable(g, r->game) : 0;
+    if (in) {
+        i32 def = defaultprogram(in, findrun(&g->config, in->id));
+        if (ImGui::MenuItem(ICON_PLAY "  Play")) {
+            play(g, in, def);
+        }
+        if (in->progs.len>1 && ImGui::BeginMenu(ICON_PLAY "  Play program")) {
+            for (iz i = 0; i < in->progs.len; i++) {
+                ImGui::PushID((i32)i);
+                if (ImGui::MenuItem(z(g, progname(a, &in->progs[i])))) {
+                    play(g, in, (i32)i);
+                }
+                ImGui::PopID();
+            }
+            ImGui::EndMenu();
+        }
+        if (in->progs.len>1 && ImGui::BeginMenu(ICON_GEAR "  Default program")) {
+            for (iz i = 0; i < in->progs.len; i++) {
+                ImGui::PushID((i32)i);
+                b32 can = g->lock>=0 && !g->config.err.len;
+                if (ImGui::MenuItem(z(g, progname(a, &in->progs[i])), 0, i==def, can) && i!=def) {
+                    setdefault(g, in, (i32)i);
+                }
+                ImGui::PopID();
+            }
+            ImGui::EndMenu();
+        }
+        if (ImGui::MenuItem(ICON_FOLDER "  Show install folder")) {
+            os_guireveal(g->os, *a, in->path);
+        }
+        ImGui::Separator();
+    }
     ImGui::BeginDisabled(!gs->folder);
     if (ImGui::MenuItem(ICON_FOLDER "  Show folder")) {
         Str dir = join(a, g->root, gs->dirname);
@@ -1979,6 +2087,10 @@ static void uitable(Gui *g, Slice<i32> games)
         if (ImGui::Selectable("##row", false, ImGuiSelectableFlags_SpanAllColumns, ImVec2(0, inner))) {
             g->cursor = (i32)i;
         }
+        Install *in = r->kind==ROW_GAME && g->tab==VIEW_INSTALLED ? playable(g, r->game) : 0;
+        if (in && ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            play(g, in, defaultprogram(in, findrun(&g->config, in->id)));
+        }
         ImGui::PopStyleColor(3);
         if (ImGui::IsItemActive()) {
             ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, g->pal->press);
@@ -2015,7 +2127,7 @@ static void uitable(Gui *g, Slice<i32> games)
 
 // Keyboard: Ctrl+F search, Ctrl+1..6 the views with tabs, F5 sync and
 // installs, Ctrl+D the view's action, arrows to move, Right and Left to
-// expand and collapse, Space to check.
+// expand and collapse, Space to check, Enter to play (Installed).
 
 static void uikeys(Gui *g, Slice<Row> rows, Slice<i32> games)
 {
@@ -2061,6 +2173,11 @@ static void uikeys(Gui *g, Slice<Row> rows, Slice<i32> games)
         return;
     }
     Row *r = &rows[g->cursor];
+    Install *in = r->kind==ROW_GAME && g->tab==VIEW_INSTALLED ? playable(g, r->game) : 0;
+    if (in && (ImGui::IsKeyPressed(ImGuiKey_Enter, false) ||
+               ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false))) {
+        play(g, in, defaultprogram(in, findrun(&g->config, in->id)));
+    }
     if (r->kind==ROW_GAME && (ImGui::IsKeyPressed(ImGuiKey_RightArrow, false) ||
                               ImGui::IsKeyPressed(ImGuiKey_LeftArrow, false))) {
         b32 want = ImGui::IsKeyPressed(ImGuiKey_RightArrow, false);

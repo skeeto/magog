@@ -328,6 +328,11 @@ static i32        os_running(Os *, Arena, Slice<Str> exes);
 // 32-bit installers write (WOW6432Node on 64-bit Windows): its subkeys'
 // names and its values. Not ok where there is no registry.
 static RegKey     os_regread(Os *, Arena *, Str key);
+// Start a program and don't wait for it: exe, an absolute path, with
+// args verbatim, in dir. It inherits no handles and gets a console of
+// its own if it is a console program. One that must run as an
+// administrator goes through the shell, which asks (UAC).
+static b32        os_launch(Os *, Arena, Str exe, Str args, Str dir);
 // End the process at once: no flushing, nothing more written. Only for
 // the fault plan's "exit", which stands in for a crash.
 [[noreturn]] static void os_exit(Os *, i32 code);

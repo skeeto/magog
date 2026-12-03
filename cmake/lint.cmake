@@ -40,6 +40,7 @@ set(rules
   "os_mkjunction|"
   "os_rmjunction|"
   "os_regread|installs.cpp"
+  "os_launch|installs.cpp"
 )
 
 file(GLOB_RECURSE files RELATIVE "${SRC}" "${SRC}/*.cpp" "${SRC}/*.h")

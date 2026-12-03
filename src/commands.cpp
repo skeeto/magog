@@ -1698,3 +1698,112 @@ static i32 cmdinstalled(App *app, Arena scratch, Opts *o)
     closesession(s);
     return 0;
 }
+
+// An installed game's programs: play the default (the remembered one,
+// else GOG's primary), or program N; list them; or remember N as the
+// default, which takes engine.lock, as config.json's other writers do.
+static i32 cmdrun(App *app, Arena scratch, Opts *o)
+{
+    if (o->args.len<1 || o->args.len>2 || (o->remember && o->args.len!=2)) {
+        complain(app, "usage: magog run GAME [N] [--list | --remember]");
+        return 1;
+    } else if (!MAGOG_INSTALLS) {
+        complain(app, "installed games are found on Windows only");
+        return 1;
+    }
+    i32 flags = SESS_INSTALLS | (o->remember ? SESS_WRITE : 0);
+    Session *s = opensession(app, &scratch, o, flags);
+    if (!s) {
+        return 1;
+    }
+
+    // The game: an id, else a slug or title of the library
+    Str  sel = o->args[0];
+    Int  id  = parseint(sel);
+    Str  title = {};
+    JobSpec build = {};
+    build.kind = JOB_LIBRARY;
+    build.n[0] = I64MAX;
+    JobOut lo = runone(s->e, &scratch, POOL_AUX, build);
+    if (lo.snap) {
+        Library *lib = &lo.snap->lib;
+        i32      gi  = findgame(lib, scratch, sel);
+        if (gi >= 0) {
+            id    = {lib->games[gi].id, 1};
+            title = clone(&scratch, lib->games[gi].title);
+        }
+    }
+    release(lo.snap);
+
+    Installs *ins = &s->inst->inst;
+    i32       at  = id.ok ? findinstall(ins, id.val) : -1;
+    Install  *in  = at>=0 ? &ins->list[at] : 0;
+    if (!in || !in->present || in->base) {
+        complain(app, sel, in && in->base ? Str(" is a DLC: run its game")
+                                          : Str(" is not installed here"));
+        closesession(s);
+        return 1;
+    } else if (!in->progs.len) {
+        complain(app, "no program of ", title.len ? title : in->name, " is known");
+        closesession(s);
+        return 1;
+    }
+    RunChoice *rc  = findrun(&s->cfg, in->id);
+    i32        def = defaultprogram(in, rc);
+    Out       *out = app->out;
+
+    i32 pick = def;
+    if (o->args.len == 2) {
+        Int n = parseint(o->args[1]);
+        if (!n.ok || n.val<1 || n.val>in->progs.len) {
+            Buf b(&scratch, 64);
+            print(&b, "N must be 1 to ");
+            print(&b, (i64)in->progs.len);
+            print(&b, ": magog run GAME --list");
+            complain(app, finish(&b));
+            closesession(s);
+            return 1;
+        }
+        pick = (i32)n.val - 1;
+    }
+
+    i32 r = 0;
+    if (o->list) {
+        for (iz i = 0; i < in->progs.len; i++) {
+            Program *p = &in->progs[i];
+            print(out, (i64)i+1);
+            print(out, "  ");
+            print(out, p->name.len ? p->name : Str("(unnamed)"));
+            print(out, i==def ? Str("  [default]") : Str(""));
+            print(out, p->tool ? Str("  [tool]") : Str(""));
+            print(out, "\n   ");
+            print(out, shownpath(&scratch, p->path));
+            if (p->args.len) {
+                putbyte(out, ' ');
+                print(out, p->args);
+            }
+            putbyte(out, '\n');
+        }
+    } else if (o->remember) {
+        setrun(&scratch, &s->cfg, runchoice(in, &in->progs[pick]));
+        b32 ok = saveconfig(app, scratch, s->cfg);
+        print(out, ok ? Str("default program: ") : Str("could not save config.json\n"));
+        if (ok) {
+            print(out, in->progs[pick].name);
+            putbyte(out, '\n');
+        }
+        r = !ok;
+    } else {
+        Program *p = &in->progs[pick];
+        if (playprogram(app->os, scratch, p)) {
+            print(out, "running ");
+            print(out, p->name.len ? p->name : shownpath(&scratch, p->path));
+            putbyte(out, '\n');
+        } else {
+            complain(app, "could not start ", shownpath(&scratch, p->path));
+            r = 1;
+        }
+    }
+    closesession(s);
+    return r;
+}

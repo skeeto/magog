@@ -377,6 +377,47 @@ static Installs readinstalls(Os *os, Arena *perm, Arena scratch, Str fake = {}, 
     return r;
 }
 
+// The program Play runs, in progs: the remembered one, by its path and
+// arguments (DOSBox games run one program with several), else by its
+// name; else GOG's primary; else the first. -1 if there are none.
+static i32 defaultprogram(Install *in, RunChoice *rc)
+{
+    Slice<Program> ps = in->progs;
+    for (iz i = 0; rc && i < ps.len; i++) {
+        if (rc->path.len && equalfold(ps[i].path, rc->path) && ps[i].args==rc->args) {
+            return (i32)i;
+        }
+    }
+    for (iz i = 0; rc && i < ps.len; i++) {
+        if (rc->name.len && ps[i].name==rc->name) {
+            return (i32)i;
+        }
+    }
+    for (iz i = 0; i < ps.len; i++) {
+        if (ps[i].primary) {
+            return (i32)i;
+        }
+    }
+    return ps.len ? 0 : -1;
+}
+
+// What remembers a program as a game's default.
+static RunChoice runchoice(Install *in, Program *p)
+{
+    RunChoice r = {};
+    r.game = in->id;
+    r.name = p->name;
+    r.path = p->path;
+    r.args = p->args;
+    return r;
+}
+
+// Start an installed game's program, without waiting for it.
+static b32 playprogram(Os *os, Arena scratch, Program *p)
+{
+    return os_launch(os, scratch, p->path, p->args, p->dir);
+}
+
 // The registration of an id, or -1.
 static i32 findinstall(Installs *s, i64 id)
 {

@@ -142,24 +142,6 @@ static Str idkey(Arena *a, i64 id)
     return finish(&b);
 }
 
-// A key in buf (24 bytes), for loops that are growing a Buf in an arena
-// at the same time: a key taken from that arena's front would be in the
-// way of the Buf's growth, and overwritten.
-static Str idkeyin(u8 *buf, i64 id)
-{
-    u8 *end = buf + 24;
-    u8 *p   = end;
-    u64 v   = id<0 ? -(u64)id : (u64)id;
-    do {
-        *--p = (u8)('0' + v%10);
-        v /= 10;
-    } while (v);
-    if (id < 0) {
-        *--p = '-';
-    }
-    return {p, (iz)(end-p)};
-}
-
 static void syncline(SyncTask *s, Str prefix, Str msg, Str suffix)
 {
     if (!s->firsterr.data && msg.len) {

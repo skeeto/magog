@@ -51,6 +51,32 @@ static void test_config(Test *t)
                back.libs[0].writable;
     expect(t, "config root id bit 63", istr(&a, same), "1");
 
+    // Remembered programs: one per game, replaced, forgotten, and
+    // round-tripped with quotes in their arguments
+    RunChoice rc = {};
+    rc.game = 1207661633;
+    rc.name = "Master of Orion 2";
+    rc.path = "C:/G/MOO2/DOSBOX/dosbox.exe";
+    rc.args = "-conf \"..\\dosboxMOO2.conf\"";
+    setrun(&a, &c, rc);
+    rc.name = "Run Multiplayer Game";
+    setrun(&a, &c, rc);
+    RunChoice other = {};
+    other.game = 5;
+    other.name = "Five";
+    setrun(&a, &c, other);
+    back = parseconfig(&a, renderconfig(&a, c));
+    RunChoice *got1 = findrun(&back, 1207661633);
+    expect(t, "config run count", istr(&a, back.run.len), "2");
+    expect(t, "config run name", got1 ? got1->name : Str{}, "Run Multiplayer Game");
+    expect(t, "config run args", got1 ? got1->args : Str{}, rc.args);
+    expect(t, "config run path", got1 ? got1->path : Str{}, rc.path);
+    other.name = {};
+    setrun(&a, &back, other);
+    expect(t, "config run forgotten", istr(&a, findrun(&back, 5)!=0), "0");
+    back = parseconfig(&a, "{\"run\": {\"x\": {\"name\": \"a\"}, \"7\": 3, \"8\": {}}}");
+    expect(t, "config run junk", istr(&a, back.run.len), "0");
+
     // Joined without doubling a root's separator
     expect(t, "join", join(&a, "F:/gog", "x"), "F:/gog/x");
     expect(t, "join drive", join(&a, "F:/", "x"), "F:/x");

@@ -289,6 +289,30 @@ W32(void,   SetLastError(i32));
 W32(i32,    SHCreateItemFromParsingName(c16 *, void *, Guid *, void **));
 W32(i32,    SHQueryRecycleBinW(c16 *, RecycleInfo *));
 W32(uz,     ShellExecuteW(uz, c16 *, c16 *, c16 *, c16 *, i32));
+
+struct StartupInfo {
+    u32  cb;
+    c16 *reserved;
+    c16 *desktop;
+    c16 *title;
+    u32  x, y, xsize, ysize, xchars, ychars, fill, flags;
+    u16  show;
+    u16  reserved2;
+    u8  *reserved3;
+    uz   hin, hout, herr;
+};
+static_assert(sizeof(StartupInfo) == (sizeof(void *)==8 ? 104 : 68));
+
+struct ProcInfo {
+    uz  process;
+    uz  thread;
+    u32 pid;
+    u32 tid;
+};
+static_assert(sizeof(ProcInfo) == (sizeof(void *)==8 ? 24 : 16));
+
+W32(b32,    CreateProcessW(c16 *, c16 *, void *, void *, b32, u32, void *, c16 *,
+                           StartupInfo *, ProcInfo *));
 W32(void,   Sleep(i32));
 W32(b32,    SystemTimeToFileTime(SystemTime *, Filetime *));
 W32(b32,    SystemTimeToTzSpecificLocalTime(void *, SystemTime *, SystemTime *));
@@ -2176,6 +2200,44 @@ static b32 os_openurl(Os *, Arena scratch, Str url)
 {
     c16 *w = towide(&scratch, url).data;
     uz   r = ShellExecuteW(0, (c16 *)u"open", w, 0, 0, SW_SHOWNORMAL);
+    return r > 32;
+}
+
+static b32 os_launch(Os *, Arena scratch, Str exe, Str args, Str dir)
+{
+    enum {
+        CREATE_NEW_CONSOLE        = 0x10,
+        CREATE_NEW_PROCESS_GROUP  = 0x200,
+        ERROR_ELEVATION_REQUIRED  = 740,
+    };
+    Str winexe = clone(&scratch, exe);
+    Str windir = clone(&scratch, dir);
+    for (iz i = 0; i < winexe.len; i++) {
+        winexe[i] = winexe[i]=='/' ? '\\' : winexe[i];
+    }
+    for (iz i = 0; i < windir.len; i++) {
+        windir[i] = windir[i]=='/' ? '\\' : windir[i];
+    }
+    Str cmd = concat(&scratch, concat(&scratch, "\"", winexe), "\"");
+    if (args.len) {
+        cmd = concat(&scratch, concat(&scratch, cmd, " "), args);
+    }
+    c16 *wexe  = towide(&scratch, winexe).data;
+    c16 *wcmd  = towide(&scratch, cmd).data;   // CreateProcessW may write it
+    c16 *wdir  = towide(&scratch, windir).data;
+    StartupInfo si = {};
+    si.cb = sizeof(si);
+    ProcInfo pi = {};
+    u32 flags = CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP;
+    if (CreateProcessW(wexe, wcmd, 0, 0, 0, flags, 0, wdir, &si, &pi)) {
+        CloseHandle(pi.thread);
+        CloseHandle(pi.process);
+        return 1;
+    } else if (GetLastError() != ERROR_ELEVATION_REQUIRED) {
+        return 0;
+    }
+    c16 *wargs = args.len ? towide(&scratch, args).data : 0;
+    uz   r     = ShellExecuteW(0, (c16 *)u"open", wexe, wargs, wdir, SW_SHOWNORMAL);
     return r > 32;
 }
 

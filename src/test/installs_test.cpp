@@ -217,6 +217,42 @@ static void test_installs(Test *t)
     k = &s.list[findinstall(&s, 1207658679)];
     expect(t, "installs.fallbackout", istr(&a, k->progs.len), "0");
 
+    // Play's program: remembered by path and arguments, then by name,
+    // else the primary, else the first
+    {
+        Program ps[3] = {};
+        ps[0].name = "Setup";      ps[0].path = "C:/G/M/dosbox.exe"; ps[0].args = "-c setup";
+        ps[1].name = "Play";       ps[1].path = "C:/G/M/dosbox.exe"; ps[1].args = "-c play";
+        ps[1].primary = 1;
+        ps[2].name = "Multiplayer"; ps[2].path = "C:/G/M/dosbox.exe"; ps[2].args = "-c net";
+        ps[0].dir = ps[1].dir = ps[2].dir = "C:/G/M";
+        Install in = {};
+        in.id    = 9;
+        in.progs = {ps, 3};
+        RunChoice rc = runchoice(&in, &ps[2]);
+        expect(t, "defprog.none", istr(&a, defaultprogram(&in, 0)), "1");
+        expect(t, "defprog.path", istr(&a, defaultprogram(&in, &rc)), "2");
+        rc.path = "c:/g/m/DOSBOX.EXE";
+        expect(t, "defprog.pathcase", istr(&a, defaultprogram(&in, &rc)), "2");
+        rc.args = "-c moved";
+        rc.name = "Setup";
+        expect(t, "defprog.name", istr(&a, defaultprogram(&in, &rc)), "0");
+        rc.name = "Gone";
+        expect(t, "defprog.fallback", istr(&a, defaultprogram(&in, &rc)), "1");
+        ps[1].primary = 0;
+        expect(t, "defprog.first", istr(&a, defaultprogram(&in, &rc)), "0");
+        in.progs = {};
+        expect(t, "defprog.empty", istr(&a, defaultprogram(&in, &rc)), "-1");
+
+        i32 before = os->launches;
+        b32 ok     = playprogram(os, a, &ps[1]);
+        expect(t, "play.ok", istr(&a, ok && os->launches==before+1), "1");
+        expect(t, "play.args", os->launched, "C:/G/M/dosbox.exe|-c play|C:/G/M");
+        os->nolaunch = 1;
+        expect(t, "play.fail", istr(&a, playprogram(os, a, &ps[1])), "0");
+        os->nolaunch = 0;
+    }
+
     // The fixture's stand-in: its keys alone, never the registry's
     Str fake = "{\"SOFTWARE\\\\GOG.com\\\\Games\\\\5\": {\"PATH\": \"C:\\\\GOG Games\\\\Kyrandia\","
                " \"ver\": \"1.2\", \"gameName\": \"Five\"},"

@@ -32,6 +32,9 @@ static void usage(Out *o)
         #if MAGOG_INSTALLS
         "  installed         the games installed from the library (--all:\n"
         "                    every registration, DLCs and Galaxy's too)\n"
+        "  run GAME [N]      play an installed game (slug or id): its default\n"
+        "                    program, or program N; --list lists them,\n"
+        "                    --remember makes N its default\n"
         #endif
         "  alias [FOLDER GAME]  list folders matching no game, or confirm\n"
         "                    FOLDER as GAME's (slug or id); --undo forgets it\n"
@@ -74,6 +77,8 @@ struct Opts {
     b32        onlycopy; // --only-copy
     b32        net;    // --net (selftest)
     b32        all;    // --all (installed)
+    b32        list;   // --list (run)
+    b32        remember; // --remember (run)
     b32        ok;
 };
 
@@ -99,6 +104,10 @@ static Opts parseopts(Arena *a, Out *err, Slice<Str> args)
             o.net = 1;
         } else if (arg == "--all") {
             o.all = 1;
+        } else if (arg == "--list") {
+            o.list = 1;
+        } else if (arg == "--remember") {
+            o.remember = 1;
         } else if (arg == "--force") {
             o.sure = 1;
         } else if (arg == "--off") {
@@ -906,6 +915,8 @@ static i32 app_main(Os *os, Arena a, Slice<Str> args)
         r = cmdignore(&app, a, &o);
     } else if (cmd == "installed") {
         r = cmdinstalled(&app, a, &o);
+    } else if (cmd == "run") {
+        r = cmdrun(&app, a, &o);
     #if MAGOG_DEBUG
     } else if (cmd == "fixture") {
         r = cmdfixture(&app, a, args);

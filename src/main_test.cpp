@@ -120,6 +120,9 @@ struct Os {
     VRoute  *routes;
     VEnv    *env;
     Str      running;   // running processes' names, comma-separated
+    Str      launched;  // os_launch's last: "exe|args|dir"
+    i32      launches;
+    b32      nolaunch;  // os_launch fails
     i64      now;       // Unix epoch milliseconds, advanced by tests
     i64      utcoffset;
     i64      diskfree;
@@ -1012,6 +1015,14 @@ static RegKey os_regread(Os *os, Arena *a, Str key)
 }
 
 static b32 os_openurl(Os *, Arena, Str) { return 0; }
+
+static b32 os_launch(Os *os, Arena, Str exe, Str args, Str dir)
+{
+    Arena *a = &os->mem;
+    os->launches++;
+    os->launched = concat(a, concat(a, concat(a, exe, "|"), concat(a, args, "|")), dir);
+    return !os->nolaunch;
+}
 static u32 os_clipseq(Os *) { return 0; }
 static Str os_clipboard(Os *, Arena *) { return {}; }
 

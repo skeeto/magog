@@ -1680,6 +1680,11 @@ static RegKey os_regread(Os *, Arena *, Str)
     return {};
 }
 
+static b32 os_launch(Os *, Arena, Str, Str, Str)
+{
+    return 0;  // installed games are Windows' (MAGOG_INSTALLS)
+}
+
 // Fails closed: if the processes can't be listed, it is running. The
 // Galaxy gates rely on that.
 static i32 os_running(Os *, Arena scratch, Slice<Str> exes)
