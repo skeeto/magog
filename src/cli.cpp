@@ -532,10 +532,13 @@ static i32 scanreport(App *app, Arena scratch, Opts *o, Library *lib, Scan *s)
 
 // The counts on the window's view tabs, and what their actions take,
 // for "magog status": filters from the options, else the window's.
-static i32 statusreport(App *app, Arena scratch, Opts *o, Library *lib, Scan *s)
+static i32 statusreport(App *app, Arena scratch, Opts *o, Library *lib, Scan *s,
+                        Installs *inst)
 {
     ViewFilter flt = clifilter(&scratch, o, 0);
-    View       v   = computeview(&scratch, lib, s, &flt);
+    Marks      mk  = {};
+    mk.inst = inst;
+    View       v   = computeview(&scratch, lib, s, &flt, &mk);
     for (i32 i = 0; i < VIEW_COUNT; i++) {
         print(app->out, viewkeys[i]);
         putbyte(app->out, ' ');
@@ -629,12 +632,19 @@ static i32 cmdscan(App *app, Arena scratch, Opts *o, b32 status)
         return 1;
     }
     JobOut so = runone(e, &scratch, POOL_DISK, sc);
+    JobOut io = {};
+    if (status && MAGOG_INSTALLS) {
+        JobSpec ij = {};
+        ij.kind = JOB_INSTALLS;
+        io = runone(e, &scratch, POOL_AUX, ij);
+    }
     i32    r  = 1;
     if (so.snap) {
         Scan *s = &so.snap->scan;
-        r = status ? statusreport(app, scratch, o, lib, s)
+        r = status ? statusreport(app, scratch, o, lib, s, io.snap ? &io.snap->inst : 0)
                    : scanreport(app, scratch, o, lib, s);
     }
+    release(io.snap);
     if (!so.snap) {
         print(app->err, "magog: ");
         print(app->err, so.err);

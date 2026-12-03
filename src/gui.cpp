@@ -152,6 +152,10 @@ struct Gui {
     Snapshot  *libsnap;    // on screen, with scansnap
     Snapshot  *scansnap;
     Snapshot  *nextlib;    // built, waiting for its scan
+    Snapshot  *instsnap;   // the installs on screen, or null
+    i64        instgen;
+    i64        instat;     // sched.now when last read
+    b32        instreading;
     i64        buildgen;
     i64        scangen;
     b32        building;
@@ -712,6 +716,7 @@ enum : i32 {
 
 enum : i64 {
     SCAN_GAP    = 5000000,   // us: the least between SCAN_LATER scans
+    INST_GAP    = 5000000,   // us: the least between installs read on focus
     SCAN_GAPMAX = 60000000,  // us: the most
     SCAN_RETRY  = 250000,    // us: while the disk pool is full
 };
@@ -774,6 +779,25 @@ static void startbuild(Gui *g)
     }
 }
 
+// Read the installed games again, unless a read is under way. Under
+// --fixture, the fixture's stand-in (registry.json), never the registry.
+static void startinstalls(Gui *g)
+{
+    if (!MAGOG_INSTALLS || g->instreading) {
+        return;
+    }
+    JobSpec j = {};
+    j.kind = JOB_INSTALLS;
+    j.n[3] = g->instgen + 1;
+    Arena a = g->frame;  // enqueue copies it
+    j.s[0] = g->fixture ? concat(&a, g->app->datadir, "/registry.json") : Str{};
+    if (enqueue(g->engine, &g->task.t, POOL_AUX, j)) {
+        g->instgen++;
+        g->instreading = 1;
+        g->instat      = g->sched.now;
+    }
+}
+
 static void startsyncgui(Gui *, b32);
 
 // Bring the Gui's VerifyLog up to date: only what verify.log gained
@@ -815,6 +839,7 @@ static void viewupdate(Gui *g)
     Marks *mk = alloc<Marks>(&a);
     mk->ignored  = ignoremarks(&g->config, &a);
     mk->verified = g->verlog.map;
+    mk->inst     = g->instsnap ? &g->instsnap->inst : 0;
     if (g->q) {
         mk->owned   = queuemarks(g->q, &a);
         g->qchanges = g->q->changes;
@@ -1046,7 +1071,7 @@ static void guidone(Task *t, JobDone *d)
     JobOut *o = &d->out;
     if (g->quit) {
         // The window is gone: let go of what the outcome carries
-        if (d->kind==JOB_LIBRARY || d->kind==JOB_SCAN) {
+        if (d->kind==JOB_LIBRARY || d->kind==JOB_SCAN || d->kind==JOB_INSTALLS) {
             release(o->snap);
         }
         return;
@@ -1084,6 +1109,18 @@ static void guidone(Task *t, JobDone *d)
         if (o->snap) {
             swapin(g, g->nextlib, o->snap);
             g->nextlib = 0;
+        }
+        break;
+    case JOB_INSTALLS:
+        g->instreading = 0;
+        if (o->n[3]!=g->instgen || !o->snap) {
+            release(o->snap);
+            break;
+        } else {
+            Snapshot *old = g->instsnap;
+            g->instsnap = o->snap;
+            viewupdate(g);  // before the old one goes: the view points in
+            release(old);
         }
         break;
     case JOB_ICON:
@@ -1259,6 +1296,10 @@ static void gui_raise(Gui *g)
 static void gui_focus(Gui *g, b32 on)
 {
     g->focused = on;
+    // Back from elsewhere, where games may have come and gone
+    if (on && g->sched.now-g->instat>=INST_GAP) {
+        startinstalls(g);
+    }
     scheddirty(&g->sched);
 }
 
@@ -1765,6 +1806,7 @@ static i32 gui_main(App *app, Arena a, Slice<Str> args)
     g->sched.pace = os_guirefresh(g->os);
     settitle(g);
     startbuild(g);
+    startinstalls(g);
     startqueue(g);
     // Records posted before the window could be woken are waiting, and
     // the mailbox notifies only when it goes from empty to non-empty.
@@ -1784,6 +1826,7 @@ static i32 gui_main(App *app, Arena a, Slice<Str> args)
         endqueue(g->q);
     }
     release(g->nextlib);
+    release(g->instsnap);
     release(g->scansnap);
     release(g->libsnap);
     release(g->confirmlib);

@@ -8,6 +8,10 @@
 //   DIR/lib   game folders, every view's case among them, and the
 //             .magog-fixture marker, which keeps the folder read-only
 //             and makes the window open it only with --fixture
+//   DIR/inst  installed games' folders, registered in the data folder's
+//             registry.json, which --fixture reads in place of the
+//             registry: offline, Galaxy's, a leftover, a DLC, and a
+//             game outside the library
 // Then: magog --datadir DIR/data --fixture
 //
 // Its files are filled with nothing (zeros), and small, except one
@@ -374,6 +378,140 @@ static i32 fixfail(App *app, Str what, Str path)
     return 1;
 }
 
+// Installed games, for the Installed view: registrations in
+// DIR/data/registry.json, which the window reads under --fixture in
+// place of the registry, and their folders in DIR/inst.
+enum : u8 {
+    FIXI_OFFLINE,  // installed from an offline installer
+    FIXI_GALAXY,   // installed by Galaxy (its marker file)
+    FIXI_GONE,     // a Galaxy leftover: the folder is gone
+    FIXI_OUTSIDE,  // a game outside the library
+};
+
+struct FixInst {
+    i32 game;      // -1: a game outside the library
+    b32 dlc;       // the game's DLC, in its folder
+    Str ver;
+    Str date;
+    u8  how;
+};
+
+static FixInst fixinsts[] = {
+    { 5, 0, "3.1",   "2025-03-01 10:00:00", FIXI_OFFLINE},  // current
+    { 4, 0, "1.9",   "2024-02-14 20:15:00", FIXI_OFFLINE},  // newer not downloaded
+    {10, 0, "0.9",   "2023-04-01 12:00:00", FIXI_OFFLINE},  // upgrade ready
+    {10, 1, "1.0",   "2023-08-01 12:00:00", FIXI_OFFLINE},  // its DLC
+    {18, 0, "1.0",   "2022-11-11 11:11:11", FIXI_OFFLINE},  // current
+    { 2, 0, "0.9.8", "2022-05-01 08:00:00", FIXI_GALAXY},
+    { 7, 0, "1.5",   "2024-10-01 09:00:00", FIXI_GONE},
+    {-1, 0, "2.2",   "2021-01-01 00:00:00", FIXI_OUTSIDE},
+};
+
+static Str fixwin(Arena *a, Str path)
+{
+    Str r = clone(a, path);
+    for (iz i = 0; i < r.len; i++) {
+        r[i] = r[i]=='/' ? '\\' : r[i];
+    }
+    return r;
+}
+
+static b32 fixinstalls(App *app, Arena a, Str dir)
+{
+    Os     *os     = app->os;
+    Str     galaxy = concat(&a, dir, "/inst/Galaxy");
+    Arena   ba     = carve(&a, (iz)1<<20);  // the JSON grows apart from t
+    Buf     b(&ba);
+    JsonOut w = {&b};
+    putobject(&w);
+    putkey(&w, "SOFTWARE\\GOG.com\\GalaxyClient\\paths");
+    putobject(&w);
+    putstrkey(&w, "client", fixwin(&a, galaxy));
+    putend(&w);
+    for (i32 i = 0; i < countof(fixinsts); i++) {
+        Arena    t  = a;
+        FixInst *fi = fixinsts + i;
+        b32      in = fi->game >= 0;
+        i64      id = !in ? 1207669999 : fi->dlc ? 1207670000+fi->game : 1207660000+fi->game;
+        Str title = !in ? Str("Unlisted Wonder") : fixgames[fi->game].title;
+        Str name  = fi->dlc ? concat(&t, title, ": Night Shift") : title;
+        Str path  = fi->how==FIXI_OFFLINE || fi->how==FIXI_OUTSIDE
+                  ? concat(&t, concat(&t, dir, "/inst/GOG Games/"), title)
+                  : concat(&t, concat(&t, galaxy, "/Games/"), title);
+        Str unins = concat(&t, path, fi->dlc ? Str("/unins001.exe") : Str("/unins000.exe"));
+        Str sid   = idkey(&t, id);
+        Str exe   = concat(&t, fixslug(&t, title), ".exe");
+
+        putkey(&w, concat(&t, "SOFTWARE\\GOG.com\\Games\\", sid));
+        putobject(&w);
+        putstrkey(&w, "gameID", sid);
+        putstrkey(&w, "gameName", name);
+        putstrkey(&w, "path", fixwin(&t, path));
+        putstrkey(&w, "exe", fixwin(&t, concat(&t, concat(&t, path, "/"), exe)));
+        putstrkey(&w, "ver", fi->ver);
+        putstrkey(&w, "installer_language", "english");
+        putstrkey(&w, "lang_code", "en-US");
+        putstrkey(&w, "INSTALLDATE", fi->date);
+        putstrkey(&w, "uninstallCommand", fixwin(&t, unins));
+        if (fi->dlc) {
+            putstrkey(&w, "dependsOn", idkey(&t, 1207660000+fi->game));
+        }
+        putend(&w);
+        putkey(&w, concat(&t, concat(&t,
+            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\", sid), "_is1"));
+        putobject(&w);
+        putstrkey(&w, "UninstallString", concat(&t, concat(&t, "\"", fixwin(&t, unins)), "\""));
+        putstrkey(&w, "InstallLocation", concat(&t, fixwin(&t, path), "\\"));
+        putstrkey(&w, "DisplayVersion", fi->ver);
+        putintkey(&w, "EstimatedSize", 2048);
+        putend(&w);
+
+        if (fi->how == FIXI_GONE) {
+            continue;
+        }
+        Buf     ib(&t);
+        JsonOut iw = {&ib};
+        putobject(&iw);
+        putstrkey(&iw, "gameId", sid);
+        putstrkey(&iw, "name", name);
+        putkey(&iw, "playTasks");
+        putarray(&iw);
+        if (!fi->dlc) {
+            putobject(&iw);
+            putstrkey(&iw, "category", "game");
+            putkey(&iw, "isPrimary");
+            putbool(&iw, 1);
+            putstrkey(&iw, "name", title);
+            putstrkey(&iw, "path", exe);
+            putstrkey(&iw, "type", "FileTask");
+            putend(&iw);
+        }
+        putend(&iw);
+        putend(&iw);
+        Str info = concat(&t, concat(&t, concat(&t, path, "/goggame-"), sid), ".info");
+        b32 ok   = fixwrite(os, t, info, 0, 0, finish(&ib)) &&
+                   fixwrite(os, t, unins, 0, 0, {}) &&
+                   (fi->dlc || fixwrite(os, t, concat(&t, concat(&t, path, "/"), exe), 0, 0, {}));
+        if (fi->how == FIXI_GALAXY) {
+            Str mark = concat(&t, path, "/goggame-galaxyFileList.ini");
+            ok = ok && fixwrite(os, t, mark, 0, 0, "[files]\n");
+        }
+        if (!ok) {
+            fixfail(app, "could not make ", path);
+            return 0;
+        }
+    }
+    putend(&w);
+    putbyte(&b, '\n');
+    Str reg   = finish(&b);
+    Str rpath = concat(&a, app->datadir, "/registry.json");
+    if (!savefile(app, a, rpath, reg)) {
+        fixfail(app, "could not write ", rpath);
+        return 0;
+    }
+    return 1;
+}
+
 static i32 cmdfixture(App *app, Arena a, Slice<Str> args)
 {
     if (args.len != 3) {
@@ -565,6 +703,10 @@ static i32 cmdfixture(App *app, Arena a, Slice<Str> args)
     Str marker = concat(&a, lib, "/.magog-fixture");
     if (!fixwrite(os, a, marker, 0, 0, "magog fixture: read-only, open with --fixture\n")) {
         return fixfail(app, "could not make ", marker);
+    }
+
+    if (!fixinstalls(app, a, dir)) {
+        return 1;
     }
 
     LibConfig lc = {};

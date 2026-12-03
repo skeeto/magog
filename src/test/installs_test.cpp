@@ -216,6 +216,25 @@ static void test_installs(Test *t)
     s = readinstalls(os, &a, scr);
     k = &s.list[findinstall(&s, 1207658679)];
     expect(t, "installs.fallbackout", istr(&a, k->progs.len), "0");
+
+    // The fixture's stand-in: its keys alone, never the registry's
+    Str fake = "{\"SOFTWARE\\\\GOG.com\\\\Games\\\\5\": {\"PATH\": \"C:\\\\GOG Games\\\\Kyrandia\","
+               " \"ver\": \"1.2\", \"gameName\": \"Five\"},"
+               " \"SOFTWARE\\\\GOG.com\\\\Games\\\\5\\\\sub\": {},"
+               " \"SOFTWARE\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Uninstall\\\\5_is1\":"
+               " {\"EstimatedSize\": 3}}";
+    s = readinstalls(os, &a, scr, fake, 1);
+    expect(t, "installs.fake.count", istr(&a, s.list.len), "1");
+    expect(t, "installs.fake.galaxy", s.galaxy, "");
+    k = s.list.len ? &s.list[0] : 0;
+    expect(t, "installs.fake.id", istr(&a, k ? k->id : 0), "5");
+    expect(t, "installs.fake.ver", k ? k->ver : Str{}, "1.2");
+    expect(t, "installs.fake.present", istr(&a, k ? k->present : 0), "1");
+    expect(t, "installs.fake.size", istr(&a, k ? k->size : 0), "3072");
+    s = readinstalls(os, &a, scr, "not json", 1);
+    expect(t, "installs.fake.bad", istr(&a, s.list.len), "0");
+    s = readinstalls(os, &a, scr, {}, 1);
+    expect(t, "installs.fake.missing", istr(&a, s.list.len), "0");
 }
 
 static void test_instpaths(Test *t)

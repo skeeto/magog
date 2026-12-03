@@ -219,7 +219,7 @@ static void test_view(Test *t)
     expect(t, "view.cat.eta.fallback", catcodes(&a, &v, 6), "OK,-");
     expect(t, "view.cat.theta", catcodes(&a, &v, 7), "In Galaxy");
     expect(t, "view.cat.iota", catcodes(&a, &v, 8), "Suspect");
-    expect(t, "view.counts", countstr(&a, &v), "4 3 2 10 3");
+    expect(t, "view.counts", countstr(&a, &v), "4 3 2 0 10 3");
 
     Slice<i32> upd = viewgames(&a, &v, VIEW_UPDATES, "", SORT_TITLE, 0);
     expect(t, "view.updates", gamelist(&a, &v, upd), "alpha eps gamma theta");
@@ -304,7 +304,7 @@ static void test_view(Test *t)
     ViewFilter f2 = flt;
     f2.hidden = 0;
     View v2 = computeview(&a, &lib, &s, &f2);
-    expect(t, "view.counts.nohidden", countstr(&a, &v2), "4 2 2 9 3");
+    expect(t, "view.counts.nohidden", countstr(&a, &v2), "4 2 2 0 9 3");
     ViewFilter f3 = flt;
     f3.patches       = 1;
     f3.os[OS_LINUX]  = 1;
@@ -315,7 +315,76 @@ static void test_view(Test *t)
     f4.langs = {};
     View v4 = computeview(&a, &lib, &s, &f4);
     expect(t, "view.cat.eta.all", catcodes(&a, &v4, 6), "OK,New");
-    expect(t, "view.counts.alllangs", countstr(&a, &v4), "4 4 1 10 3");
+    expect(t, "view.counts.alllangs", countstr(&a, &v4), "4 4 1 0 10 3");
+
+    // Installed games: whatever the languages, ignore marks or ignored
+    // downloads, but following the hidden filter
+    Installs ins = {};
+    {
+        struct { i64 id, base; Str ver, lang, code; i32 kind; b32 present; } regs[] = {
+            {3,  0, "1",   "english", "en-US", INST_OFFLINE, 1},  // gamma: current
+            {4,  0, "1",   "english", "en-US", INST_OFFLINE, 0},  // delta: gone
+            {5,  0, "1.0", "english", "",      INST_OFFLINE, 1},  // eps: 2.0 missing
+            {6,  0, "0.9", "english", "en-US", INST_OFFLINE, 1},  // zeta: 1 here
+            {7,  0, "1",   "german",  "de-DE", INST_GALAXY,  1},  // eta: Galaxy's
+            {9,  0, "0",   "english", "en-US", INST_OFFLINE, 1},  // iota: ignored
+            {10, 0, "1",   "english", "en-US", INST_OFFLINE, 1},  // kappa: hidden
+            {60, 6, "0.9", "english", "en-US", INST_OFFLINE, 1},  // zeta's DLC
+            {99, 0, "1",   "english", "en-US", INST_OFFLINE, 1},  // not listed
+        };
+        for (i32 i = 0; i < countof(regs); i++) {
+            Install in = {};
+            in.id      = regs[i].id;
+            in.base    = regs[i].base;
+            in.ver     = regs[i].ver;
+            in.lang    = regs[i].lang;
+            in.code    = regs[i].code;
+            in.kind    = regs[i].kind;
+            in.present = regs[i].present;
+            in.path    = "C:/GOG Games/X";
+            in.uninst  = "C:/GOG Games/X/unins000.exe";
+            in.date    = i==3 ? Str("2026-01-02 03:04:05") : Str("2025-01-01 00:00:00");
+            ins.list = push(&a, ins.list, in);
+        }
+    }
+    Marks im = {};
+    im.inst = &ins;
+    *upsert(&im.ignored, "g:9", &a) = 1;
+    View vi = computeview(&a, &lib, &s, &flt, &im);
+    expect(t, "view.installed.count", istr(&a, vi.counts[VIEW_INSTALLED]), "6");
+    Slice<i32> ig = viewgames(&a, &vi, VIEW_INSTALLED, "", SORT_STATUS, 1);
+    expect(t, "view.installed.bystatus", gamelist(&a, &vi, ig), "zeta eps gamma iota kappa eta");
+    Slice<i32> bydate = viewgames(&a, &vi, VIEW_INSTALLED, "", SORT_BUILT, 1);
+    expect(t, "view.installed.bydate", lib.games[bydate[0]].slug, "zeta");
+    expect(t, "view.installed.pills", concat(&a, concat(&a, concat(&a,
+           instpill(&vi, 5).text, ","), concat(&a, instpill(&vi, 2).text, ",")),
+           concat(&a, instpill(&vi, 6).text, concat(&a, ",", instpill(&vi, 4).text))),
+           "Upgrade available,Installed,Installed by Galaxy,Installed");
+    expect(t, "view.installed.line.zeta", instline(&a, &vi, 5),
+           "installed 0.9 \xe2\x86\x92 GOG lists 1 \xc2\xb7 1 DLC");
+    expect(t, "view.installed.line.eps", instline(&a, &vi, 4),
+           "installed 1.0 \xe2\x86\x92 GOG lists 2.0 (not downloaded)");
+    expect(t, "view.installed.line.gamma", instline(&a, &vi, 2), "C:\\GOG Games\\X");
+    expect(t, "view.installed.chip", concat(&a, instchip(&vi, 2), concat(&a, ",",
+           concat(&a, instchip(&vi, 6), concat(&a, ",", instchip(&vi, 1))))),
+           "Installed,Installed by Galaxy,");
+    // Ignored and Galaxy's get no verdict; another language none either
+    expect(t, "view.installed.verdicts", concat(&a, concat(&a,
+           istr(&a, vi.games[8].upset), ","), concat(&a, istr(&a, vi.games[6].upset),
+           concat(&a, ",", istr(&a, vi.games[2].upgrade)))), "-1,-1,0");
+    expect(t, "view.installed.sum", sumstr(&a, actionsum(&vi, ig, VIEW_INSTALLED)),
+           "1 games 1 sets 1 files 40 bytes 0 galaxy 0 unresolved");
+    // The ignored game is in no other view, Installed aside
+    expect(t, "view.installed.ignored", istr(&a, vi.games[8].views), "8");
+    ViewFilter fh = flt;
+    fh.hidden = 0;
+    View vh = computeview(&a, &lib, &s, &fh, &im);
+    expect(t, "view.installed.nohidden", istr(&a, vh.counts[VIEW_INSTALLED]), "5");
+    // Installed in German, where only English is listed: no verdict
+    ins.list[3].lang = "german";
+    ins.list[3].code = "de-DE";
+    View vg = computeview(&a, &lib, &s, &flt, &im);
+    expect(t, "view.installed.otherlang", istr(&a, vg.games[5].upset), "-1");
 }
 
 // DLCs beside old base installers stay New, a complete DLC set doesn't

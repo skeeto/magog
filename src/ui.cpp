@@ -184,8 +184,12 @@ static ActionSum selectionsum_(Gui *g, Slice<i32> games)
 
 // Whether the view's action takes the checked sets: always where there
 // is nothing else to take, and in Updates and Missing once any is.
+// Installed has no checks.
 static b32 byselection(Gui *g, Slice<i32> games)
 {
+    if (g->tab == VIEW_INSTALLED) {
+        return 0;
+    }
     return g->tab==VIEW_DOWNLOADED || g->tab==VIEW_ALL ||
            (g->tab!=VIEW_OLD && selectionsum(g, games).sets>0);
 }
@@ -778,6 +782,12 @@ static Str actionlabel(Gui *g, Slice<i32> games, b32 *enabled)
         print(&b, s.games==1 ? Str(" game \xc2\xb7 ") : Str(" games \xc2\xb7 "));
         printsize(&b, s.bytes);
         *enabled = s.sets > 0;
+    } else if (g->tab == VIEW_INSTALLED) {
+        ActionSum s = actionsum(&g->view, games, VIEW_INSTALLED);
+        print(&b, ICON_DOWNLOAD "  Upgrade all \xc2\xb7 ");
+        print(&b, (i64)s.games);
+        print(&b, s.games==1 ? Str(" game") : Str(" games"));
+        *enabled = 0;  // not yet
     } else if (g->tab == VIEW_OLD) {
         // From the frame arena itself: oldselected takes scratch copies
         // of it, which would overlap a copy's allocations
@@ -825,9 +835,10 @@ static void uitoolbar(Gui *g, Slice<i32> games)
             openaction(g, games);
         }
         tooltip(g->tab==VIEW_OLD ? Str("Check with GOG, then confirm (" MAGOG_CTRL "D)")
+                : g->tab==VIEW_INSTALLED ? Str("Upgrading isn't available yet")
                 : writable(g) ? Str("Confirm, then download (" MAGOG_CTRL "D)")
                 : Str("Read-only: shows what it would do (" MAGOG_CTRL "D)"));
-        if (g->tab!=VIEW_OLD && selectionsum(g, games).sets) {
+        if (g->tab!=VIEW_OLD && g->tab!=VIEW_INSTALLED && selectionsum(g, games).sets) {
             ImGui::SameLine();
             if (ImGui::Button("Clear")) {
                 for (iz i = 0; i < games.len; i++) {
@@ -931,6 +942,12 @@ static Str filtersummary(Gui *g)
     return finish(&b);
 }
 
+// Whether a view has a tab: Installed only where installs are read.
+static b32 tabshown(i32 v)
+{
+    return v!=VIEW_INSTALLED || MAGOG_INSTALLS;
+}
+
 static void uitabs(Gui *g)
 {
     g->tabsright = 0;
@@ -943,7 +960,12 @@ static void uitabs(Gui *g)
         g->tab       = g->view.counts[VIEW_UPDATES] ? VIEW_UPDATES : g->tab;
         g->tabforce  = 1;
     }
+    if (!tabshown(g->tab)) {
+        g->tab      = VIEW_ALL;  // from gui.ini, where there are no installs
+        g->tabforce = 1;
+    }
     for (i32 v = 0; v < VIEW_COUNT; v++) {
+        if (!tabshown(v)) continue;
         Arena a = g->frame;
         Buf   b(&a, 64);
         print(&b, viewnames[v]);
@@ -966,6 +988,33 @@ static void uitabs(Gui *g)
     }
     g->tabforce = 0;
     ImGui::EndTabBar();
+}
+
+// Installed: how many registrations the view leaves out, Galaxy's
+// leftovers and installs outside the library, and where they're listed.
+static void uiinstline(Gui *g)
+{
+    View *v = &g->view;
+    if (!v->inst) {
+        return;
+    }
+    iz shown = 0;
+    for (iz gi = 0; gi < v->lib->games.len; gi++) {
+        GameView *gv = v->games + gi;
+        shown += gv->inst>=0 ? 1+gv->ndlc : 0;
+    }
+    iz more = v->inst->list.len - shown;
+    if (more <= 0) {
+        return;
+    }
+    Buf b(&g->frame, 160);
+    print(&b, (i64)more);
+    print(&b, more==1 ? Str(" more registration is a Galaxy leftover or outside your library")
+                      : Str(" more registrations are Galaxy leftovers or outside your library"));
+    print(&b, ": magog installed --all");
+    pushsmall(g);
+    textcolor(finish(&b), g->pal->dim);
+    popfont();
 }
 
 // Old verdicts wait for every download's name: the Old view starts a
@@ -1178,10 +1227,11 @@ static void gamerow(Gui *g, Row *r, i32 index, f32 h)
     GameView *gv  = v->games + r->game;
     Arena     a   = g->frame;
 
+    b32 inview = g->tab == VIEW_INSTALLED;
     ImGui::TableSetColumnIndex(COL_CHECK);
     i32 state = gamecheck(v, r->game, issetselected, g);
     b32 any   = 0;
-    for (i32 si = v->setbeg[r->game]; si < v->setbeg[r->game+1]; si++) {
+    for (i32 si = v->setbeg[r->game]; !inview && si < v->setbeg[r->game+1]; si++) {
         any |= setcheckable(v, si);
     }
     if (any) {
@@ -1223,7 +1273,8 @@ static void gamerow(Gui *g, Row *r, i32 index, f32 h)
     drawicon(&g->icons, ImGui::GetWindowDrawList(), ip, px(g, 32), r->game, gm->title,
              g->fonts.body);
     f32 tx = ip.x + px(g, 32) + px(g, 8);
-    Str second = yoursline(&a, v, r->game, os_utcoffset(g->os, os_time(g->os)));
+    Str second = inview ? instline(&a, v, r->game)
+                        : yoursline(&a, v, r->game, os_utcoffset(g->os, os_time(g->os)));
     f32 line1  = ImGui::GetTextLineHeight();
     f32 line2  = smallline(g);
     f32 texth  = second.len ? line1 + line2 + px(g, 4) : line1;
@@ -1234,6 +1285,11 @@ static void gamerow(Gui *g, Row *r, i32 index, f32 h)
         ImGui::SameLine();
         chip(g, "Hidden on GOG");
     }
+    Str ichip = inview ? Str{} : instchip(v, r->game);
+    if (ichip.len) {
+        ImGui::SameLine();
+        chip(g, ichip);
+    }
     if (second.len) {
         ImGui::SetCursorScreenPos(ImVec2(tx, ty + line1 + px(g, 4)));
         pushsmall(g);
@@ -1243,8 +1299,19 @@ static void gamerow(Gui *g, Row *r, i32 index, f32 h)
 
     ImGui::TableSetColumnIndex(COL_STATUS);
     vcenter(g, smallline(g) + 2*px(g, 2));
-    Pill p = gamepill(&a, v, r->game);
+    Pill p = inview ? instpill(v, r->game) : gamepill(&a, v, r->game);
     pill(g, p.text, p.tone);
+
+    if (inview && gv->inst>=0) {
+        Install *in = &v->inst->list[gv->inst];
+        ImGui::TableSetColumnIndex(COL_FETCH);
+        vcenter(g, line1);
+        text(in->ver);
+        ImGui::TableSetColumnIndex(COL_BUILT);
+        vcenter(g, line1);
+        textcolor(takehead(in->date, 10), g->pal->dim);
+        return;
+    }
 
     ImGui::TableSetColumnIndex(COL_FETCH);
     vcenter(g, line1);
@@ -1270,7 +1337,7 @@ static void filerow(Gui *g, Row *r)
 
     if (r->kind==ROW_SET || r->kind==ROW_FILE) {
         ImGui::TableSetColumnIndex(COL_CHECK);
-        if (setcheckable(v, r->set)) {
+        if (g->tab!=VIEW_INSTALLED && setcheckable(v, r->set)) {
             ImGui::SetCursorPosX(ImGui::GetCursorPosX() + px(g, CHECK_INDENT));
             vcenter(g, ImGui::GetFrameHeight());
             b32 on = issetselected(g, r->set);
@@ -1780,8 +1847,11 @@ static void uitable(Gui *g, Slice<i32> games)
                             ImGuiTableColumnFlags_WidthStretch|ImGuiTableColumnFlags_DefaultSort,
                             0, SORT_TITLE);
     ImGui::TableSetupColumn("Status", 0, px(g, 190), SORT_STATUS);
-    ImGui::TableSetupColumn(g->tab==VIEW_OLD ? "Size" : "To fetch", 0, px(g, 90), SORT_FETCH);
-    ImGui::TableSetupColumn(g->tab==VIEW_OLD ? "Date" : "Built", 0, px(g, 96), SORT_BUILT);
+    b32 inview = g->tab == VIEW_INSTALLED;
+    ImGui::TableSetupColumn(g->tab==VIEW_OLD ? "Size" : inview ? "Version" : "To fetch",
+                            0, px(g, 90), SORT_FETCH);
+    ImGui::TableSetupColumn(g->tab==VIEW_OLD ? "Date" : inview ? "Installed" : "Built",
+                            0, px(g, 96), SORT_BUILT);
     // The headers, the first a checkbox for every game listed: checked
     // when all are, so a click checks all or clears them all
     ImGui::TableNextRow(ImGuiTableRowFlags_Headers);
@@ -1802,6 +1872,8 @@ static void uitable(Gui *g, Slice<i32> games)
             ImGui::PopStyleVar();
             tooltip(st==2 ? Str("Uncheck every file listed") : Str("Check every file listed"));
             continue;
+        } else if (inview) {
+            continue;  // nothing to check
         }
         i32 all = 0, none = 0, any = 0;
         for (iz i = 0; i < games.len; i++) {
@@ -1941,9 +2013,9 @@ static void uitable(Gui *g, Slice<i32> games)
 }
 
 
-// Keyboard: Ctrl+F search, Ctrl+1..5 views, F5 sync, Ctrl+D the view's
-// action, arrows to move, Right and Left to expand and collapse, Space
-// to check.
+// Keyboard: Ctrl+F search, Ctrl+1..6 the views with tabs, F5 sync and
+// installs, Ctrl+D the view's action, arrows to move, Right and Left to
+// expand and collapse, Space to check.
 
 static void uikeys(Gui *g, Slice<Row> rows, Slice<i32> games)
 {
@@ -1953,15 +2025,19 @@ static void uikeys(Gui *g, Slice<Row> rows, Slice<i32> games)
     if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_F)) {
         g->focussearch = 1;
     }
-    for (i32 v = 0; v < VIEW_COUNT; v++) {
-        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | (ImGuiKey)(ImGuiKey_1 + v))) {
+    for (i32 v = 0, n = 0; v < VIEW_COUNT; v++) {
+        if (!tabshown(v)) continue;
+        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | (ImGuiKey)(ImGuiKey_1 + n++))) {
             g->tab      = v;
             g->tabforce = 1;
             g->cursor   = -1;
         }
     }
-    if (ImGui::IsKeyPressed(ImGuiKey_F5, false) && g->signedin && g->lock>=0) {
-        startsyncgui(g, 0);
+    if (ImGui::IsKeyPressed(ImGuiKey_F5, false)) {
+        startinstalls(g);
+        if (g->signedin && g->lock>=0) {
+            startsyncgui(g, 0);
+        }
     }
     if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_D)) {
         openaction(g, games);
@@ -1998,7 +2074,7 @@ static void uikeys(Gui *g, Slice<Row> rows, Slice<i32> games)
             }
         }
     }
-    if (ImGui::IsKeyPressed(ImGuiKey_Space, false)) {
+    if (ImGui::IsKeyPressed(ImGuiKey_Space, false) && g->tab!=VIEW_INSTALLED) {
         if (r->kind == ROW_GAME) {
             selectgame(g, r->game, gamecheck(&g->view, r->game, issetselected, g) != 2);
         } else if (r->kind==ROW_SET || r->kind==ROW_FILE || r->kind==ROW_PART) {
@@ -2183,8 +2259,8 @@ static void openconfirm(Gui *g, Slice<i32> sets, b32 anyfile)
 // show what it would do.
 static void openaction(Gui *g, Slice<i32> games)
 {
-    if (!g->hasview) {
-        return;
+    if (!g->hasview || g->tab==VIEW_INSTALLED) {
+        return;  // Upgrade all: not yet
     } else if (g->tab == VIEW_OLD) {
         opentrash(g, oldpicked(g, &g->frame, games), 0);
         return;
@@ -4361,6 +4437,9 @@ static void uiframe(Gui *g)
         }
         if (g->hasview && g->tab==VIEW_OLD && g->libsnap && !g->libsnap->lib.named) {
             uioldbanner(g);
+        }
+        if (g->hasview && g->tab==VIEW_INSTALLED) {
+            uiinstline(g);
         }
         if (g->hasview) {
             uitable(g, games);

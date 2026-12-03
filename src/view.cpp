@@ -27,9 +27,10 @@
 //
 // Views: Updates (any Reissue, Unverified, New version or In Galaxy),
 // Missing (any New), Downloaded (local files, none of those and nothing
-// suspect), All,
-// and Old (installers no product lists, by verdict). The tab counts
-// follow the filter, not the search; the actions follow both.
+// suspect), Installed (registered here, installs.cpp), All, and Old
+// (installers no product lists, by verdict). The tab counts follow the
+// filter, not the search; the actions follow both. Installed ignores
+// the languages and ignore marks, which are about downloads.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -61,13 +62,14 @@ enum : i32 {
     VIEW_UPDATES,
     VIEW_MISSING,
     VIEW_DOWNLOADED,
+    VIEW_INSTALLED,
     VIEW_ALL,
     VIEW_OLD,
     VIEW_COUNT,
 };
 
-static Str viewnames[] = {"Updates", "Missing", "Downloaded", "All", "Old"};
-static Str viewkeys[]  = {"updates", "missing", "downloaded", "all", "old"};
+static Str viewnames[] = {"Updates", "Missing", "Downloaded", "Installed", "All", "Old"};
+static Str viewkeys[]  = {"updates", "missing", "downloaded", "installed", "all", "old"};
 static_assert(countof(viewnames) == VIEW_COUNT);
 
 enum : u8 {
@@ -120,6 +122,7 @@ struct Marks {
     Map<b32>      *ignored;   // "g:<game id>", "<game id>:<set key>",
                               //   "<game id>:<folded filename>"
     Map<Verified> *verified;  // verifykey
+    Installs      *inst;      // the games installed, or null
 };
 
 // Lowercase what was printed into b since at: foldcase, in place.
@@ -251,6 +254,15 @@ struct GameView {
     i64 yours;            // newest file date of what it replaces, or 0
     Str gogversion;
     Str gogbuilt;         // as the checksum XML has it, or null
+    // Installed here: its registration, present, in View.inst, or -1
+    i32 inst;
+    i32 ndlc;             // its DLCs registered, present
+    i32 upset;            // the set Upgrade or Reinstall would run: its
+                          //   own Windows installer in the installed
+                          //   language, the installed version's if
+                          //   listed, else the only one; or -1
+    b32 upgrade;          // upset's version isn't the installed one
+    b32 upready;          // upset is wholly in the folder
 };
 
 struct View {
@@ -264,6 +276,7 @@ struct View {
     i32       *setbeg;    // per game and one past: its sets are
                           //   sets[setbeg[g] .. setbeg[g+1])
     Slice<OldRow> old;    // Superseded, then Only copy, then Old?
+    Installs  *inst;      // the games installed, or null
     i32        counts[VIEW_COUNT];
     b32        named;     // every file of the library has a name
 };
@@ -387,6 +400,70 @@ static u8 basecat(LibFile *f, FileState *fs)
     return CAT_UNRESOLVED;
 }
 
+// A game's own installer sets for Windows (not a DLC's): what can be
+// installed as the game, or over it.
+static b32 gameinstaller(Library *lib, FileSet *s)
+{
+    return s->kind==KIND_INSTALLER && s->os==OS_WINDOWS &&
+           s->product==lib->games[s->game].product;
+}
+
+// Whether a set is wholly in the folder: every part, the size GOG lists.
+static b32 setinfolder(Library *lib, Scan *scan, i32 set)
+{
+    FileSet *s = &lib->sets[set];
+    for (i32 m = 0; m < s->nmember; m++) {
+        FileState *fs = scan->files + lib->members[s->member+m];
+        if (fs->status!=FILE_OK || fs->sparse) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// A game's registration, and for one magog may install over (offline,
+// not ignored), the set that would: the installed version's, else the
+// only one in the installed language. The filter plays no part.
+static void instverdict(View *v, i32 game, b32 ign)
+{
+    GameView *gv  = v->games + game;
+    Library  *lib = v->lib;
+    Game     *g   = &lib->games[game];
+    gv->inst  = -1;
+    gv->upset = -1;
+    if (!v->inst) {
+        return;
+    }
+    for (iz i = 0; i < v->inst->list.len; i++) {
+        Install *in = &v->inst->list[i];
+        gv->ndlc += in->base==g->id && in->present;
+    }
+    i32 at = findinstall(v->inst, g->id);
+    if (at<0 || v->inst->list[at].base || !v->inst->list[at].present) {
+        return;
+    }
+    gv->inst = at;
+    Install *in = &v->inst->list[at];
+    if (in->kind!=INST_OFFLINE || ign) {
+        return;
+    }
+    i32 same = -1, only = -1, n = 0;
+    for (i32 si = v->setbeg[game]; si < v->setbeg[game+1]; si++) {
+        FileSet *s = &lib->sets[si];
+        LibFile *f = &lib->files[lib->members[s->member]];
+        if (!gameinstaller(lib, s) ||
+                (f->lang.len && !langmatch(f->lang, in->lang, in->code))) {
+            continue;
+        }
+        same = same<0 && f->version==in->ver ? si : same;
+        only = si;
+        n++;
+    }
+    gv->upset   = same>=0 ? same : n==1 ? only : -1;
+    gv->upgrade = same<0 && gv->upset>=0;
+    gv->upready = gv->upset>=0 && setinfolder(lib, v->scan, gv->upset);
+}
+
 static View computeview(Arena *perm, Library *lib, Scan *scan, ViewFilter *flt,
                         Marks *mk = 0)
 {
@@ -400,6 +477,11 @@ static View computeview(Arena *perm, Library *lib, Scan *scan, ViewFilter *flt,
     r.games  = alloc<GameView>(perm, lib->games.len);
     r.setbeg = alloc<i32>(perm, lib->games.len+1);
     r.named  = lib->named;
+    r.inst   = mk ? mk->inst : 0;
+    for (iz gi = 0; gi < lib->games.len; gi++) {
+        r.games[gi].inst  = -1;  // until instverdict finds it
+        r.games[gi].upset = -1;
+    }
 
     // Sets come grouped by game, in game order
     for (iz gi = 0, si = 0; gi <= lib->games.len; gi++) {
@@ -531,7 +613,14 @@ static View computeview(Arena *perm, Library *lib, Scan *scan, ViewFilter *flt,
         gv->yours = yours;
         gv->nold  = (i32)(gs->old.len + gs->archived.len);
 
-        if (!flt->showignored && gameignored(mk, *perm, g)) {
+        // Installed: listed and counted even when ignored
+        b32 ign = gameignored(mk, *perm, g);
+        instverdict(&r, (i32)gi, ign);
+        if (gv->inst >= 0) {
+            gv->views |= 1u << VIEW_INSTALLED;
+            r.counts[VIEW_INSTALLED]++;
+        }
+        if (!flt->showignored && ign) {
             continue;
         }
         b32 update = gv->ncat[CAT_REISSUE] || gv->ncat[CAT_UNVERIFIED] ||
@@ -545,7 +634,7 @@ static View computeview(Arena *perm, Library *lib, Scan *scan, ViewFilter *flt,
         gv->views |= gv->haslocal && !update && !missing && !suspect ? 1u<<VIEW_DOWNLOADED : 0;
         gv->views |= gv->nold ? 1u<<VIEW_OLD : 0;
         for (i32 v = 0; v < VIEW_OLD; v++) {
-            r.counts[v] += (gv->views>>v) & 1;
+            r.counts[v] += v!=VIEW_INSTALLED && (gv->views>>v & 1);
         }
     }
 
@@ -663,6 +752,19 @@ static i64 gamefetch(GameView *gv)
     return gv->updatebytes + gv->newbytes;
 }
 
+// How pressing an installed game's status is: an upgrade to install
+// first, then magog's own installs, then Galaxy's.
+static i32 instrank(View *v, i32 game)
+{
+    GameView *gv = v->games + game;
+    if (gv->inst < 0) {
+        return 0;
+    } else if (v->inst->list[gv->inst].kind == INST_GALAXY) {
+        return 1;
+    }
+    return gv->upgrade && gv->upready ? 3 : 2;
+}
+
 // A game as the table sorts it: by n, then s, each ascending unless
 // desc, then by title ignoring case and by listing order, ascending.
 struct SortItem {
@@ -719,10 +821,17 @@ static Slice<i32> viewgames(Arena *perm, View *v, i32 view, Str search,
         it->game  = r[i];
         it->title = v->lib->games[r[i]].title;
         it->desc  = desc;
+        Install *in = view==VIEW_INSTALLED && gv->inst>=0 ? &v->inst->list[gv->inst] : 0;
         switch (sortkey) {
-        case SORT_STATUS: it->n = catrank(gamecat(gv)); break;
-        case SORT_FETCH:  it->n = gamefetch(gv);        break;
-        case SORT_BUILT:  it->s = gv->gogbuilt;         break;
+        case SORT_STATUS: it->n = in ? instrank(v, r[i]) : catrank(gamecat(gv)); break;
+        case SORT_FETCH:
+            if (in) {
+                it->s = foldcase(&scratch, in->ver);
+            } else {
+                it->n = gamefetch(gv);
+            }
+            break;
+        case SORT_BUILT:  it->s = in ? in->date : gv->gogbuilt; break;
         case SORT_TITLE:
             // Title is the primary key: compare it through s, folded
             it->s = foldcase(&scratch, it->title);
@@ -736,13 +845,38 @@ static Slice<i32> viewgames(Arena *perm, View *v, i32 view, Str search,
     return r;
 }
 
+// Whether Upgrade can install a game's upset over it: a version other
+// than the installed one, wholly in the folder, and an uninstaller to
+// show the install is magog's to touch.
+static b32 upgradable(View *v, i32 game)
+{
+    GameView *gv = v->games + game;
+    return gv->inst>=0 && gv->upgrade && gv->upready &&
+           v->inst->list[gv->inst].uninst.len;
+}
+
 // What the view's primary action takes from these games: Update all
 // (Reissue, Unverified and New version sets), Download all missing (New
-// sets), or for the others nothing by itself.
+// sets), Upgrade all (each game's upset), or for the others nothing by
+// itself.
 static ActionSum actionsum(View *v, Slice<i32> games, i32 view)
 {
     ActionSum r   = {};
     Library  *lib = v->lib;
+    if (view == VIEW_INSTALLED) {
+        for (iz i = 0; i < games.len; i++) {
+            if (!upgradable(v, games[i])) continue;
+            FileSet *s = &lib->sets[v->games[games[i]].upset];
+            r.games++;
+            r.sets++;
+            r.files += s->nmember;
+            for (i32 m = 0; m < s->nmember; m++) {
+                i64 n = lib->files[lib->members[s->member+m]].bytes;
+                r.bytes += n>0 ? n : 0;
+            }
+        }
+        return r;
+    }
     for (iz i = 0; i < games.len; i++) {
         i32 gi    = games[i];
         b32 taken = 0;
@@ -1006,6 +1140,67 @@ static Pill gamepill(Arena *a, View *v, i32 game)
         p.tone = TONE_DIM;
     }
     return p;
+}
+
+// An installed game's status pill in the Installed view.
+static Pill instpill(View *v, i32 game)
+{
+    GameView *gv = v->games + game;
+    Pill      p  = {};
+    if (gv->inst < 0) {
+        return p;
+    } else if (v->inst->list[gv->inst].kind == INST_GALAXY) {
+        p.text = "Installed by Galaxy";
+        p.tone = TONE_DIM;
+    } else if (gv->upgrade && gv->upready) {
+        p.text = "Upgrade available";
+        p.tone = TONE_UPDATE;
+    } else {
+        p.text = "Installed";
+        p.tone = TONE_OK;
+    }
+    return p;
+}
+
+// The chip beside an installed game's title in the other views, or null.
+static Str instchip(View *v, i32 game)
+{
+    GameView *gv = v->games + game;
+    if (gv->inst < 0) {
+        return {};
+    }
+    return v->inst->list[gv->inst].kind==INST_GALAXY ? Str("Installed by Galaxy")
+                                                    : Str("Installed");
+}
+
+// An installed game's second line: "installed 1.0 → GOG lists 1.1",
+// else its folder, and its DLCs.
+static Str instline(Arena *a, View *v, i32 game)
+{
+    GameView *gv = v->games + game;
+    if (gv->inst < 0) {
+        return {};
+    }
+    Install *in = &v->inst->list[gv->inst];
+    Buf      b(a, 160);
+    if (gv->upgrade) {
+        LibFile *f = &v->lib->files[v->lib->members[v->lib->sets[gv->upset].member]];
+        print(&b, "installed ");
+        print(&b, in->ver.len ? in->ver : Str("(no version)"));
+        print(&b, " \xe2\x86\x92 GOG lists ");
+        print(&b, f->version.len ? f->version : Str("another build"));
+        if (!gv->upready) {
+            print(&b, " (not downloaded)");
+        }
+    } else {
+        print(&b, shownpath(a, in->path));
+    }
+    if (gv->ndlc) {
+        print(&b, " \xc2\xb7 ");
+        print(&b, (i64)gv->ndlc);
+        print(&b, gv->ndlc==1 ? Str(" DLC") : Str(" DLCs"));
+    }
+    return finish(&b);
 }
 
 static i32 cattone(u8 c)

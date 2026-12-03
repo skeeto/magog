@@ -5,6 +5,28 @@ static void test_langs(Test *t)
 {
     Arena a = t->perm;
     expect(t, "langs.english", langenglish("English"), "English");
+
+    // An installed game's language against GOG's: the code decides
+    struct { Str gog, inno, code; b32 want; } lm[] = {
+        {"English",                 "english", "en-US",   1},
+        {"English",                 "german",  "en-US",   1},  // the code wins
+        {"English",                 "english", "de-DE",   0},
+        {"English",                 "english", "",        1},  // no code: Inno's
+        {"Deutsch",                 "",        "de-AT",   1},  // one German
+        {"espa\xc3\xb1ol",          "",        "es-ES",   1},
+        {"espa\xc3\xb1ol",          "",        "es-MX",   0},  // two Spanish
+        {"Espa\xc3\xb1ol (AL)",     "",        "es-MX",   1},
+        {"Portugu\xc3\xaas do Brasil", "",     "pt-PT",   0},
+        {"Klingon",                 "klingon", "",        1},  // unknown: by name
+        {"Klingon",                 "",        "tlh",     0},
+    };
+    for (i32 i = 0; i < countof(lm); i++) {
+        Arena s = a;
+        Str   name = concat(&s, concat(&s, "langs.match: ", lm[i].gog), concat(&s, " ", lm[i].code));
+        expect(t, name, istr(&s, langmatch(lm[i].gog, lm[i].inno, lm[i].code)), istr(&s, lm[i].want));
+    }
+    expect(t, "langs.inno", langinno("Deutsch"), "german");
+    expect(t, "langs.inno.unknown", langinno("Klingon"), "");
     expect(t, "langs.french", langenglish("fran\xc3\xa7" "ais"), "French");
     expect(t, "langs.russian", langenglish("\xd1\x80\xd1\x83\xd1\x81\xd1\x81\xd0\xba\xd0\xb8\xd0\xb9"), "Russian");
     expect(t, "langs.ukrainian.latin-y",

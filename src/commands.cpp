@@ -213,6 +213,7 @@ static Session *opensession(App *app, Arena *perm, Opts *o, i32 flags)
             readverified(app, perm, s->verscratch, &s->verlog);
         }
         mk->verified = s->verlog.map;
+        mk->inst     = s->inst ? &s->inst->inst : 0;
         s->flt   = optfilter(perm, o);
         s->marks = mk;
         s->view  = computeview(perm, &s->lib->lib, &s->scan->scan, &s->flt, mk);
@@ -1603,7 +1604,8 @@ static b32 instrowless(InstRow *a, InstRow *b)
     return c ? c<0 : a->inst<b->inst;
 }
 
-// What a registration is, in a word.
+// What a registration is, in a word: "upgrade" too, where the view
+// has a downloaded installer of another version to install over it.
 static Str inststate(Install *in)
 {
     if (!in->present) {
@@ -1612,12 +1614,13 @@ static Str inststate(Install *in)
     return in->kind==INST_GALAXY ? Str("galaxy") : Str("installed");
 }
 
-static void printinstall(Out *out, Arena scratch, Install *in, Str title, Str indent)
+static void printinstall(Out *out, Arena scratch, Install *in, Str title, Str indent,
+                         b32 upgrade = 0)
 {
     print(out, indent);
     print(out, in->id);
     print(out, "  ");
-    print(out, inststate(in));
+    print(out, upgrade ? Str("upgrade") : inststate(in));
     print(out, "  ");
     print(out, title.len ? title : in->name);
     print(out, "  ");
@@ -1663,7 +1666,8 @@ static i32 cmdinstalled(App *app, Arena scratch, Opts *o)
     sort(rows, nrow, instrowless, scratch);
     for (iz i = 0; i < nrow; i++) {
         Install *in = &ins->list[rows[i].inst];
-        printinstall(out, scratch, in, rows[i].title, "");
+        i32      g  = instgame(lib, in);
+        printinstall(out, scratch, in, rows[i].title, "", in->present && upgradable(&s->view, g));
         done[rows[i].inst] = 1;
         for (iz k = 0; o->all && k < n; k++) {
             Install *d = &ins->list[k];

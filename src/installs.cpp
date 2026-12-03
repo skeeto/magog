@@ -55,6 +55,47 @@ struct Installs {
     Str            galaxy;  // Galaxy's games folder, or null
 };
 
+// Where registrations are read: the registry, or for the fixture
+// (fixture.cpp), so the window's tests never meet real ones, a JSON
+// object whose members are keys, full paths, each an object of values.
+struct RegSource {
+    Os   *os;
+    Json *fake;  // null for the registry
+};
+
+static RegKey regread(RegSource *src, Arena *a, Str key)
+{
+    if (!src->fake) {
+        return os_regread(src->os, a, key);
+    }
+    RegKey     r    = {};
+    RegValue **tail = &r.values;
+    for (Json *k = src->fake->child; k; k = k->next) {
+        Str name = k->key;
+        if (equalfold(name, key)) {
+            r.ok = 1;
+            for (Json *j = k->type==JSON_OBJECT ? k->child : 0; j; j = j->next) {
+                RegValue *v = alloc<RegValue>(a);
+                v->name = j->key;
+                v->text = j->type==JSON_STRING ? j->str : Str{};
+                v->num  = j->type==JSON_NUMBER ? jsonint(j, -1) : -1;
+                *tail = v;
+                tail  = &v->next;
+            }
+        } else if (name.len>key.len && name[key.len]=='\\' &&
+                   equalfold(takehead(name, key.len), key)) {
+            r.ok = 1;
+            Str sub = cut(cuthead(name, key.len+1), '\\').head;
+            b32 dup = 0;
+            for (iz i = 0; i < r.subs.len; i++) {
+                dup |= equalfold(r.subs[i], sub);
+            }
+            r.subs = dup ? r.subs : push(a, r.subs, sub);
+        }
+    }
+    return r;
+}
+
 // A string value, by name in any case, or null.
 static Str regtext(RegKey *k, Str name)
 {
@@ -246,20 +287,30 @@ static b32 installless(Install *a, Install *b)
     return a->id < b->id;
 }
 
-// Every GOG registration, with its programs.
-static Installs readinstalls(Os *os, Arena *perm, Arena scratch)
+// Every GOG registration, with its programs. With fake, from that JSON
+// instead of the registry (RegSource), and none if it doesn't parse.
+static Installs readinstalls(Os *os, Arena *perm, Arena scratch, Str fake = {}, b32 usefake = 0)
 {
-    Installs r = {};
+    Installs  r   = {};
+    RegSource src = {};
+    src.os = os;
+    if (usefake) {
+        JsonDoc doc = jsonparse(&scratch, fake);
+        if (doc.root->type != JSON_OBJECT) {
+            return r;
+        }
+        src.fake = doc.root;
+    }
     {
         Arena  t      = scratch;
-        RegKey gal    = os_regread(os, &t, "SOFTWARE\\GOG.com\\GalaxyClient\\paths");
+        RegKey gal    = regread(&src, &t, "SOFTWARE\\GOG.com\\GalaxyClient\\paths");
         Str    client = instpath(&t, regtext(&gal, "client"));
         if (client.len) {
             r.galaxy = clone(perm, client);
             r.galaxy = concat(perm, r.galaxy, client[client.len-1]=='/' ? Str("Games") : Str("/Games"));
         }
     }
-    RegKey games = os_regread(os, &scratch, "SOFTWARE\\GOG.com\\Games");
+    RegKey games = regread(&src, &scratch, "SOFTWARE\\GOG.com\\Games");
     for (iz i = 0; i < games.subs.len; i++) {
         Arena t  = scratch;
         Str   sk = games.subs[i];
@@ -267,7 +318,7 @@ static Installs readinstalls(Os *os, Arena *perm, Arena scratch)
         if (!id.ok || id.val<=0) {
             continue;
         }
-        RegKey k = os_regread(os, &t, concat(&t, "SOFTWARE\\GOG.com\\Games\\", sk));
+        RegKey k = regread(&src, &t, concat(&t, "SOFTWARE\\GOG.com\\Games\\", sk));
         if (!k.ok) {
             continue;
         }
@@ -290,7 +341,7 @@ static Installs readinstalls(Os *os, Arena *perm, Arena scratch)
         in.present = in.path.len && os_stat(os, t, in.path).isdir;
 
         // The uninstaller: the registration's and Inno's must agree
-        RegKey un = os_regread(os, &t, concat(&t, concat(&t,
+        RegKey un = regread(&src, &t, concat(&t, concat(&t,
             "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\", sk), "_is1"));
         Str mine = instpath(&t, regtext(&k, "uninstallCommand"));
         Str inno = instpath(&t, cmdprogram(regtext(&un, "UninstallString")));

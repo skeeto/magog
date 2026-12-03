@@ -430,11 +430,16 @@ static void jobscan(Worker *w, Arena *a, JobSpec *j, JobOut *o)
     o->snap = s;
 }
 
-static void jobinstalls(Worker *w, Arena *a, JobOut *o)
+// Installs: from the registry, or with s[0], the fixture's stand-in
+// (registry.json), where a missing file means none, never the real ones.
+static void jobinstalls(Worker *w, Arena *a, JobSpec *j, JobOut *o)
 {
     Snapshot *s = jobsnapshot(w, SNAP_INSTALLS, o);
     if (!s) return;
-    s->inst = readinstalls(w->e->app->os, &s->mem, *a);
+    Os  *os   = w->e->app->os;
+    b32  fake = j->s[0].len > 0;
+    Str  src  = fake ? os_read(os, a, j->s[0], 1<<24) : Str{};
+    s->inst = readinstalls(os, &s->mem, *a, src, fake);
     o->ok   = 1;
     o->snap = s;
 }
@@ -533,7 +538,7 @@ static JobOut runjob(Worker *w, Arena *a, JobSpec *j)
     case JOB_TRASHSTAT:jobtrashstat(w, a, j, &o);break;
     case JOB_TRASH:   jobtrash(w, a, j, &o);   break;
     case JOB_SWEEP:   jobsweep(w, a, j, &o);   break;
-    case JOB_INSTALLS:jobinstalls(w, a, &o);   break;
+    case JOB_INSTALLS:jobinstalls(w, a, j, &o);break;
     case JOB_LOGIN:
         o.err = tokenlogin(app, *a, j->s[0]);
         o.err = o.err.data ? o.err : Str{};
