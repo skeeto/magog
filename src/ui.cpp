@@ -868,6 +868,8 @@ static Str installwhy(Gui *g)
         return "Games are installed on Windows only.";
     } else if (!g->hasview || !g->libsnap || !g->instsnap) {
         return "Wait for the library and the installed games to be read.";
+    } else if (!g->q || !g->fs) {
+        return "Installing needs the download queue, which didn't start.";
     } else if (g->lock < 0) {
         return "Another Magog holds engine.lock: try again once it finishes.";
     } else if (g->setup) {
@@ -3682,8 +3684,13 @@ static b32 beginmodal(Gui *g, char *name, b32 *open, f32 width, b32 fit = 0)
         return 0;
     }
     // Esc cancels, and so does Enter unless keyboard navigation put
-    // the focus on another button.
+    // the focus on another button. A modal opened over this one takes
+    // its keys.
     ImGuiIO &io = ImGui::GetIO();
+    if (!ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows |
+                                ImGuiFocusedFlags_NoPopupHierarchy)) {
+        return 1;
+    }
     b32 enter = !io.WantTextInput && !io.NavVisible &&
                 (ImGui::IsKeyPressed(ImGuiKey_Enter, false) ||
                  ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false));
@@ -4523,6 +4530,8 @@ static void uiconfirm(Gui *g)
 }
 
 // Closing while downloads run.
+static void uiquit(Gui *g);
+
 // Installing: the check, the plan with its DLC to pick, the installers
 // one at a time, and when one fails, what happened.
 static void uiinstall(Gui *g)
@@ -4538,6 +4547,7 @@ static void uiinstall(Gui *g)
         ImGui::EndPopup();
         return;
     }
+    uiquit(g);  // over this dialog, which would hold it back otherwise
     Arena        a = g->frame;
     InstallPlan *p = &t->plan;
     ImGui::PushTextWrapPos(0);
@@ -4685,6 +4695,11 @@ static void uiinstall(Gui *g)
 
 static void uiquit(Gui *g)
 {
+    if (g->quitdlg && !transferring(g) && !installing(g)) {
+        g->quitdlg = 0;  // what it would have asked about has ended
+        g->quit    = 1;
+        return;
+    }
     if (!beginmodal(g, (char *)"Quit Magog?###quit", &g->quitdlg, 480)) {
         return;
     }

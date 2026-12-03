@@ -446,7 +446,7 @@ static InstallPlan planinstall(Arena *perm, View *v, InstallAsk *ask)
                                   "install its DLC there");
                 return r;
             }
-            r.target = in->path;
+            r.target = clone(perm, in->path);  // the snapshot goes after the run
             st = setstep(perm, v, ask->set, r.target);
             st.kind = STEP_DLC;
         }
@@ -782,6 +782,16 @@ static void installdone(Task *task, JobDone *d)
 
     case JOB_INSTALLS:
         if (!o->snap) {
+            if (t->stage == IN_RUN) {
+                InstallStep *st = t->plan.steps.data + t->next;
+                st->status = IS_FAILED;  // it ran, and what it did is unknown
+                st->note   = "it ran, but the installed games couldn't be read afterwards";
+                t->nfailed++;
+                skiprest(t);
+                t->next++;
+                installfinish(t, {});  // the step says what happened
+                return;
+            }
             installfinish(t, o->err.len ? o->err : Str{"the installed games could not be read"});
             return;
         } else if (t->stage == IN_READ) {
@@ -991,6 +1001,9 @@ static b32 installgo(InstallTask *t)
 static void installcancel(InstallTask *t)
 {
     t->cancel = 1;
+    if (t->stage==IN_VERIFY && t->vjob) {
+        stopjob(t->t.e, t->vjob, STOP_USER);  // its stopped outcome finishes
+    }
     if (t->stage==IN_READY || (t->stage<IN_READY && !t->t.pending)) {
         installfinish(t, {});
     }

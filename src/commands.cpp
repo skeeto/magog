@@ -1938,9 +1938,12 @@ static i32 cmdinstall(App *app, Arena scratch, Opts *o)
         print(out, "nothing changed; to go ahead: magog install ");
         print(out, sel);
         if (o->dir.len) {
-            b32 q = find(o->dir, " ") >= 0;
+            // A trailing backslash would escape the closing quote
+            Str dir = o->dir;
+            for (; dir.len>3 && (dir[dir.len-1]=='\\' || dir[dir.len-1]=='/'); dir.len--) {}
+            b32 q = find(dir, " ") >= 0;
             print(out, q ? Str(" --dir \"") : Str(" --dir "));
-            print(out, o->dir);
+            print(out, dir);
             print(out, q ? Str("\"") : Str(""));
         }
         print(out, " --yes\n");

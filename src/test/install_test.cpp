@@ -382,6 +382,9 @@ static void test_planinstall(Test *t)
     p = planinstall(&a, &v, &ask);
     expect(t, "plan.dlc", tplanstr(&a, &p),
            "dlc Omega Bonus > C:/Temp/Elsewhere/Omega /LANG=english 1p 20b");
+    // Its own copy: the installs snapshot is released after the run
+    expect(t, "plan.dlc.copied", istr(&a, p.target.data!=in.path.data &&
+                                          p.steps[0].dir.data!=in.path.data), "1");
     in.kind = INST_GALAXY;
     p = planinstall(&a, &v, &ask);
     expect(t, "plan.dlc.galaxy", tplanstr(&a, &p),
@@ -537,6 +540,30 @@ static void test_installtask(Test *t)
     tirun(e, no);
     expect(t, "installtask.declined", tsteps(&a, no),
            "cancelled (cancelled, or consent declined); skipped");
+
+    // Cancelled while verifying: it ends at once, without a failure
+    Str vpath = "/data/verify.log";
+    os_remove(os, a, vpath, os_fileid(os, a, vpath));
+    ViewFilter flt = defaultfilter(&a);
+    Marks      mk  = {};
+    mk.verified = loadverified(app, &a);
+    InstallAsk ask = {};
+    ask.set     = -1;
+    ask.root    = "C:/Temp/GOG Games";
+    ask.datadir = app->datadir;
+    ask.tempdir = "C:/Temp";
+    InstallTask *vc = startinstall(e, &a, fs, {}, &flt, &mk, lib, ask, 0, 1);
+    while (vc->stage<IN_VERIFY && enginepump(e, 0)) {
+        installstep(vc);
+    }
+    expect(t, "installtask.verifying", istr(&a, vc->stage), istr(&a, IN_VERIFY));
+    installcancel(vc);
+    while (vc->stage!=IN_DONE && enginepump(e, 0)) {
+        installstep(vc);
+    }
+    expect(t, "installtask.vcancel", istr(&a, vc->stage), istr(&a, IN_DONE));
+    expect(t, "installtask.vcancel.fail", vc->fail, {});
+    expect(t, "installtask.vcancel.left", istr(&a, vc->nextv), "0");
 
     os->hook = 0;
     release(lib);
