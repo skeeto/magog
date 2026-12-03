@@ -4749,8 +4749,7 @@ static void uiinstall(Gui *g)
 
     if (p->left.len) {
         ImGui::Spacing();
-        textcolor(concat(&a, "Its folder stays, with what the uninstaller kept: ",
-                         shownpath(&a, p->left)), g->pal->dim);
+        textcolor(concat(&a, "Its folder stays: ", shownpath(&a, p->left)), g->pal->dim);
         if (ImGui::SmallButton(ICON_FOLDER " Show folder")) {
             os_guireveal(g->os, a, p->left);
         }
