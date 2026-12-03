@@ -138,6 +138,7 @@ static Session *opensession(App *app, Arena *perm, Opts *o, i32 flags)
     counts[POOL_AUX]  = 1;
     counts[POOL_XFER] = XFER_MAX;
     counts[POOL_BULK] = 1;
+    counts[POOL_PROC] = 1;
     s->e = newengine(app, counts, 1);
     if (!s->e) {
         complain(app, "could not start the engine");
@@ -1803,6 +1804,197 @@ static i32 cmdrun(App *app, Arena scratch, Opts *o)
             complain(app, "could not start ", shownpath(&scratch, p->path));
             r = 1;
         }
+    }
+    closesession(s);
+    return r;
+}
+
+
+// One step of an install as the CLI shows it: what, where from, how.
+static void printstep(Out *out, Arena scratch, InstallStep *st, b32 cmdline)
+{
+    Str kinds[] = {"game", "DLC", "extra"};
+    print(out, "    ");
+    print(out, kinds[st->kind]);
+    for (iz n = kinds[st->kind].len; n < 7; n++) {
+        putbyte(out, ' ');
+    }
+    print(out, st->title);
+    if (st->lang.len) {
+        print(out, " \xc2\xb7 ");
+        print(out, langenglish(st->lang));
+    }
+    if (st->ver.len) {
+        print(out, " \xc2\xb7 ");
+        print(out, st->ver);
+    }
+    print(out, " \xc2\xb7 ");
+    print(out, (i64)st->nparts);
+    print(out, st->nparts==1 ? Str(" file, ") : Str(" files, "));
+    printsize(out, st->bytes);
+    putbyte(out, '\n');
+    if (cmdline) {
+        print(out, "           \"");
+        print(out, backslashed(&scratch, st->exe));
+        print(out, "\" ");
+        print(out, st->args);
+        putbyte(out, '\n');
+    }
+}
+
+// Install a game with its downloaded DLC, or one installer: the plan
+// and its command lines, and with --yes, each installer in turn.
+static i32 cmdinstall(App *app, Arena scratch, Opts *o)
+{
+    if (o->args.len != 1) {
+        complain(app, "usage: magog install SEL [--dir DIR] [--yes]");
+        return 1;
+    } else if (!MAGOG_INSTALLS) {
+        complain(app, "games are installed on Windows only");
+        return 1;
+    }
+    i32 flags = SESS_VIEW | SESS_INSTALLS | (o->yes ? SESS_WRITE : 0);
+    Session *s = opensession(app, &scratch, o, flags);
+    if (!s) {
+        return 1;
+    }
+    Library *lib = &s->lib->lib;
+    Str      sel = o->args[0];
+    i32      gi  = findgame(lib, scratch, sel);
+    i32      set = -1;
+    if (gi < 0) {
+        Slice<i32> fs = lookupname(lib, scratch, sel);
+        if (fs.len) {
+            set = lib->files[fs[0]].set;
+            gi  = lib->files[fs[0]].game;
+        }
+    }
+    if (gi < 0) {
+        complain(app, sel, " is no game or file of the library");
+        closesession(s);
+        return 1;
+    }
+
+    InstallAsk ask = {};
+    ask.game    = gi;
+    ask.set     = set;
+    ask.langs   = s->flt.langs;
+    ask.root    = o->dir.len ? o->dir : s->cfg.installdir.len ? s->cfg.installdir : INSTALL_ROOT;
+    ask.datadir = app->datadir;
+    ask.tempdir = os_tempdir(app->os, &scratch);
+    b32 busy = queuegamebusy(s->q, lib->games[gi].id);
+    InstallTask *t = startinstall(s->e, &scratch, s->fs, renderaliases(&scratch, s->lc->aliases),
+                                  &s->flt, s->marks, s->lib, ask, busy, o->yes);
+    t->canlog = s->lock >= 0;
+    Out *out = app->out;
+    if (o->yes) {
+        print(out, "==> Checking the installers first\n");
+        flush(out);
+    }
+    while (t->stage<IN_READY && !os_interrupted(app->os)) {
+        installstep(t);
+        if (t->stage < IN_READY) {
+            enginepump(s->e, 100);
+        }
+    }
+    if (t->stage != IN_READY) {
+        if (t->stage != IN_DONE) {
+            installfinish(t, "interrupted");  // its jobs dropped, not reported
+        }
+        complain(app, t->fail.data ? t->fail : Str("interrupted"));
+        closesession(s);
+        return 1;
+    }
+
+    InstallPlan *p = &t->plan;
+    print(out, "==> ");
+    print(out, p->title);
+    putbyte(out, '\n');
+    if (p->refuse.len) {
+        complain(app, "cannot install ", p->title, concat(&scratch, ": ", p->refuse));
+        installcancel(t);
+        closesession(s);
+        return 1;
+    }
+    installlogs(t, concat(&scratch, app->datadir, "/logs"));  // as named when run
+    print(out, "    into ");
+    print(out, shownpath(&scratch, p->target));
+    putbyte(out, '\n');
+    for (iz i = 0; i < p->steps.len; i++) {
+        printstep(out, scratch, p->steps.data+i, 1);
+    }
+    for (iz i = 0; i < p->notes.len; i++) {
+        print(out, "    ");
+        print(out, p->notes[i]);
+        putbyte(out, '\n');
+    }
+    if (!o->yes) {
+        if (t->nunverified) {
+            print(out, "    ");
+            print(out, (i64)t->nunverified);
+            print(out, t->nunverified==1 ? Str(" part is") : Str(" parts are"));
+            print(out, " verified against GOG's checksums first\n");
+        }
+        print(out, "nothing changed; to go ahead: magog install ");
+        print(out, sel);
+        if (o->dir.len) {
+            b32 q = find(o->dir, " ") >= 0;
+            print(out, q ? Str(" --dir \"") : Str(" --dir "));
+            print(out, o->dir);
+            print(out, q ? Str("\"") : Str(""));
+        }
+        print(out, " --yes\n");
+        installcancel(t);
+        closesession(s);
+        return 0;
+    }
+
+    print(out, "==> Installing: Windows asks for consent to each installer\n");
+    flush(out);
+    installgo(t);
+    i32 seen = -1;
+    while (t->stage != IN_DONE) {
+        if (os_interrupted(app->os) && !t->cancel) {
+            print(out, "==> Stopping after this installer (magog never stops one)\n");
+            flush(out);
+            installcancel(t);
+        }
+        installstep(t);
+        if (t->stage!=IN_DONE && t->next!=seen && t->next<p->steps.len) {
+            seen = (i32)t->next;
+            print(out, "    running ");
+            print(out, p->steps[t->next].title);
+            putbyte(out, '\n');
+            flush(out);
+        }
+        if (t->stage != IN_DONE) {
+            enginepump(s->e, 250);
+        }
+    }
+    if (t->fail.data) {
+        complain(app, t->fail);
+    }
+    i32 r = !!t->fail.data;
+    for (iz i = 0; i < p->steps.len; i++) {
+        InstallStep *st = p->steps.data + i;
+        if (st->status == IS_OFF) {
+            continue;
+        }
+        print(out, "    ");
+        print(out, stepword(st->status));
+        print(out, "  ");
+        print(out, st->title);
+        if (st->note.len) {
+            print(out, ": ");
+            print(out, st->note);
+        }
+        putbyte(out, '\n');
+        if (st->status == IS_FAILED && st->log.len) {
+            print(out, "      its log: ");
+            print(out, shownpath(&scratch, st->log));
+            putbyte(out, '\n');
+        }
+        r |= st->status != IS_DONE;
     }
     closesession(s);
     return r;

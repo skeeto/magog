@@ -745,6 +745,13 @@ static void installdone(Task *task, JobDone *d)
 {
     InstallTask *t = (InstallTask *)task;
     JobOut      *o = &d->out;
+    if (t->cancel && t->stage<IN_READY) {
+        if (d->kind==JOB_SCAN || d->kind==JOB_INSTALLS) {
+            release(o->snap);
+        }
+        installfinish(t, {});
+        return;
+    }
     switch (d->kind) {
     case JOB_SCAN:
         release(t->scan);
@@ -910,20 +917,14 @@ static void installpick(InstallTask *t, iz step, b32 on)
     }
 }
 
-// Go ahead: each step's log in the data folder's logs, then the steps.
-static b32 installgo(InstallTask *t)
+// Each step's log in logs, named for the game and the time, and its
+// arguments with it. 0 if a path can't be passed.
+static b32 installlogs(InstallTask *t, Str logs)
 {
-    if (t->stage!=IN_READY || t->plan.refuse.len) {
-        return 0;
-    }
-    Str logs = makelogsdir(t->app, t->perm);
-    if (!logs.len) {
-        installfinish(t, "the logs folder couldn't be made in the data folder");
-        return 0;
-    }
-    Library *lib  = t->view.lib;
-    Game    *g    = &lib->games[t->plan.game];
-    Civil    c    = civil(os_time(t->app->os));
+    Library *lib = t->view.lib;
+    Game    *g   = &lib->games[t->plan.game];
+    i64      now = os_time(t->app->os);
+    Civil    c   = civil(now + os_utcoffset(t->app->os, now));  // local time
     for (iz i = 0; i < t->plan.steps.len; i++) {
         InstallStep *st = t->plan.steps.data + i;
         Buf b(t->perm);
@@ -944,9 +945,25 @@ static b32 installgo(InstallTask *t)
         st->log  = finish(&b);
         st->args = setupargs(t->perm, st->dir, st->inno, st->log);
         if (!innopathok(st->log)) {
-            installfinish(t, "the data folder's path has a character installers can't take");
             return 0;
         }
+    }
+    return 1;
+}
+
+// Go ahead: each step's log in the data folder's logs, then the steps.
+static b32 installgo(InstallTask *t)
+{
+    if (t->stage!=IN_READY || t->plan.refuse.len) {
+        return 0;
+    }
+    Str logs = makelogsdir(t->app, t->perm);
+    if (!logs.len) {
+        installfinish(t, "the logs folder couldn't be made in the data folder");
+        return 0;
+    } else if (!installlogs(t, logs)) {
+        installfinish(t, "the data folder's path has a character installers can't take");
+        return 0;
     }
     t->stage = IN_RUN;
     installfeed(t);
@@ -958,7 +975,7 @@ static b32 installgo(InstallTask *t)
 static void installcancel(InstallTask *t)
 {
     t->cancel = 1;
-    if (t->stage == IN_READY) {
+    if (t->stage==IN_READY || (t->stage<IN_READY && !t->t.pending)) {
         installfinish(t, {});
     }
 }

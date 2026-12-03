@@ -2139,6 +2139,19 @@ static AllowCheck allowcheck(App *app, Arena scratch, LibConfig *lc, Library *li
 // will report only when they end. Done items count too, since a scan
 // from before they were placed still finds their files in !Temp, and
 // an identity isn't reused while the placed file keeps it.
+// Whether the queue holds an unfinished item of a game (by its GOG id):
+// queued, running, paused, failed or blocked all count.
+static b32 queuegamebusy(QueueTask *q, i64 game)
+{
+    for (iz i = 0; q && i < q->items.len; i++) {
+        Item *it = q->items.data + i;
+        if (!it->gone && it->state!=I_DONE && it->game==game) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static Map<b32> *queuemarks(QueueTask *q, Arena *perm)
 {
     Map<b32> *r = 0;

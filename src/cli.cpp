@@ -35,6 +35,9 @@ static void usage(Out *o)
         "  run GAME [N]      play an installed game (slug or id): its default\n"
         "                    program, or program N; --list lists them,\n"
         "                    --remember makes N its default\n"
+        "  install SEL       install a game (slug or id) with its downloaded\n"
+        "                    DLC, or one installer (a file name); --dir DIR\n"
+        "                    puts it in DIR, not C:\\GOG Games; --yes does it\n"
         #endif
         "  alias [FOLDER GAME]  list folders matching no game, or confirm\n"
         "                    FOLDER as GAME's (slug or id); --undo forgets it\n"
@@ -65,6 +68,7 @@ struct Opts {
     Slice<Str> args;   // positional, after the command
     Filter     filter;
     Str        root;   // --root
+    Str        dir;    // --dir (install)
     i32        jobs;
     b32        jobsset;
     b32        force;  // -f
@@ -94,6 +98,8 @@ static Opts parseopts(Arena *a, Out *err, Slice<Str> args)
             o.force = 1;
         } else if (arg=="--root" && more) {
             o.root = args[++i];
+        } else if (arg=="--dir" && more) {
+            o.dir = args[++i];
         } else if (arg == "--yes") {
             o.yes = 1;
         } else if (arg == "--names") {
@@ -917,6 +923,8 @@ static i32 app_main(Os *os, Arena a, Slice<Str> args)
         r = cmdinstalled(&app, a, &o);
     } else if (cmd == "run") {
         r = cmdrun(&app, a, &o);
+    } else if (cmd == "install") {
+        r = cmdinstall(&app, a, &o);
     #if MAGOG_DEBUG
     } else if (cmd == "fixture") {
         r = cmdfixture(&app, a, args);
