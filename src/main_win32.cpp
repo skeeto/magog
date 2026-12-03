@@ -313,6 +313,29 @@ static_assert(sizeof(ProcInfo) == (sizeof(void *)==8 ? 24 : 16));
 
 W32(b32,    CreateProcessW(c16 *, c16 *, void *, void *, b32, u32, void *, c16 *,
                            StartupInfo *, ProcInfo *));
+
+struct JobAccounting {  // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
+    i64 user;
+    i64 kernel;
+    i64 periodsuser;
+    i64 periodkernel;
+    u32 pagefaults;
+    u32 total;
+    u32 active;
+    u32 terminated;
+};
+static_assert(sizeof(JobAccounting) == 48);
+static_assert(sizeof(ProcessEntry) == (sizeof(void *)==8 ? 568 : 556));
+
+W32(b32,    AllowSetForegroundWindow(u32));
+W32(b32,    AssignProcessToJobObject(uz, uz));
+W32(uz,     CreateJobObjectW(void *, c16 *));
+W32(b32,    GetExitCodeProcess(uz, u32 *));
+W32(uz,     OpenProcess(u32, b32, u32));
+W32(b32,    QueryFullProcessImageNameW(uz, u32, c16 *, u32 *));
+W32(b32,    QueryInformationJobObject(uz, i32, void *, u32, u32 *));
+W32(u32,    ResumeThread(uz));
+W32(b32,    TerminateProcess(uz, u32));
 W32(void,   Sleep(i32));
 W32(b32,    SystemTimeToFileTime(SystemTime *, Filetime *));
 W32(b32,    SystemTimeToTzSpecificLocalTime(void *, SystemTime *, SystemTime *));
@@ -460,7 +483,9 @@ static b32 below(Str16 p, Str16 dir)
            CompareStringOrdinal(p.data, (i32)dir.len, dir.data, (i32)dir.len, 1)==2;
 }
 
-static b32 guardok(Os *os, Arena scratch, Str16 p)
+// The guard against the first nallow allowed folders: the temporary
+// folder is first.
+static b32 guardin(Os *os, Arena scratch, Str16 p, iz nallow)
 {
 #if MAGOG_DEVGUARD
     if (!p.data) {
@@ -471,7 +496,7 @@ static b32 guardok(Os *os, Arena scratch, Str16 p)
     for (iz i = 6; i < p.len; i++) {
         stream |= p.data[i] == ':';
     }
-    for (iz i = 0; !stream && i<countof(os->allow); i++) {
+    for (iz i = 0; !stream && i<nallow; i++) {
         Str16 dir = os->allow[i];
         if (below(p, dir) && !haslink16(scratch, p, dir.len)) {
             return 1;
@@ -494,9 +519,14 @@ static b32 guardok(Os *os, Arena scratch, Str16 p)
     SetLastError(ERROR_ACCESS_DENIED);
     return 0;
 #else
-    (void)os; (void)scratch; (void)p;
+    (void)os; (void)scratch; (void)p; (void)nallow;
     return 1;
 #endif
+}
+
+static b32 guardok(Os *os, Arena scratch, Str16 p)
+{
+    return guardin(os, scratch, p, countof(os->allow));
 }
 
 // Whether p is one of the guard's folders itself, which os_mkdirs may
@@ -2239,6 +2269,146 @@ static b32 os_launch(Os *, Arena scratch, Str exe, Str args, Str dir)
     c16 *wargs = args.len ? towide(&scratch, args).data : 0;
     uz   r     = ShellExecuteW(0, (c16 *)u"open", wexe, wargs, wdir, SW_SHOWNORMAL);
     return r > 32;
+}
+
+// Started suspended, so it is in the job before it can start anything,
+// and the job has no kill-on-close: quitting magog leaves an installer
+// running. A program that requires elevation fails here rather than
+// going through the shell, which would start it outside the job; GOG's
+// setups run as invoker and raise UAC themselves, and their elevated
+// copies stay in the job (docs/gog-notes.md).
+static Proc os_spawn(Os *os, Arena scratch, Str exe, Str args, Str dir, Str target)
+{
+    enum {
+        CREATE_SUSPENDED          = 0x4,
+        CREATE_NEW_PROCESS_GROUP  = 0x200,
+    };
+    Proc  r = {};
+    Str16 t = widepath(&scratch, target);
+    if (!t.data || !guardin(os, scratch, t, 1)) {
+        return r;  // the temporary folder alone, never the data folder
+    }
+    Str winexe = clone(&scratch, exe);
+    Str windir = clone(&scratch, dir);
+    for (iz i = 0; i < winexe.len; i++) {
+        winexe[i] = winexe[i]=='/' ? '\\' : winexe[i];
+    }
+    for (iz i = 0; i < windir.len; i++) {
+        windir[i] = windir[i]=='/' ? '\\' : windir[i];
+    }
+    Str cmd = concat(&scratch, concat(&scratch, "\"", winexe), "\"");
+    if (args.len) {
+        cmd = concat(&scratch, concat(&scratch, cmd, " "), args);
+    }
+    c16 *wexe = towide(&scratch, winexe).data;
+    c16 *wcmd = towide(&scratch, cmd).data;   // CreateProcessW may write it
+    c16 *wdir = towide(&scratch, windir).data;
+
+    uz job = CreateJobObjectW(0, 0);
+    if (!job) {
+        return r;
+    }
+    AllowSetForegroundWindow((u32)-1);  // ASFW_ANY: setup and UAC to the front
+    StartupInfo si = {};
+    si.cb = sizeof(si);
+    ProcInfo pi = {};
+    u32 flags = CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP;
+    if (!CreateProcessW(wexe, wcmd, 0, 0, 0, flags, 0, wdir, &si, &pi)) {
+        CloseHandle(job);
+        return r;
+    }
+    if (!AssignProcessToJobObject(job, pi.process)) {
+        // Before Windows 8 a process in a job can't join another
+        TerminateProcess(pi.process, 1);  // still suspended: it never ran
+        CloseHandle(pi.thread);
+        CloseHandle(pi.process);
+        CloseHandle(job);
+        return r;
+    }
+    ResumeThread(pi.thread);
+    CloseHandle(pi.thread);
+    r.h[0] = (iz)job;
+    r.h[1] = (iz)pi.process;
+    r.ok   = 1;
+    return r;
+}
+
+// Done when the job holds no live process. Should the job not answer,
+// the first process alone decides.
+static b32 os_procpoll(Os *, Proc *p)
+{
+    enum { JobObjectBasicAccountingInformation = 1 };
+    JobAccounting ja = {};
+    b32 asked = QueryInformationJobObject(
+        (uz)p->h[0], JobObjectBasicAccountingInformation, &ja, sizeof(ja), 0
+    );
+    if (asked ? ja.active>0 : WaitForSingleObject((uz)p->h[1], 0)!=0) {
+        return 0;
+    }
+    u32 code = 0;
+    GetExitCodeProcess((uz)p->h[1], &code);
+    p->code = (i32)code;
+    return 1;
+}
+
+static void os_procfree(Os *, Proc *p)
+{
+    for (i32 i = 0; i < 2; i++) {
+        if (p->h[i]) {
+            CloseHandle((uz)p->h[i]);
+        }
+        p->h[i] = 0;
+    }
+}
+
+// Compares extended-length forms, as the guard does. A process that
+// can't be opened (another user's, a protected one) is skipped: an
+// installer of this user's can always be opened, elevated or not.
+static ProcList os_procsunder(Os *, Arena *a, Str dir)
+{
+    enum { PROCESS_QUERY_LIMITED_INFORMATION = 0x1000 };
+    ProcList r = {};
+    Str16    d = widepath(a, dir);
+    if (!d.data) {
+        return r;
+    }
+    for (; d.len && d.data[d.len-1]=='\\'; d.len--) {}  // "C:\" is "\\?\C:"
+    uz snap = INVALID_HANDLE_VALUE;
+    for (i32 try_ = 0; try_<5 && snap==INVALID_HANDLE_VALUE; try_++) {
+        // ERROR_BAD_LENGTH comes and goes while processes churn
+        snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    }
+    if (snap == INVALID_HANDLE_VALUE) {
+        return r;
+    }
+    ProcessEntry pe = {};
+    pe.size = sizeof(pe);
+    b32 ok  = Process32FirstW(snap, &pe);
+    r.ok    = ok;  // never empty: it lists this process at least
+    enum { CAP = 1<<15 };
+    c16 *buf = alloc<c16>(a, CAP+6);
+    for (; ok; ok = Process32NextW(snap, &pe)) {
+        uz h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pe.pid);
+        if (!h) {
+            continue;
+        }
+        u32 len = CAP;
+        b32 got = QueryFullProcessImageNameW(h, 0, buf+6, &len);
+        CloseHandle(h);
+        if (!got || !len || len>=CAP) {
+            continue;
+        }
+        Str16 img = extendpath(buf, len);
+        if (below(img, d)) {
+            Str s = fromwide(a, buf+6, len);
+            for (iz i = 0; i < s.len; i++) {
+                s[i] = s[i]=='\\' ? '/' : s[i];
+            }
+            r.paths = push(a, r.paths, s);
+        }
+    }
+    CloseHandle(snap);
+    return r;
 }
 
 static u32 os_clipseq(Os *)

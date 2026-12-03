@@ -435,6 +435,84 @@ static void stguard(Selftest *s, Arena a, Str exe)
 #endif
 }
 
+// Waits up to ms for a spawned program, polling as JOB_INSTALL does.
+static b32 stwait(Os *os, Proc *p, i32 ms)
+{
+    for (i32 t = 0; t < ms; t += 50) {
+        if (os_procpoll(os, p)) {
+            return 1;
+        }
+        os_sleep(os, 50);
+    }
+    return 0;
+}
+
+// Programs in a job: exit codes, a child outliving its parent, what
+// runs from a folder, and the guard on what a program may change.
+static void stproc(Selftest *s, Arena a, Str exe)
+{
+    if (!MAGOG_INSTALLS) {
+        print(s->app->out, "skip  programs in a job, which are Windows'\n");
+        return;
+    }
+    Os  *os  = s->os;
+    Str  tmp = os_tempdir(os, &a);
+    Str  cmd = os_getenv(os, &a, "ComSpec");
+    Proc p   = {};
+    if (cmd.len) {
+        p = os_spawn(os, a, cmd, "/d /c exit 0", tmp, s->work);
+        check(s, "spawn runs a program", p.ok && stwait(os, &p, 10000) && !p.code);
+        os_procfree(os, &p);
+    }
+    p = os_spawn(os, a, exe, "magog-no-such-command", tmp, s->work);
+    check(s, "spawn gets its exit code", p.ok && stwait(os, &p, 10000) && p.code!=0);
+    os_procfree(os, &p);
+
+    // The shell exits at once with 3, its child two seconds later: the
+    // job is done only then. Windows' ping, not one on the PATH.
+    if (cmd.len) {
+        Str args = "/d /c \"start \"\" /b %SystemRoot%\\System32\\PING.EXE"
+                   " -n 3 127.0.0.1 >nul & exit 3\"";
+        i64 t0   = os_ticks(os);
+        p = os_spawn(os, a, cmd, args, tmp, s->work);
+        b32 done = p.ok && stwait(os, &p, 20000);
+        i64 dt   = os_ticks(os) - t0;
+        check(s, "spawn waits for what the program started", done && p.code==3 && dt>=1000000);
+        os_procfree(os, &p);
+    } else {
+        print(s->app->out, "skip  programs in a job: no ComSpec\n");
+    }
+
+    Str dir = exe;
+    for (iz i = dir.len; i > 0; i--) {
+        if (dir[i-1]=='/' || dir[i-1]=='\\') {
+            dir = takehead(dir, i-1);
+            break;
+        }
+    }
+    ProcList pl    = os_procsunder(os, &a, dir);
+    b32      found = 0;
+    for (iz i = 0; i < pl.paths.len; i++) {
+        found |= equalfold(pl.paths[i], slashes(clone(&a, exe)));
+    }
+    check(s, "procsunder finds this program", pl.ok && found);
+    pl = os_procsunder(os, &a, s->work);
+    check(s, "procsunder finds none in an empty folder", pl.ok && !pl.paths.len);
+
+#if MAGOG_DEVGUARD
+    // Never really started: the shell would only print its version
+    Str outside[] = {
+        concat(&a, tmp, "/../magog-guard-test"),
+        s->app->datadir,
+    };
+    for (iz i = 0; i < countof(outside); i++) {
+        p = os_spawn(os, a, cmd.len ? cmd : exe, "/d /c ver", tmp, outside[i]);
+        check(s, concat(&a, "guard refuses a program changing ", outside[i]), !p.ok);
+        os_procfree(os, &p);
+    }
+#endif
+}
+
 static void stmisc(Selftest *s, Arena a, Str self)
 {
     Os *os = s->os;
@@ -712,6 +790,7 @@ static i32 cmdselftest(App *app, Arena a, Slice<Str> args)
     sttrash(&s, a);
     stguard(&s, a, exe);
     stmisc(&s, a, self);
+    stproc(&s, a, exe);
     stengine(&s, a);
     if (net) {
         stnet(&s, a);

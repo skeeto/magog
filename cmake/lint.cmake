@@ -10,7 +10,9 @@
 #   config.cpp's savefile and makedatadir.
 # - fixture.cpp (Debug builds) makes its test library in the temporary
 #   folder with os_mkdirs and FOPEN_CREATE.
-# - The registry is read by installs.cpp alone.
+# - The registry is read by installs.cpp alone, which also plays games.
+# - Installers are started and watched only by JOB_INSTALL (jobs.cpp), and
+#   only install.cpp asks what runs from a folder.
 # - Junctions are made and removed only by the selftest.
 # - No token pasting onto os_, which would hide a name from all this.
 # The platform layers implement them, the tests' fake does too, and the
@@ -41,6 +43,10 @@ set(rules
   "os_rmjunction|"
   "os_regread|installs.cpp"
   "os_launch|installs.cpp"
+  "os_spawn|jobs.cpp"
+  "os_procpoll|jobs.cpp"
+  "os_procfree|jobs.cpp"
+  "os_procsunder|install.cpp"
 )
 
 file(GLOB_RECURSE files RELATIVE "${SRC}" "${SRC}/*.cpp" "${SRC}/*.h")

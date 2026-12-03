@@ -123,6 +123,15 @@ struct Os {
     Str      launched;  // os_launch's last: "exe|args|dir"
     i32      launches;
     b32      nolaunch;  // os_launch fails
+    Buf      spawnlog;  // a line per os_spawn: exe|args|dir|target
+    Arena    spawnmem;  // spawnlog's own, so it grows in place
+    i32      spawns;    // os_spawn calls
+    b32      nospawn;   // os_spawn fails
+    i32      spawncode[8]; // the exit code of spawn N (from 0)
+    i32      spawnpolls[8]; // os_procpoll calls before spawn N is done
+    i32      procs;     // spawned and not yet freed
+    Str      under;     // os_procsunder's paths, comma-separated
+    b32      nounder;   // os_procsunder can't list
     i64      now;       // Unix epoch milliseconds, advanced by tests
     i64      utcoffset;
     i64      diskfree;
@@ -170,6 +179,7 @@ struct Os {
 enum : i32 {
     HOOK_SLEEP,
     HOOK_PIECE,
+    HOOK_SPAWN,  // arg: the spawn, from 0: it "runs" now, as an installer
 };
 
 [[noreturn]] static void os_oom()
@@ -1023,6 +1033,76 @@ static b32 os_launch(Os *os, Arena, Str exe, Str args, Str dir)
     os->launched = concat(a, concat(a, concat(a, exe, "|"), concat(a, args, "|")), dir);
     return !os->nolaunch;
 }
+// Logs the call, then lets a hook play the program (HOOK_SPAWN), which
+// is then done after spawnpolls[N] polls with spawncode[N].
+static Proc os_spawn(Os *os, Arena, Str exe, Str args, Str dir, Str target)
+{
+    if (!os->spawnmem.beg) {
+        os->spawnmem = carve(&os->mem, 1<<20);
+        os->spawnlog = Buf(&os->spawnmem, 1<<10);
+    }
+    Buf *b = &os->spawnlog;
+    print(b, exe);
+    putbyte(b, '|');
+    print(b, args);
+    putbyte(b, '|');
+    print(b, dir);
+    putbyte(b, '|');
+    print(b, target);
+    putbyte(b, '\n');
+    i32  n = os->spawns++;
+    Proc r = {};
+    if (os->nospawn) {
+        return r;
+    }
+    if (os->hook) {
+        os->hook(os, HOOK_SPAWN, n);
+    }
+    os->procs++;
+    r.h[0] = n + 1;
+    r.h[1] = n<countof(os->spawnpolls) ? os->spawnpolls[n] : 0;
+    r.ok   = 1;
+    return r;
+}
+
+static b32 os_procpoll(Os *os, Proc *p)
+{
+    if (p->h[1]-- > 0) {
+        return 0;
+    }
+    iz n = p->h[0] - 1;
+    p->code = n<countof(os->spawncode) ? os->spawncode[n] : 0;
+    return 1;
+}
+
+static void os_procfree(Os *os, Proc *p)
+{
+    os->procs -= p->h[0] != 0;
+    p->h[0] = 0;
+}
+
+// The spawns logged since the last call.
+static Str vspawns(Os *os)
+{
+    Str r = clone(&os->mem, Str{os->spawnlog.data, os->spawnlog.len});
+    os->spawnlog.len = 0;
+    return r;
+}
+
+static ProcList os_procsunder(Os *os, Arena *a, Str dir)
+{
+    ProcList r = {};
+    r.ok = !os->nounder;
+    for (Cut c = {{}, os->under, 1}; r.ok && c.ok;) {
+        c = cut(c.tail, ',');
+        Str p = trim(c.head);
+        if (p.len && belowdir(p, dir)) {
+            r.paths = push(a, r.paths, clone(a, p));
+        }
+    }
+    return r;
+}
+
 static u32 os_clipseq(Os *) { return 0; }
 static Str os_clipboard(Os *, Arena *) { return {}; }
 
@@ -1359,6 +1439,7 @@ static Str istr(Arena *a, i64 v)
 #include "test/trash_test.cpp"
 #include "test/alias_test.cpp"
 #include "test/installs_test.cpp"
+#include "test/install_test.cpp"
 
 int main()
 {
@@ -1421,6 +1502,7 @@ int main()
     test_queue(&t);
     test_installs(&t);
     test_instpaths(&t);
+    test_installjob(&t);
     char *cache = getenv("MAGOG_CACHE");
     if (cache) {
         test_realcache(&t, Str{(u8 *)cache, (iz)__builtin_strlen(cache)});

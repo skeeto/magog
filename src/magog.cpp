@@ -92,6 +92,18 @@ struct Event {
     iz h[2];
 };
 
+// A program os_spawn started, with the job holding it and all it starts.
+struct Proc {
+    iz  h[2];  // the platform's: the job and the first process
+    i32 code;  // the first process's exit code, once polled done
+    b32 ok;    // it started
+};
+
+struct ProcList {
+    Slice<Str> paths;
+    b32        ok;  // the processes could be listed
+};
+
 // Stops an HTTP request from another thread. The platform keeps its
 // in-flight request in handle, under the lock, and os_cancel closes it.
 // Initialize the lock with os_lockinit; clear stop, under the lock, to
@@ -333,6 +345,22 @@ static RegKey     os_regread(Os *, Arena *, Str key);
 // its own if it is a console program. One that must run as an
 // administrator goes through the shell, which asks (UAC).
 static b32        os_launch(Os *, Arena, Str exe, Str args, Str dir);
+// Start a program and watch it: exe, an absolute path, with args
+// verbatim, in dir, held in a job with everything it starts, the copies
+// it runs elevated after UAC included. The job doesn't end them when
+// magog ends. target is the folder the program will change: the
+// development guard allows only one below the temporary folder. Never
+// through the shell, which would start it outside the job. Not ok if it
+// didn't start.
+static Proc       os_spawn(Os *, Arena, Str exe, Str args, Str dir, Str target);
+// Whether nothing of the program's job runs any longer, and then its
+// first process's exit code in code.
+static b32        os_procpoll(Os *, Proc *);
+// Stop watching: close the handles, leaving whatever still runs alone.
+static void       os_procfree(Os *, Proc *);
+// The programs running from below dir, as absolute paths with forward
+// slashes. Not ok if processes can't be listed: callers fail closed.
+static ProcList   os_procsunder(Os *, Arena *, Str dir);
 // End the process at once: no flushing, nothing more written. Only for
 // the fault plan's "exit", which stands in for a crash.
 [[noreturn]] static void os_exit(Os *, i32 code);

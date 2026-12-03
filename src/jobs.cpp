@@ -50,6 +50,20 @@ enum : i32 {
                    //   (err, n[0] 1); data: those still there, one per
                    //   line; not ok if one was refused
     JOB_INSTALLS,  // the games installed (installs.cpp), as a snapshot
+    JOB_INSTALL,   // s[0] a program, s[1] its arguments, s[2] the folder
+                   //   it runs in, s[3] the folder it changes: run it
+                   //   and wait for it and all it starts; status
+                   //   OUT_EXITED with n[0] the exit code, OUT_DETACHED
+                   //   if the job was stopped first, or OUT_FAILED (err)
+};
+
+enum : i32 {
+    OUT_EXITED   = 64,  // JOB_INSTALL: clear of transfer's and finalize's
+    OUT_DETACHED,       // it still runs, unwatched
+};
+
+enum : i32 {
+    INSTALL_POLL = 250,  // ms between looks at a running installer
 };
 
 // What a JOB_API returns in data, comma-separated
@@ -444,6 +458,33 @@ static void jobinstalls(Worker *w, Arena *a, JobSpec *j, JobOut *o)
     o->snap = s;
 }
 
+// A program held in a job with all it starts, which magog never ends:
+// a stop, quitting included, only stops the watching. An installer's
+// exit code says little (GOG's setups crash after a good install), so
+// the caller judges by the registration.
+static void jobinstall(Worker *w, Arena *a, JobSpec *j, JobOut *o)
+{
+    Os  *os = w->e->app->os;
+    Proc p  = os_spawn(os, *a, j->s[0], j->s[1], j->s[2], j->s[3]);
+    if (!p.ok) {
+        o->status = OUT_FAILED;
+        o->err    = "the program could not be started";
+        return;
+    }
+    for (;;) {
+        if (os_procpoll(os, &p)) {
+            o->status = OUT_EXITED;
+            o->n[0]   = p.code;
+            break;
+        } else if (jobsleep(w, INSTALL_POLL)) {
+            o->status = OUT_DETACHED;
+            break;
+        }
+    }
+    os_procfree(os, &p);
+    o->ok = 1;
+}
+
 // Only GOG's image servers, over https: https://images-N.gog-statics.com/
 static b32 iconurlok(Str url)
 {
@@ -539,6 +580,7 @@ static JobOut runjob(Worker *w, Arena *a, JobSpec *j)
     case JOB_TRASH:   jobtrash(w, a, j, &o);   break;
     case JOB_SWEEP:   jobsweep(w, a, j, &o);   break;
     case JOB_INSTALLS:jobinstalls(w, a, j, &o);break;
+    case JOB_INSTALL: jobinstall(w, a, j, &o); break;
     case JOB_LOGIN:
         o.err = tokenlogin(app, *a, j->s[0]);
         o.err = o.err.data ? o.err : Str{};

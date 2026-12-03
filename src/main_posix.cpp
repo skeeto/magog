@@ -1685,6 +1685,24 @@ static b32 os_launch(Os *, Arena, Str, Str, Str)
     return 0;  // installed games are Windows' (MAGOG_INSTALLS)
 }
 
+static Proc os_spawn(Os *, Arena, Str, Str, Str, Str)
+{
+    return {};  // installers are Windows' (MAGOG_INSTALLS)
+}
+
+static b32 os_procpoll(Os *, Proc *p)
+{
+    p->code = -1;
+    return 1;
+}
+
+static void os_procfree(Os *, Proc *) {}
+
+static ProcList os_procsunder(Os *, Arena *, Str)
+{
+    return {};  // not ok: callers fail closed
+}
+
 // Fails closed: if the processes can't be listed, it is running. The
 // Galaxy gates rely on that.
 static i32 os_running(Os *, Arena scratch, Slice<Str> exes)

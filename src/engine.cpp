@@ -26,6 +26,7 @@ enum : i32 {
     POOL_AUX,   // snapshot builds and saves
     POOL_XFER,  // downloads, each one file from the CDN to !Temp
     POOL_BULK,  // reading whole files back: read-back checks, verify
+    POOL_PROC,  // installers, one at a time: a job waits on its program
     POOL_COUNT,
 };
 
@@ -398,6 +399,7 @@ static iz workersize(i32 pool)
     case POOL_NET:  return (iz)48<<20;
     case POOL_XFER: return (iz)40<<20;  // a chunk, a resolve, scratch
     case POOL_BULK: return (iz)48<<20;  // xbegin's 32 MiB, two read-ahead pieces
+    case POOL_PROC: return (iz)16<<20;  // paths and a command line
     }
     return (iz)64<<20;
 }
