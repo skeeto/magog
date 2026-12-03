@@ -933,7 +933,7 @@ static void openinstall(Gui *g, i32 game, i32 set, u8 mode = PLAN_INSTALL)
 static b32 installnotice(Gui *g, InstallTask *t)
 {
     Arena a  = g->frame;
-    b32   un = t->plan.mode == PLAN_UNINSTALL;
+    b32   un = t->ask.mode == PLAN_UNINSTALL;
     if (t->fail.data) {
         notice(g, concat(&a, un ? Str("Nothing uninstalled: ") : Str("Nothing installed: "),
                          t->fail), TONE_BAD);
@@ -986,7 +986,7 @@ static b32 installnotice(Gui *g, InstallTask *t)
         print(&b, b.len ? Str("; ") : Str(""));
         print(&b, bad->title);
         print(&b, ": ");
-        print(&b, bad->note.len ? bad->note : stepword(bad->status, t->plan.mode));
+        print(&b, bad->note.len ? bad->note : stepword(bad->status, t->ask.mode));
     }
     if (left) {
         print(&b, b.len ? Str("; ") : Str(""));
@@ -3371,8 +3371,8 @@ static i32 ilines(Gui *g, InstallTask *t, i32 id)
         ImGui::TableSetColumnIndex(XC_STATE);
         pushsmall(g);
         b32 now = st->status==IS_READY && t->stage==IN_RUN && i==t->next;
-        Str ing = t->plan.mode==PLAN_UNINSTALL ? Str("uninstalling") : Str("installing");
-        textcolor(now ? ing : stepword(st->status, t->plan.mode),
+        Str ing = t->ask.mode==PLAN_UNINSTALL ? Str("uninstalling") : Str("installing");
+        textcolor(now ? ing : stepword(st->status, t->ask.mode),
                   st->status==IS_FAILED ? g->pal->tone[TONE_BAD] : g->pal->dim);
         popfont();
         ImGui::PopID();
@@ -3469,7 +3469,7 @@ static void uixfers(Gui *g)
         print(&hb, " verifying");
     }
     if (installing(g)) {
-        print(&hb, g->setup->plan.mode==PLAN_UNINSTALL ? Str(" \xc2\xb7 uninstalling")
+        print(&hb, g->setup->ask.mode==PLAN_UNINSTALL ? Str(" \xc2\xb7 uninstalling")
                                                        : Str(" \xc2\xb7 installing"));
     }
     if (fetching && g->rate>0) {
@@ -4580,7 +4580,7 @@ static void uiinstall(Gui *g)
 {
     InstallTask *t    = g->setup;
     b32          open = g->setupdlg && t;
-    b32          un   = t && t->plan.mode==PLAN_UNINSTALL;
+    b32          un   = t && t->ask.mode==PLAN_UNINSTALL;
     if (!beginmodal(g, un ? (char *)"Uninstall###install" : (char *)"Install###install",
                     &open, 680, 1)) {
         g->setupdlg = open;
@@ -4669,7 +4669,7 @@ static void uiinstall(Gui *g)
                           : Str("installing: Windows may be asking for consent");
             Str what = st->status==IS_READY && t->stage==IN_RUN && i==t->next
                      ? now
-                     : st->note.len ? st->note : stepword(st->status, p->mode);
+                     : st->note.len ? st->note : stepword(st->status, t->ask.mode);
             ImGui::Indent(px(g, 24));
             pushsmall(g);
             textcolor(what, st->status==IS_FAILED ? g->pal->tone[TONE_BAD] : g->pal->dim);
@@ -4791,7 +4791,7 @@ static void uiquit(Gui *g)
         text("Downloads are running. Quitting pauses them, keeping what has "
              "arrived; they continue the next time Magog starts.");
     }
-    if (inst && g->setup->plan.mode==PLAN_UNINSTALL) {
+    if (inst && g->setup->ask.mode==PLAN_UNINSTALL) {
         text("An uninstaller is running. It keeps running after Magog quits, "
              "and any uninstallers after it don't run.");
     } else if (inst) {

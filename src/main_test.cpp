@@ -116,6 +116,7 @@ struct VReg {
 struct Os {
     Arena    mem;       // file contents and names live here
     VReg    *reg;       // newest first
+    b32      regfail;   // a missing key reads as a failure
     VFile   *files;     // newest first
     VRoute  *routes;
     VEnv    *env;
@@ -1021,6 +1022,7 @@ static RegKey os_regread(Os *os, Arena *a, Str key)
             r.subs = dup ? r.subs : push(a, r.subs, clone(a, sub));
         }
     }
+    r.missing = !r.ok && !os->regfail;
     return r;
 }
 

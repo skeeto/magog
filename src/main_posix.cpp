@@ -1677,7 +1677,9 @@ static Str progname(Str path)
 
 static RegKey os_regread(Os *, Arena *, Str)
 {
-    return {};
+    RegKey r = {};
+    r.missing = 1;  // no registry, so no key
+    return r;
 }
 
 static b32 os_launch(Os *, Arena, Str, Str, Str)

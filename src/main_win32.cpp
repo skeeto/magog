@@ -2111,7 +2111,9 @@ static RegKey os_regread(Os *, Arena *a, Str key)
         w.data[i] = w.data[i]=='/' ? '\\' : w.data[i];
     }
     uz k = 0;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, w.data, 0, KEY_READ|KEY_WOW64_32KEY, &k)) {
+    i32 open = RegOpenKeyExW(HKEY_LOCAL_MACHINE, w.data, 0, KEY_READ|KEY_WOW64_32KEY, &k);
+    if (open) {
+        r.missing = open == ERROR_FILE_NOT_FOUND;
         return r;
     }
     u32 maxsub = 0, maxname = 0, maxdata = 0;

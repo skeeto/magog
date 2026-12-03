@@ -53,6 +53,7 @@ struct Install {
 struct Installs {
     Slice<Install> list;    // by id
     Str            galaxy;  // Galaxy's games folder, or null
+    b32            ok;      // the registrations were read, or there are none
 };
 
 // Where registrations are read: the registry, or for the fixture
@@ -93,6 +94,7 @@ static RegKey regread(RegSource *src, Arena *a, Str key)
             r.subs = dup ? r.subs : push(a, r.subs, sub);
         }
     }
+    r.missing = !r.ok;
     return r;
 }
 
@@ -311,6 +313,7 @@ static Installs readinstalls(Os *os, Arena *perm, Arena scratch, Str fake = {}, 
         }
     }
     RegKey games = regread(&src, &scratch, "SOFTWARE\\GOG.com\\Games");
+    r.ok = games.ok || games.missing;
     for (iz i = 0; i < games.subs.len; i++) {
         Arena t  = scratch;
         Str   sk = games.subs[i];

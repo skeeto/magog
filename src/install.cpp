@@ -585,6 +585,22 @@ static InstallPlan planuninstall(Arena *perm, View *v, InstallAsk *ask)
             r.refuse = concat(perm, "its DLC ", r.refuse);
             return r;
         }
+        // Each DLC uninstaller in the game's folder, and its own: one
+        // elsewhere could delete a folder this plan never checked
+        if (!equalfold(d->path, in->path)) {
+            r.refuse = concat(perm, concat(perm, "its DLC ", name),
+                              " is registered in another folder");
+            return r;
+        }
+        b32 shared = equalfold(d->uninst, in->uninst);
+        for (iz k = 0; k < dlc.len; k++) {
+            shared |= equalfold(d->uninst, dlc[k]->uninst);
+        }
+        if (shared) {
+            r.refuse = concat(perm, concat(perm, "its DLC ", name),
+                              " shares an uninstaller with another registration");
+            return r;
+        }
         dlc = push(perm, dlc, d);
         for (iz k = dlc.len-1; k>0 && dlc[k-1]->unnum<dlc[k]->unnum; k--) {
             Install *s = dlc[k];
@@ -619,6 +635,25 @@ static InstallPlan planuninstall(Arena *perm, View *v, InstallAsk *ask)
             (data.len && (pathunder(r.target, data) || pathunder(data, r.target)))) {
         r.refuse = "its folder holds, or is in, the library or the data folder";
         return r;
+    }
+    Str root = instpath(perm, ask->root);
+    if (root.len && pathunder(root, r.target)) {
+        r.refuse = "its folder holds the install folder, where every game goes";
+        return r;
+    }
+    if (ins->galaxy.len && pathunder(ins->galaxy, r.target)) {
+        r.refuse = "its folder holds Galaxy's games folder";
+        return r;
+    }
+    // Nor another game's folder: No would delete it too
+    for (iz i = 0; i < ins->list.len; i++) {
+        Install *o = &ins->list[i];
+        if (o!=in && o->base!=g->id && o->present && pathunder(o->path, r.target)) {
+            Str name = o->name.len ? o->name : idkey(perm, o->id);
+            r.refuse = concat(perm, concat(perm, "its folder holds another game, ", name),
+                              ", installed there");
+            return r;
+        }
     }
     #if MAGOG_DEVGUARD
     Str tmp = instpath(perm, ask->tempdir);
@@ -816,8 +851,14 @@ static void judge(InstallTask *t, InstallStep *st, Installs *was, Installs *now)
     i64      id  = lib->games[t->plan.game].id;
     i32      hit = -1;
     if (t->plan.mode == PLAN_UNINSTALL) {
-        // Done once its registration is gone, whatever the code
-        if (findinstall(now, st->regid) < 0) {
+        // Done once its registration is gone, whatever the code, but
+        // only if the registrations could be read at all
+        if (!now->ok) {
+            st->status = IS_FAILED;
+            st->note   = concat(a, "it ran, but the registrations couldn't be read "
+                                   "afterwards; the uninstaller exited with ",
+                                exitcode(a, st->code));
+        } else if (findinstall(now, st->regid) < 0) {
             st->status = IS_DONE;
             Stat fs = os_stat(t->app->os, *a, st->dir);
             if (st->kind==STEP_GAME && fs.exists) {

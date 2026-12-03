@@ -480,16 +480,70 @@ static void test_planuninstall(Test *t)
         #endif
     };
     for (iz i = 0; i < countof(bad); i++) {
-        Install keep = list[bad[i].which];
+        Install keep[3];
+        for (i32 k = 0; k < 3; k++) {
+            keep[k] = list[k];
+            list[k].path = bad[i].path;  // DLC live in the game's folder
+        }
         Install *in  = list + bad[i].which;
-        in->path    = bad[i].path;
         in->kind    = bad[i].kind;
         in->present = bad[i].present;
         in->uninst  = bad[i].uninst ? in->uninst : Str{};
         p = planuninstall(&a, &v, &ask);
         expect(t, concat(&a, "unplan.refused ", istr(&a, i)), tplanstr(&a, &p), bad[i].want);
-        *in = keep;
+        for (i32 k = 0; k < 3; k++) {
+            list[k] = keep[k];
+        }
     }
+
+    // A DLC registered elsewhere, or sharing an uninstaller
+    list[1].path = "C:/Temp/GOG Games/Old Om";
+    p = planuninstall(&a, &v, &ask);
+    expect(t, "unplan.dlcelsewhere", tplanstr(&a, &p),
+           "refused: its DLC Omega Bonus is registered in another folder");
+    list[1].path = dir;
+    Str own = list[2].uninst;
+    list[2].uninst = "C:/Temp/GOG Games/OM/UNINS000.EXE";
+    p = planuninstall(&a, &v, &ask);
+    expect(t, "unplan.dlcshared", tplanstr(&a, &p),
+           "refused: its DLC Omega Extra shares an uninstaller with another registration");
+    list[2].uninst = own;
+
+    // The install folder, or Galaxy's, inside it
+    ask.root = "C:/Temp/GOG Games/Om/Games";
+    p = planuninstall(&a, &v, &ask);
+    expect(t, "unplan.root", tplanstr(&a, &p),
+           "refused: its folder holds the install folder, where every game goes");
+    ask.root = "C:/Temp/GOG Games/Om";
+    p = planuninstall(&a, &v, &ask);
+    expect(t, "unplan.rootitself", tplanstr(&a, &p),
+           "refused: its folder holds the install folder, where every game goes");
+    ask.root = "C:/Temp/GOG Games";
+    p = planuninstall(&a, &v, &ask);
+    expect(t, "unplan.rootabove", istr(&a, p.refuse.len), "0");
+    ins.galaxy = "C:/Temp/GOG Games/Om/Galaxy/Games";
+    p = planuninstall(&a, &v, &ask);
+    expect(t, "unplan.galaxy", tplanstr(&a, &p),
+           "refused: its folder holds Galaxy's games folder");
+    ins.galaxy = {};
+
+    // Another game installed inside it, present or not
+    Install more[4] = {list[0], list[1], list[2], {}};
+    more[3].id      = 3000;
+    more[3].name    = "Nested";
+    more[3].kind    = INST_OFFLINE;
+    more[3].path    = "C:/Temp/GOG Games/Om/Nested";
+    ins.list = {more, 4, 4};
+    p = planuninstall(&a, &v, &ask);
+    expect(t, "unplan.nestedgone", istr(&a, p.refuse.len), "0");
+    more[3].present = 1;
+    p = planuninstall(&a, &v, &ask);
+    expect(t, "unplan.nested", tplanstr(&a, &p),
+           "refused: its folder holds another game, Nested, installed there");
+    more[3].path = "C:/Temp/GOG Games/Omega";  // a prefix, not inside
+    p = planuninstall(&a, &v, &ask);
+    expect(t, "unplan.sibling", istr(&a, p.refuse.len), "0");
+    ins.list = {list, 3, 3};
 }
 
 // Plays the installers: each registers as GOG's would.
@@ -697,7 +751,7 @@ static void tomegainstalled(Os *os, Arena a)
 
 // Plays the uninstallers: spawn N removes the registration gone[N].
 struct TuHook {
-    Str gone[4];
+    Str gone[8];
 };
 
 static void tuhook(Os *os, i32 event, iz n)
@@ -806,6 +860,17 @@ static void test_uninstalltask(Test *t)
     tirun(e, again);
     expect(t, "untask.failed", tunsteps(&a, again),
            "FAILED (still registered; the uninstaller exited with 0); skipped");
+
+    // Gone, but only if the registrations could be read afterwards
+    h.gone[4]   = "2001";
+    h.gone[5]   = "1";
+    os->regfail = 1;
+    it = tustart(&a, e, fs, lib);
+    tirun(e, it);
+    expect(t, "untask.unread", tunsteps(&a, it),
+           "uninstalled; FAILED (it ran, but the registrations couldn't be read "
+           "afterwards; the uninstaller exited with 0)");
+    os->regfail = 0;
 
     os->hook = 0;
     release(lib);

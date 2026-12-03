@@ -207,6 +207,7 @@ struct RegKey {
     Slice<Str> subs;    // its subkeys' names
     RegValue  *values;  // in the registry's order
     b32        ok;      // it exists and was read
+    b32        missing; // it doesn't exist: not ok, but no failure
 };
 
 struct HttpReq {
