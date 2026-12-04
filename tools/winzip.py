@@ -7,10 +7,10 @@
 
   uv run tools/winzip.py EXE LICENSES ZIP
 
-Magog.exe sits at the zip's top, beside LICENSES (tools/licenses.sh),
-so that it unpacks over an older copy, as Magog.app is dragged over the
-old one on macOS. The zip is deterministic: two members, deflated, at a
-fixed date.
+Magog.exe sits at the zip's top, beside LICENSES.txt (from
+tools/licenses.sh), so that it unpacks over an older copy, as
+Magog.app is dragged over the old one on macOS. The zip is
+deterministic: two members, deflated, at a fixed date.
 """
 
 import os
@@ -39,7 +39,7 @@ def main():
         sys.exit(f"winzip: {licenses}: empty")
     with zipfile.ZipFile(dst + ".tmp", "w") as z:
         add(z, "Magog.exe", data, 0o100755)
-        add(z, "LICENSES", text, 0o100644)
+        add(z, "LICENSES.txt", text, 0o100644)
     os.replace(dst + ".tmp", dst)
     print(f"winzip: {dst}: {os.path.getsize(dst)} bytes", file=sys.stderr)
 

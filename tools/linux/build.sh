@@ -6,11 +6,11 @@
 #
 # SRC is an unpacked source tarball (tools/dist.py), BUILD a build
 # directory, and OUT gets magog-VERSION-linux-ARCH.tar.gz, which holds
-# the program, magog, and its LICENSES (tools/licenses.sh) at its top. The program must need only
-# glibc's own libraries, and none of their symbols past GLIBC_2.34
-# (Ubuntu 22.04, Debian 12, Fedora 35, RHEL 9, and later), and must
-# have SDL's Wayland and X11 video and its D-Bus, which load their
-# libraries by name.
+# the program, magog, and its LICENSES.txt (tools/licenses.sh) at its
+# top. The program must need only glibc's own libraries, and none of
+# their symbols past GLIBC_2.34 (Ubuntu 22.04, Debian 12, Fedora 35,
+# RHEL 9, and later), and must have SDL's Wayland and X11 video and its
+# D-Bus, which load their libraries by name.
 set -eu
 src=$1
 build=$2
@@ -58,7 +58,7 @@ if [ "$(printf '%s\n' "$max" $floor | sort -V | tail -1)" != $floor ]; then
     exit 1
 fi
 
-sh "$src/tools/licenses.sh" "$src" "$build/LICENSES" linux
+sh "$src/tools/licenses.sh" "$src" "$build/LICENSES.txt" linux
 mkdir -p "$out"
 tar czf "$out/magog-$v-linux-$arch.tar.gz" -C "$build" \
-    --owner=0 --group=0 --numeric-owner magog LICENSES
+    --owner=0 --group=0 --numeric-owner magog LICENSES.txt

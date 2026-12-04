@@ -13,9 +13,9 @@
 #                                       container so that it needs
 #                                       only glibc 2.34 or later
 #
-# Each program comes with LICENSES (tools/licenses.sh), the licenses of
-# what is linked into it: beside it in the zip and tarball, and in the
-# app's Resources.
+# Each program comes with LICENSES.txt (tools/licenses.sh), the
+# licenses of what is linked into it: beside it in the zip and tarball,
+# and in the app's Resources.
 #
 # The Windows program is cross-compiled on Ubuntu 26.04 by Clang over
 # Ubuntu's Mingw-w64 (cmake/Toolchain-Mingw64-Clang.cmake), since that
@@ -129,7 +129,7 @@ jobs:
           fi
           cp build-win/Magog.exe "dist/magog-$V-windows-x86_64.exe"
           mkdir licenses
-          sh "$SRC/tools/licenses.sh" "$SRC" licenses/LICENSES windows
+          sh "$SRC/tools/licenses.sh" "$SRC" licenses/LICENSES.txt windows
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
@@ -221,7 +221,7 @@ jobs:
           vtool -show-build "$exe" | grep -q 'minos 13\.0'
           test "$(plutil -extract CFBundleIdentifier raw build/Magog.app/Contents/Info.plist)" = com.nullprogram.magog
           # The next job signs the bundle again, sealing this in
-          sh "$src/tools/licenses.sh" "$src" build/Magog.app/Contents/Resources/LICENSES macos
+          sh "$src/tools/licenses.sh" "$src" build/Magog.app/Contents/Resources/LICENSES.txt macos
           mkdir out
           tar czf out/Magog.app.tar.gz -C build Magog.app
           echo "$v" >out/version
@@ -284,7 +284,7 @@ jobs:
           mkdir "$RUNNER_TEMP/dmg"
           tar xzf app/Magog.app.tar.gz -C "$RUNNER_TEMP/dmg"
           a=$RUNNER_TEMP/dmg/Magog.app
-          test -s "$a/Contents/Resources/LICENSES"
+          test -s "$a/Contents/Resources/LICENSES.txt"
           codesign --force --options runtime --timestamp \
               --identifier com.nullprogram.magog --sign "$IDENTITY" "$a"
           codesign --verify --deep --strict --verbose=2 "$a"
@@ -378,7 +378,7 @@ jobs:
               echo "::error::dist/ holds more than the four files"
               exit 1
           fi
-          test "$(tar tzf "dist/magog-$V-linux-x86_64.tar.gz" | tr '\n' ' ')" = "magog LICENSES "
+          test "$(tar tzf "dist/magog-$V-linux-x86_64.tar.gz" | tr '\n' ' ')" = "magog LICENSES.txt "
           # As built, for the check after signing
           mkdir "$RUNNER_TEMP/unsigned"
           cp dist/*.exe "$RUNNER_TEMP/unsigned/"
@@ -404,14 +404,14 @@ jobs:
           python3 -I tools/pecheck.py --signed --unsigned "$RUNNER_TEMP/unsigned" \
               --signer "CN=Christopher Wellons" dist/*.exe
 
-      # As Magog.exe and LICENSES in a zip, leaving the four assets
+      # As Magog.exe and LICENSES.txt in a zip, leaving the four assets
       - name: Pack the Windows program
         run: |
           python3 -I tools/winzip.py "dist/magog-$V-windows-x86_64.exe" \
-              artifacts/windows-licenses/LICENSES \
+              artifacts/windows-licenses/LICENSES.txt \
               "dist/magog-$V-windows-x86_64.zip"
           rm "dist/magog-$V-windows-x86_64.exe"
-          test "$(unzip -Z1 "dist/magog-$V-windows-x86_64.zip" | tr '\n' ' ')" = "Magog.exe LICENSES "
+          test "$(unzip -Z1 "dist/magog-$V-windows-x86_64.zip" | tr '\n' ' ')" = "Magog.exe LICENSES.txt "
           all=(dist/*)
           if [ "${#all[@]}" -ne 4 ]; then
               echo "::error::dist/ holds other than the four assets"

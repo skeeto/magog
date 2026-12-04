@@ -1,5 +1,5 @@
 #!/bin/sh
-# Write the LICENSES file a release ships beside its program: magog's
+# Write the LICENSES.txt a release ships beside its program: magog's
 # own, then the license of each part linked into it on PLATFORM, from a
 # source tarball's tree, and the C runtime's from this system's
 # packages, so run it where the program was built.
