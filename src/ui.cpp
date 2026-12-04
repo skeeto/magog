@@ -541,10 +541,12 @@ static void uisetup(Gui *g)
 
 static void syncpill(Gui *g)
 {
+    // One per stage, in the enum's order
     static Str stages[] = {
-        "Listing", "Listing", "Marking", "Details", "Building", "Resolving",
-        "Icons", "Saving", "Done",
+        "Listing", "Listing", "Marking", "New DLC", "Details", "Building",
+        "Resolving", "Icons", "Saving", "Done",
     };
+    static_assert(countof(stages) == SYNC_DONE+1);
     Arena a = g->frame;
     Buf   b(&a, 96);
     print(&b, ICON_SYNC " Syncing: ");
