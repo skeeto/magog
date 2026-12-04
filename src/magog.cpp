@@ -14,7 +14,7 @@
 //
 // This is free and unencumbered software released into the public domain.
 #ifndef MAGOG_VERSION
-#  define MAGOG_VERSION "0.1.0"  // CMake sets it from the project's
+#  define MAGOG_VERSION "0.2.0"  // CMake sets it from the project's
 #endif
 
 #include "base.cpp"
@@ -55,6 +55,9 @@
 #endif
 #ifndef MAGOG_EXE
 #  define MAGOG_EXE ".exe"                    // a program's file suffix
+#endif
+#ifndef MAGOG_CREDITS
+#  define MAGOG_CREDITS ""                    // libraries past the core's
 #endif
 #ifndef MAGOG_PICKER
 #  define MAGOG_PICKER ""                     // what the folder picker needs

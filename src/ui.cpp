@@ -5417,8 +5417,9 @@ static void uisettings(Gui *g)
         print(&b, ", a development build");
     }
     text(finish(&b));
-    textcolor("Dear ImGui (MIT), Wuffs (Apache 2.0), Roboto (Apache 2.0), "
-              "JetBrains Mono (OFL 1.1), Codicons (CC BY 4.0, Microsoft). "
+    textcolor("Dear ImGui (MIT), Wuffs (Apache 2.0 or MIT), " MAGOG_CREDITS
+              "Roboto (Apache 2.0), JetBrains Mono (OFL 1.1), Codicons "
+              "(CC BY 4.0, Microsoft), each license in LICENSES. "
               "Magog itself is in the public domain.", g->pal->dim);
     ImGui::PopTextWrapPos();
     ImGui::Spacing();

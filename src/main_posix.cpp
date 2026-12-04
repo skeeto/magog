@@ -68,6 +68,7 @@ extern "C" int _NSGetExecutablePath(char *, unsigned *);
 #define MAGOG_EXE  ""
 #define MAGOG_SEP  '/'
 #define MAGOG_INSTALLS 0  // no registry: installed games aren't found
+#define MAGOG_CREDITS  "SDL (zlib), Mbed TLS (Apache 2.0), cpp-httplib (MIT), "
 #ifdef __APPLE__
 #  define MAGOG_HOSTOS   OS_MAC
 #  define MAGOG_HOSTNAME "mac"

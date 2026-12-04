@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 # macOS 13 and later, set before project() so the toolchain sees it
 set(CMAKE_OSX_DEPLOYMENT_TARGET 13.0 CACHE STRING "oldest macOS")
-project(magog VERSION 0.1.0 LANGUAGES C CXX)
+project(magog VERSION 0.2.0 LANGUAGES C CXX)
 
 # Unity build: each executable is a single translation unit, a platform
 # layer that includes the portable core. The core has no C++ runtime

@@ -3,13 +3,13 @@ Embedded fonts (src/fonts.cpp), copied unchanged from prospero's assets/:
 Roboto-Medium.ttf
     Roboto Medium, version 2.001152 (2014)
     Copyright 2011 Google Inc. All Rights Reserved.
-    Apache License, Version 2.0
+    Apache License, Version 2.0 (Apache-2.0.txt)
     https://github.com/googlefonts/roboto-2
 
 JetBrainsMono-Regular.ttf
     JetBrains Mono Regular
     Copyright 2020 The JetBrains Mono Project Authors
-    SIL Open Font License, Version 1.1
+    SIL Open Font License, Version 1.1 (JetBrainsMono-OFL.txt)
     https://github.com/JetBrains/JetBrainsMono
 
 codicon.ttf
