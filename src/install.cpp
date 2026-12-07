@@ -664,7 +664,7 @@ static InstallPlan planupgrade(Arena *perm, View *v, InstallAsk *ask)
                      !langmatch(f->lang, d->lang, d->code))) {
                 continue;
             }
-            same = same<0 && f->version==d->ver ? k : same;
+            same = same<0 && setversion(lib, k, d->ver) ? k : same;
             only = k;
             n++;
         }
@@ -680,7 +680,7 @@ static InstallPlan planupgrade(Arena *perm, View *v, InstallAsk *ask)
             continue;
         }
         InstallStep ds = setstep(perm, v, ready, r.target);
-        if (r.mode==PLAN_UPGRADE && ds.ver==d->ver) {
+        if (r.mode==PLAN_UPGRADE && setversion(lib, ready, d->ver)) {
             nsame++;  // already GOG's: no need to ask for consent again
             continue;
         }
@@ -1300,7 +1300,7 @@ static void judge(InstallTask *t, InstallStep *st, Installs *was, Installs *now)
                 st->note = concat(a, st->note, ", over the install in ");
                 st->note = concat(a, st->note, shownpath(a, was->list[w].path));
             }
-        } else if (st->ver.len && in->ver!=st->ver) {
+        } else if (st->ver.len && st->set>=0 && !setversion(lib, st->set, in->ver)) {
             st->note = concat(a, "registered as version ", in->ver);
         }
     } else if (st->kind==STEP_EXTRA && st->code==0) {

@@ -408,6 +408,30 @@ static b32 gameinstaller(Library *lib, FileSet *s)
            s->product==lib->games[s->game].product;
 }
 
+// Whether a registered version is an installer set's: the version GOG
+// lists, or the one in its file name. GOG lists older installers by
+// build alone ("(gog-4)"), while they register the version their name
+// carries (setup_avernum_2.1.0.4.exe registers "2.1.0.4").
+static b32 setversion(Library *lib, i32 set, Str ver)
+{
+    LibFile *f = &lib->files[lib->members[lib->sets[set].member]];
+    if (!ver.len) {
+        return 0;
+    } else if (f->version == ver) {
+        return 1;
+    }
+    Str name = f->filename;
+    for (iz i; (i = find(name, ver)) >= 0;) {
+        Str after = cuthead(name, i+ver.len);
+        if (i && name[i-1]=='_' &&
+                (startswith(after, ".exe") || startswith(after, "_("))) {
+            return 1;
+        }
+        name = cuthead(name, i+1);
+    }
+    return 0;
+}
+
 // Whether a set is wholly in the folder: every part, the size GOG lists.
 static b32 setinfolder(Library *lib, Scan *scan, i32 set)
 {
@@ -455,7 +479,7 @@ static void instverdict(View *v, i32 game, b32 ign)
                 (f->lang.len && !langmatch(f->lang, in->lang, in->code))) {
             continue;
         }
-        same = same<0 && f->version==in->ver ? si : same;
+        same = same<0 && setversion(lib, si, in->ver) ? si : same;
         only = si;
         n++;
     }

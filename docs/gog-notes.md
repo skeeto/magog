@@ -276,6 +276,11 @@ kill-on-close, working directory `%TEMP%`, after
   `installer_language` `english`, `lang_code` `en-US`, `exe`,
   `workingDir` and `launchParam`, plus the `<id>_is1` uninstall key.
   Uninstalling removed both.
+- **Older installers' versions.** GOG lists some older installers by
+  build alone, such as Avernum's `(gog-4)`. Those register the version
+  in their file name instead (`setup_avernum_2.1.0.4.exe` writes `VER`
+  `2.1.0.4` and `BUILD` `4`), so magog accepts either as the installed
+  version.
 - **Files outside the folder.** GOG's support files go to
   `C:\ProgramData\GOG.com\supportInstaller` (an older `uninstall.dll`
   than the one there was skipped), and the uninstaller removed

@@ -385,6 +385,32 @@ static void test_view(Test *t)
     ins.list[3].code = "de-DE";
     View vg = computeview(&a, &lib, &s, &flt, &im);
     expect(t, "view.installed.otherlang", istr(&a, vg.games[5].upset), "-1");
+    ins.list[3].lang = "english";
+    ins.list[3].code = "en-US";
+
+    // GOG lists older installers by build ("(gog-4)"); they register the
+    // version in their file name
+    i32      zs = vi.games[5].upset;
+    LibFile *zf = &lib.files[lib.members[lib.sets[zs].member]];
+    Str      zn = zf->filename;
+    struct { Str name, ver, want; } names[] = {
+        {"setup_zeta_0.9.exe",         "0.9", "1"},
+        {"setup_zeta_0.9_(12345).exe", "0.9", "1"},
+        {"setup_zeta_10.9.exe",        "0.9", "0"},
+        {"setup_zeta_0.9.1.exe",       "0.9", "0"},
+        {"setup_zeta_0.9.exe",         "",    "0"},
+        {"",                           "0.9", "0"},
+    };
+    for (i32 i = 0; i < countof(names); i++) {
+        zf->filename = names[i].name;
+        expect(t, concat(&a, "view.installed.byname.", names[i].name),
+               istr(&a, setversion(&lib, zs, names[i].ver)), names[i].want);
+    }
+    zf->filename = "setup_zeta_0.9.exe";
+    View vn = computeview(&a, &lib, &s, &flt, &im);
+    expect(t, "view.installed.byname.verdict", concat(&a, concat(&a,
+           istr(&a, vn.games[5].upgrade), ","), instpill(&vn, 5).text), "0,Installed");
+    zf->filename = zn;
 }
 
 // DLCs beside old base installers stay New, a complete DLC set doesn't
