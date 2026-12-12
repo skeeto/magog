@@ -384,7 +384,7 @@ jobs:
           cp dist/*.exe "$RUNNER_TEMP/unsigned/"
 
       - name: Sign the Windows program
-        uses: skeeto/aas-sign@058700fb89886acfce8d1cc511d69a11eb8f9862  # v1.1.1
+        uses: skeeto/aas-sign@787f9e9b861e6e86e3667b33ea6bc1c021b151d9  # v1.2.1
         with:
           version:   v1.1.1
           endpoint:  ${{ secrets.TRUSTED_SIGNING_ENDPOINT }}
