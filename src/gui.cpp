@@ -226,6 +226,7 @@ struct Gui {
     b32        viewdirty;
     ViewFilter filter;
     b32        filtered;   // changed: name what it now shows (a sync)
+    b32        filterkeep; // changed since saved for the library folder
     i32        tab;        // VIEW_*
     char       search[256];
     i32        sortkey;
@@ -611,41 +612,12 @@ static void setscale(Gui *g, f32 scale)
 // gui.ini: the window's place, the view, the theme and the filter, as
 // lines of "key value". ImGui itself never reads or writes a file.
 
-// The filter's switches by name, as gui.ini lists those that are on,
-// then those that are off. A switch added since the first gui.ini,
-// missing from a saved one, keeps its default; any other is off.
-struct FilterWord {
-    Str  name;
-    iz   offset;  // of its b32 in ViewFilter
-    b32  added;
-};
-
-static FilterWord const filterwords[] = {
-    {"windows",    __builtin_offsetof(ViewFilter, os) + OS_WINDOWS*sizeof(b32), 0},
-    {"mac",        __builtin_offsetof(ViewFilter, os) + OS_MAC*sizeof(b32), 0},
-    {"linux",      __builtin_offsetof(ViewFilter, os) + OS_LINUX*sizeof(b32), 0},
-    {"installers", __builtin_offsetof(ViewFilter, installers), 0},
-    {"dlc",        __builtin_offsetof(ViewFilter, dlc), 0},
-    {"patches",    __builtin_offsetof(ViewFilter, patches), 0},
-    {"extras",     __builtin_offsetof(ViewFilter, extras), 0},
-    {"mp3",        __builtin_offsetof(ViewFilter, mp3), 0},
-    {"flac",       __builtin_offsetof(ViewFilter, flac), 0},
-    {"wav",        __builtin_offsetof(ViewFilter, wav), 1},
-    {"ogg",        __builtin_offsetof(ViewFilter, ogg), 1},
-    {"hidden",     __builtin_offsetof(ViewFilter, hidden), 0},
-    {"ignored",    __builtin_offsetof(ViewFilter, showignored), 0},
-};
-
-static b32 *filterword(ViewFilter *f, i32 i)
-{
-    return (b32 *)((u8 *)f + filterwords[i].offset);
-}
-
 static void loadini(Gui *g, Arena scratch)
 {
-    // A saved filter replaces the default whole: "filter on WORD..." then
-    // a "filter lang NAME" per language, none meaning all of them
-    b32 filtered = 0;
+    // A saved filter replaces the default whole: "filter on WORD...",
+    // "filter off WORD...", then a "filter lang NAME" per language, none
+    // meaning all of them
+    SavedFilter sf = {};
     Str src = os_read(g->os, &scratch, g->inipath, 1<<16);
     Cut c = {};
     c.tail = src;
@@ -678,28 +650,24 @@ static void loadini(Gui *g, Arena scratch)
         } else if (key == "theme") {
             g->theme = parsetheme(val);
         } else if (key == "filter") {
-            if (!filtered) {
-                ViewFilter d = defaultfilter(&scratch);
-                g->filter = {};
-                for (i32 i = 0; i < countof(filterwords); i++) {
-                    if (filterwords[i].added) *filterword(&g->filter, i) = *filterword(&d, i);
-                }
-                filtered = 1;
-            }
+            sf.ok = 1;
             Cut f = cut(val, ' ');
             if (f.head=="on" || f.head=="off") {
                 for (Cut w = cut(f.tail, ' '); w.head.len || w.ok; w = cut(w.tail, ' ')) {
-                    for (i32 i = 0; i < countof(filterwords); i++) {
-                        if (w.head == filterwords[i].name) {
-                            *filterword(&g->filter, i) = f.head == "on";
-                        }
+                    if (f.head == "on") {
+                        sf.on  = push(&scratch, sf.on, w.head);
+                    } else {
+                        sf.off = push(&scratch, sf.off, w.head);
                     }
                     if (!w.ok) break;
                 }
             } else if (f.head=="lang" && f.tail.len) {
-                g->filter.langs = push(&g->perm, g->filter.langs, clone(&g->perm, f.tail));
+                sf.langs = push(&scratch, sf.langs, f.tail);
             }
         }
+    }
+    if (sf.ok) {
+        g->filter = restorefilter(&g->perm, sf);
     }
 }
 
@@ -736,6 +704,63 @@ static void saveini(Gui *g, Arena scratch)
         putbyte(&b, '\n');
     }
     savefile(g->app, scratch, g->inipath, finish(&b));
+}
+
+// The config's entry for the library folder shown, or null.
+static LibConfig *shownlib(Gui *g)
+{
+    for (iz i = 0; g->root.len && i < g->config.libs.len; i++) {
+        if (sameroot(g->config.libs[i].root, g->root)) {
+            return g->config.libs.data + i;
+        }
+    }
+    return 0;
+}
+
+// Remember the filter for the library folder shown, if changed or none
+// was saved for it: in config.json as it is now, and only for a folder
+// it lists (never one given with --root alone), while this Magog holds
+// the data folder; else in memory, and again later.
+static void keepfilter(Gui *g)
+{
+    LibConfig *l = shownlib(g);
+    if (!l || (!g->filterkeep && l->filter.ok)) {
+        return;
+    }
+    l->filter     = savefilter(&g->perm, &g->filter);
+    g->filterkeep = 1;
+    if (g->lock<0 || g->config.err.len) {
+        return;
+    }
+    Arena      a  = g->frame;
+    Config     c  = loadconfig(g->app, &a);
+    LibConfig *on = 0;
+    for (iz i = 0; i < c.libs.len; i++) {
+        if (sameroot(c.libs[i].root, g->root)) on = c.libs.data + i;
+    }
+    if (c.err.len) {
+        return;
+    } else if (!on) {
+        g->filterkeep = 0;  // nowhere to keep it
+        return;
+    }
+    on->filter = l->filter;
+    if (saveconfig(g->app, a, c)) {
+        g->filterkeep = 0;
+    }
+}
+
+// The filter saved for the library folder shown, if any, in place of
+// the one in use. Whether there was one.
+static b32 usefilter(Gui *g)
+{
+    LibConfig *l = shownlib(g);
+    if (!l || !l->filter.ok) {
+        return 0;
+    }
+    g->filter     = restorefilter(&g->perm, l->filter);
+    g->filterkeep = 0;
+    return 1;
 }
 
 
@@ -1578,6 +1603,11 @@ static void guitimers(Gui *g)
     if (g->lock<0 && s->now>=g->lockretry) {
         g->lock      = enginelock(g->app, g->frame);
         g->lockretry = s->now + LOCK_RETRY;
+        if (g->lock >= 0) {
+            // The Magog that held it may have changed config.json
+            g->config    = loadconfig(g->app, &g->perm);
+            g->viewdirty = 1;
+        }
         startqueue(g);
     }
     if (g->watching && s->now>=g->watchuntil) {
@@ -1800,6 +1830,7 @@ static i32 gui_main(App *app, Arena a, Slice<Str> args)
     if (!g->rootforced && g->config.libs.len) {
         g->root = g->config.libs[0].root;
     }
+    usefilter(g);  // else gui.ini's, the last one used
     if (g->root.len) {
         uicheckroot(g);
     }
@@ -1852,6 +1883,7 @@ static i32 gui_main(App *app, Arena a, Slice<Str> args)
 
     g->geom = os_guiwhere(g->os).ok ? os_guiwhere(g->os) : g->geom;
     saveini(g, g->frame);
+    keepfilter(g);
     g->quit = 1;   // from here outcomes only release what they carry
     if (g->q) {
         g->q->quitting = 1;  // downloads stop, kept for the next run

@@ -46,7 +46,10 @@ Install a desktop entry and icon on Linux:
 Run Magog, click to sign in to GOG in your browser, copy the location bar
 which Magog picks up automatically, then choose your installers folder.
 Under Wayland, Magog picks up the address when focus returns to its
-window. Settings, cache, and session token are kept in:
+window. Magog remembers each folder you choose, with its own filter, and
+Settings switches between them: for instance a folder of Linux
+installers on one disk and Windows installers on another. Settings,
+cache, and session token are kept in:
 
 * Windows: `%LOCALAPPDATA%\magog`
 * macOS: `~/Library/Application Support/magog`

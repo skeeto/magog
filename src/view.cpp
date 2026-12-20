@@ -214,6 +214,78 @@ static ViewFilter defaultfilter(Arena *a)
     return f;
 }
 
+
+// The filter's switches by name, as gui.ini and config.json list those
+// that are on, then those that are off. A switch added since the first
+// gui.ini, missing from a saved one, keeps its default; any other is off.
+struct FilterWord {
+    Str  name;
+    iz   offset;  // of its b32 in ViewFilter
+    b32  added;
+};
+
+static FilterWord const filterwords[] = {
+    {"windows",    __builtin_offsetof(ViewFilter, os) + OS_WINDOWS*sizeof(b32), 0},
+    {"mac",        __builtin_offsetof(ViewFilter, os) + OS_MAC*sizeof(b32), 0},
+    {"linux",      __builtin_offsetof(ViewFilter, os) + OS_LINUX*sizeof(b32), 0},
+    {"installers", __builtin_offsetof(ViewFilter, installers), 0},
+    {"dlc",        __builtin_offsetof(ViewFilter, dlc), 0},
+    {"patches",    __builtin_offsetof(ViewFilter, patches), 0},
+    {"extras",     __builtin_offsetof(ViewFilter, extras), 0},
+    {"mp3",        __builtin_offsetof(ViewFilter, mp3), 0},
+    {"flac",       __builtin_offsetof(ViewFilter, flac), 0},
+    {"wav",        __builtin_offsetof(ViewFilter, wav), 1},
+    {"ogg",        __builtin_offsetof(ViewFilter, ogg), 1},
+    {"hidden",     __builtin_offsetof(ViewFilter, hidden), 0},
+    {"ignored",    __builtin_offsetof(ViewFilter, showignored), 0},
+};
+
+static b32 *filterword(ViewFilter *f, i32 i)
+{
+    return (b32 *)((u8 *)f + filterwords[i].offset);
+}
+
+// A filter as saved. Its languages are copied into a.
+static SavedFilter savefilter(Arena *a, ViewFilter *f)
+{
+    SavedFilter r = {};
+    for (i32 i = 0; i < countof(filterwords); i++) {
+        if (*filterword(f, i)) {
+            r.on  = push(a, r.on, filterwords[i].name);
+        } else {
+            r.off = push(a, r.off, filterwords[i].name);
+        }
+    }
+    for (iz i = 0; i < f->langs.len; i++) {
+        r.langs = push(a, r.langs, clone(a, f->langs[i]));
+    }
+    r.ok = 1;
+    return r;
+}
+
+// A saved filter as the view takes it, its languages copied into a.
+// Names it doesn't know are ignored.
+static ViewFilter restorefilter(Arena *a, SavedFilter s)
+{
+    ViewFilter d = defaultfilter(a);
+    ViewFilter r = {};
+    for (i32 i = 0; i < countof(filterwords); i++) {
+        if (filterwords[i].added) *filterword(&r, i) = *filterword(&d, i);
+    }
+    for (i32 on = 1; on >= 0; on--) {
+        Slice<Str> names = on ? s.on : s.off;
+        for (iz k = 0; k < names.len; k++) {
+            for (i32 i = 0; i < countof(filterwords); i++) {
+                if (names[k] == filterwords[i].name) *filterword(&r, i) = on;
+            }
+        }
+    }
+    for (iz i = 0; i < s.langs.len; i++) {
+        r.langs = push(a, r.langs, clone(a, s.langs[i]));
+    }
+    return r;
+}
+
 struct OldRow {
     i32 game;
     i32 index;   // in its GameScan's old

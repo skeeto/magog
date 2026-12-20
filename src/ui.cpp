@@ -362,18 +362,16 @@ static void uipickedinstall(Gui *g, Str path)
     }
 }
 
-static void uipicked(Gui *g, Str path)
+// Show the library folder at path, with the filter saved for it, if
+// the downloads into the folder shown can stop.
+static void openlibrary(Gui *g, Str path)
 {
-    if (!path.len) {
-        return;  // cancelled
-    } else if (g->pickmode == PICK_INSTALL) {
-        uipickedinstall(g, path);
-        return;
-    } else if (!stopqueue(g)) {
+    if (!stopqueue(g)) {
         notice(g, "Finish or remove the downloads first: they belong to this folder.",
                TONE_AMBER);
         return;
     }
+    keepfilter(g);  // for the folder left
     g->root   = scanroot(&g->perm, clone(&g->perm, path));
     g->oldsel = 0;  // its paths are this folder's
     uicheckroot(g);
@@ -396,13 +394,30 @@ static void uipicked(Gui *g, Str path)
             }
         }
         g->config = c;
-        saveconfig(g->app, g->frame, c);
+        if (g->lock >= 0) {
+            saveconfig(g->app, g->frame, c);  // else read again with the lock
+        }
+    }
+    if (usefilter(g)) {
+        g->filtered = 1;  // perhaps showing files no sync has named
+        g->cursor   = -1;
     }
     release(g->scansnap);
     g->scansnap = 0;
     g->hasview  = 0;
     startscan(g);
     startqueue(g);
+}
+
+static void uipicked(Gui *g, Str path)
+{
+    if (!path.len) {
+        return;  // cancelled
+    } else if (g->pickmode == PICK_INSTALL) {
+        uipickedinstall(g, path);
+    } else {
+        openlibrary(g, path);
+    }
 }
 
 // Open the folder picker for the library folder, or where games install.
@@ -1367,7 +1382,11 @@ static void uitoolbar(Gui *g, Slice<i32> games)
     tooltip("Filter");
     // Hung below the button, right edges aligned
     uifilter(g, ImVec2(ImGui::GetItemRectMax().x, ImGui::GetItemRectMax().y + px(g, 4)));
-    g->filterwasopen = ImGui::IsPopupOpen("filter");
+    b32 open = ImGui::IsPopupOpen("filter");
+    if (g->filterwasopen && !open && g->filterkeep) {
+        keepfilter(g);  // for this library folder, once it's closed
+    }
+    g->filterwasopen = open;
     ImGui::SameLine();
     if (iconbutton("##settings", ICON_GEAR, bw)) {
         g->settings = 1;
@@ -1653,9 +1672,10 @@ static void uifilter(Gui *g, ImVec2 anchor)
         g->filter = defaultfilter(&g->perm);
     }
     if (__builtin_memcmp(&was, &g->filter, sizeof(was))) {
-        g->viewdirty = 1;
-        g->filtered  = 1;
-        g->cursor    = -1;
+        g->viewdirty  = 1;
+        g->filtered   = 1;
+        g->filterkeep = 1;
+        g->cursor     = -1;
     }
     ImGui::EndPopup();
 }
@@ -5311,6 +5331,53 @@ static void uisettingsaliases(Gui *g, Arena a)
     }
 }
 
+// The other library folders in the config, each to open or forget.
+static void uiotherlibs(Gui *g, Arena a)
+{
+    b32 any = 0;
+    for (iz i = 0; i < g->config.libs.len; i++) {
+        LibConfig *l = &g->config.libs[i];
+        if (sameroot(l->root, g->root)) {
+            continue;
+        }
+        if (!any) {
+            ImGui::Spacing();
+            ImGui::TextDisabled("Other library folders");
+            any = 1;
+        }
+        ImGui::PushID((i32)i);
+        ImGui::BeginDisabled(g->rootforced || g->picking);
+        b32 open = ImGui::SmallButton("Open");
+        ImGui::EndDisabled();
+        tooltip("Show this folder, with its own filter");
+        ImGui::SameLine();
+        ImGui::BeginDisabled(g->lock<0 || g->config.err.len);
+        b32 forget = ImGui::SmallButton("Forget");
+        ImGui::EndDisabled();
+        tooltip("Forget what Magog keeps for this folder: whether changes are "
+                "allowed, its aliases and its filter. Its files stay.");
+        ImGui::SameLine();
+        text(shownpath(&a, l->root));
+        ImGui::PopID();
+        if (open) {
+            openlibrary(g, l->root);
+            return;  // the list changed
+        } else if (forget) {
+            Config c = g->config;
+            c.libs = {};
+            for (iz k = 0; k < g->config.libs.len; k++) {
+                if (k != i) c.libs = push(&g->perm, c.libs, g->config.libs[k]);
+            }
+            if (saveconfig(g->app, a, c)) {
+                g->config = c;
+            } else {
+                notice(g, "Could not save config.json.", TONE_BAD);
+            }
+            return;
+        }
+    }
+}
+
 static void uisettings(Gui *g)
 {
     if (!beginmodal(g, (char *)"Settings###settings", &g->settings, 560)) {
@@ -5326,6 +5393,8 @@ static void uisettings(Gui *g)
         pickfolder(g);
     }
     ImGui::EndDisabled();
+    textcolor("Each library folder keeps its own filter.", g->pal->dim);
+    uiotherlibs(g, a);
     ImGui::Spacing();
     ImGui::TextDisabled("Theme");
     i32 was = g->theme;

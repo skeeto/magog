@@ -243,12 +243,15 @@ static b32 belowdir(Str path, Str dir)
 // config.json: the library folders and what magog may do in them
 //
 // {"libraries": [{"root": "F:/gog", "writable": false,
-//                 "volume": 1234, "index": 5678, "allow": ["slug"]}]}
+//                 "volume": 1234, "index": 5678, "allow": ["slug"],
+//                 "filter": {"on": ["linux"], "off": ["windows"],
+//                            "langs": ["English"]}}]}
 //
 // A folder is read-only unless writable is true, and even then only
 // while its volume and file index are the ones recorded when changes
 // were allowed. An allow list, even an empty one, limits changes to
 // those game folders. A config that can't be read makes every folder read-only.
+// The filter is the GUI's for that folder, as view.cpp names its switches.
 
 // A folder of the library confirmed as a game's, though not named after
 // its slug: its write target if the slug folder doesn't exist, else one
@@ -258,6 +261,16 @@ struct Alias {
     i64 game;    // the game's id
 };
 
+// A filter as saved: its switches on and off by name, and its
+// languages, none meaning all. A switch named in neither keeps its
+// default if it was added later, else is off (view.cpp's filterwords).
+struct SavedFilter {
+    Slice<Str> on;
+    Slice<Str> off;
+    Slice<Str> langs;
+    b32        ok;  // one was saved
+};
+
 struct LibConfig {
     Str          root;
     FileId       rootid;
@@ -265,6 +278,7 @@ struct LibConfig {
     b32          limited;   // allow was given: only those, maybe none
     b32          writable;
     Slice<Alias> aliases;
+    SavedFilter  filter;    // the GUI's for this folder, if ok
 };
 
 // The aliases as a scan job takes them: "<game id> <folder>" lines,
@@ -340,6 +354,43 @@ static Str configpath(App *app, Arena *a)
     return concat(a, app->datadir, "/config.json");
 }
 
+// A list of names, or null if any isn't a name.
+static Slice<Str> namelist(Arena *perm, Json *j, b32 *ok)
+{
+    Slice<Str> r = {};
+    if (j->type != JSON_ARRAY) {
+        *ok = 0;
+        return r;
+    }
+    for (Json *e = j->child; e; e = e->next) {
+        if (e->type!=JSON_STRING || !e->str.len) {
+            *ok = 0;
+            return {};
+        }
+        r = push(perm, r, e->str);
+    }
+    return r;
+}
+
+// A library's filter: one malformed is as if none were saved, since it
+// only changes what the GUI shows.
+static SavedFilter parsefilter(Arena *perm, Json *j)
+{
+    SavedFilter r = {};
+    if (j->type != JSON_OBJECT) {
+        return r;
+    }
+    b32 ok = 1;
+    r.on    = namelist(perm, jsonget(j, "on"), &ok);
+    r.off   = namelist(perm, jsonget(j, "off"), &ok);
+    r.langs = namelist(perm, jsonget(j, "langs"), &ok);
+    if (!ok) {
+        return {};
+    }
+    r.ok = 1;
+    return r;
+}
+
 static Config parseconfig(Arena *perm, Str src)
 {
     Config  r   = {};
@@ -394,6 +445,7 @@ static Config parseconfig(Arena *perm, Str src)
                 c.aliases = push(perm, c.aliases, al);
             }
         }
+        c.filter = parsefilter(perm, jsonget(j, "filter"));
         r.libs = push(perm, r.libs, c);
     }
     i64 par = jsonint(jsonget(doc.root, "parallel"), 0);
@@ -447,6 +499,16 @@ static void setrun(Arena *a, Config *c, RunChoice rc)
     c->run = keep;
 }
 
+static void putnames(JsonOut *w, Str key, Slice<Str> names)
+{
+    putkey(w, key);
+    putarray(w);
+    for (iz i = 0; i < names.len; i++) {
+        putstr(w, names[i]);
+    }
+    putend(w);
+}
+
 static Str renderconfig(Arena *a, Config c)
 {
     Buf     b(a);
@@ -478,6 +540,14 @@ static Str renderconfig(Arena *a, Config c)
             for (iz k = 0; k < l->aliases.len; k++) {
                 putintkey(&w, l->aliases[k].folder, l->aliases[k].game);
             }
+            putend(&w);
+        }
+        if (l->filter.ok) {
+            putkey(&w, "filter");
+            putobject(&w);
+            putnames(&w, "on", l->filter.on);
+            putnames(&w, "off", l->filter.off);
+            putnames(&w, "langs", l->filter.langs);
             putend(&w);
         }
         putend(&w);

@@ -1452,6 +1452,7 @@ int main()
 
     test_md5(&t);
     test_config(&t);
+    test_libfilter(&t);
     test_goghost(&t);
     test_logincode(&t);
     test_xml(&t);
